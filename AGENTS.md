@@ -73,7 +73,14 @@ zig build test
 # 4. Run the 1,500-step Differential Conformance Fuzzer & SQLite Transaction Recovery harness
 zig build fuzz
 
-# 4b. Run Complex Repository CPU Profiler & macOS `/usr/bin/sample` Call-Stack Profiler
+# 4b. Run SanitizerCoverage + DWARF coverage report & 12 greybox/attacker fuzzers
+zig build coverage
+zig build fuzz-cov
+
+# 4c. Run full CI gate (Lean 4 proofs, TLA+, tests, 12 fuzzers, and >=67.5% coverage floor)
+zig build ci
+
+# 4d. Run Complex Repository CPU Profiler & macOS `/usr/bin/sample` Call-Stack Profiler
 zig build bench
 zig build profile
 

@@ -803,3 +803,486 @@ test "Audit 13: CVE-2014-9390 HFS+ ignorable .vcs/.git homoglyphs, APFS Unicode 
         try std.testing.expectError(error.SqliteFailure, conn.exec("DELETE FROM sqlite_master;"));
     }
 }
+
+
+// ============================================================================
+// Audit 14: Multi-Actor CLI Onboarding, Mid-Chunk Interrupted Transfer Resume,
+//           Protected-Branch CI Proposal Merge, Seed Replica & Standby Failover
+// ============================================================================
+
+test "Audit 14: Multi-actor CLI onboarding, mid-chunk interrupted sync-publish resume, CI proposal merge & standby failover" {
+    if (comptime !@import("p2p_options").iroh) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const p2p_host = @import("../p2p/host.zig");
+    const p2p_life = @import("../p2p/lifecycle.zig");
+    const p2p_proto = @import("../p2p/protocol.zig");
+    const p2p_obj = @import("../p2p/objects.zig");
+    const collab_cli = @import("../collab/cli.zig");
+    const collab_sync = @import("../collab/sync.zig");
+    const collab_types = @import("../collab/types.zig");
+    const collab_store = @import("../collab/store.zig");
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+
+    // Put private keys outside any `.vcs` workspace in `/private/tmp` (`0o600` custody rule)
+    var nonce: [12]u8 = undefined;
+    try io.randomSecure(&nonce);
+    const key_dir = try std.fmt.allocPrint(a, "/private/tmp/zig-vcs-audit14-{s}", .{std.fmt.bytesToHex(nonce, .lower)});
+    defer a.free(key_dir);
+    try Io.Dir.cwd().createDirPath(io, key_dir);
+    defer Io.Dir.cwd().deleteTree(io, key_dir) catch {};
+
+    const owner_key_file = try std.fmt.allocPrint(a, "{s}/owner.key", .{key_dir});
+    defer a.free(owner_key_file);
+    const owner_dev_file = try std.fmt.allocPrint(a, "{s}/owner.dev", .{key_dir});
+    defer a.free(owner_dev_file);
+    const contrib_key_file = try std.fmt.allocPrint(a, "{s}/contrib.key", .{key_dir});
+    defer a.free(contrib_key_file);
+    const contrib_dev_file = try std.fmt.allocPrint(a, "{s}/contrib.dev", .{key_dir});
+    defer a.free(contrib_dev_file);
+    const seed_key_file = try std.fmt.allocPrint(a, "{s}/seed.key", .{key_dir});
+    defer a.free(seed_key_file);
+    const seed_dev_file = try std.fmt.allocPrint(a, "{s}/seed.dev", .{key_dir});
+    defer a.free(seed_dev_file);
+    const next_owner_key_file = try std.fmt.allocPrint(a, "{s}/next_owner.key", .{key_dir});
+    defer a.free(next_owner_key_file);
+    const backup_file = try std.fmt.allocPrint(a, "{s}/failover.bak", .{key_dir});
+    defer a.free(backup_file);
+
+    const server_dir = try std.fmt.allocPrint(a, "{s}/server", .{key_dir});
+    defer a.free(server_dir);
+    const repos_dir = try std.fmt.allocPrint(a, "{s}/repos", .{key_dir});
+    defer a.free(repos_dir);
+    const owner_ws = try std.fmt.allocPrint(a, "{s}/owner_ws", .{root});
+    defer a.free(owner_ws);
+    const contrib_ws = try std.fmt.allocPrint(a, "{s}/contrib_ws", .{root});
+    defer a.free(contrib_ws);
+    const seed_ws = try std.fmt.allocPrint(a, "{s}/seed_ws", .{root});
+    defer a.free(seed_ws);
+    const seed_replica_dir = try std.fmt.allocPrint(a, "{s}/seed_replica", .{root});
+    defer a.free(seed_replica_dir);
+    const standby_dir = try std.fmt.allocPrint(a, "{s}/standby_promoted", .{root});
+    defer a.free(standby_dir);
+    const srv_log = try std.fmt.allocPrint(a, "{s}/server.jsonl", .{root});
+    defer a.free(srv_log);
+
+    for ([_][]const u8{ owner_ws, contrib_ws, seed_ws }) |ws| {
+        try Io.Dir.cwd().createDirPath(io, ws);
+        const out = try cli.executeCommandAlloc(a, io, ws, &.{"init"});
+        a.free(out);
+    }
+
+    // 1. Provision all 4 actors' Ed25519 user keys & delegated device certificates purely via CLI!
+    const parsePubHex = struct {
+        fn get(text: []const u8) ![]const u8 {
+            const idx = std.mem.indexOf(u8, text, ": ") orelse return error.UnexpectedOutput;
+            return std.mem.trim(u8, text[idx + 2 ..], " \r\n\t");
+        }
+    }.get;
+
+    const owner_id_out = try cli.executeCommandAlloc(a, io, owner_ws, &.{ "peer", "identity", owner_key_file });
+    defer a.free(owner_id_out);
+    const owner_pub_hex = try parsePubHex(owner_id_out);
+    {
+        const d = try cli.executeCommandAlloc(a, io, owner_ws, &.{ "peer", "device", owner_key_file, owner_dev_file, "4000000000" });
+        a.free(d);
+    }
+
+    const contrib_id_out = try cli.executeCommandAlloc(a, io, contrib_ws, &.{ "peer", "identity", contrib_key_file });
+    defer a.free(contrib_id_out);
+    const contrib_pub_hex = try parsePubHex(contrib_id_out);
+    {
+        const d = try cli.executeCommandAlloc(a, io, contrib_ws, &.{ "peer", "device", contrib_key_file, contrib_dev_file, "4000000000" });
+        a.free(d);
+    }
+
+    const seed_id_out = try cli.executeCommandAlloc(a, io, seed_ws, &.{ "peer", "identity", seed_key_file });
+    defer a.free(seed_id_out);
+    const seed_pub_hex = try parsePubHex(seed_id_out);
+    {
+        const d = try cli.executeCommandAlloc(a, io, seed_ws, &.{ "peer", "device", seed_key_file, seed_dev_file, "4000000000" });
+        a.free(d);
+    }
+
+    const next_owner_id_out = try cli.executeCommandAlloc(a, io, owner_ws, &.{ "peer", "identity", next_owner_key_file });
+    defer a.free(next_owner_id_out);
+    const next_owner_pub_hex = try parsePubHex(next_owner_id_out);
+
+    // 2. Initialize Multi-Tenant Server & create `"core"` repository via CLI, then launch live 4-worker QUIC host
+    {
+        const s_init = try cli.executeCommandAlloc(a, io, root, &.{ "peer", "server", "init", server_dir, repos_dir, owner_pub_hex, "--json" });
+        defer a.free(s_init);
+        const s_create = try cli.executeCommandAlloc(a, io, root, &.{ "peer", "server", "repo", "create", server_dir, "core", owner_pub_hex, "--json" });
+        defer a.free(s_create);
+    }
+    const server_repo_ws = try std.fmt.allocPrint(a, "{s}/core", .{repos_dir});
+    defer a.free(server_repo_ws);
+    {
+        const g_owner = try cli.executeCommandAlloc(a, io, server_repo_ws, &.{ "peer", "grant", owner_key_file, owner_pub_hex, "maintainer", "main", "4000000000" });
+        defer a.free(g_owner);
+    }
+    const server_registry_db = try std.fmt.allocPrint(a, "{s}/manager.sqlite", .{server_dir});
+    defer a.free(server_registry_db);
+
+    const ServerThread = struct {
+        fn run(alloc: std.mem.Allocator, io_h: std.Io, reg_p: []const u8, log_p: []const u8, err_out: *?anyerror) void {
+            var f = Io.Dir.cwd().createFile(io_h, log_p, .{}) catch |e| {
+                err_out.* = e;
+                return;
+            };
+            defer f.close(io_h);
+            var wbuf: [4096]u8 = undefined;
+            var fw = f.writer(io_h, &wbuf);
+            p2p_host.serveManagerOutput(alloc, io_h, reg_p, @splat(0xa5), true, false, &fw.interface, true) catch |e| {
+                err_out.* = e;
+                return;
+            };
+            fw.interface.flush() catch {};
+        }
+    };
+    var srv_err: ?anyerror = null;
+    const srv_th = try std.Thread.spawn(.{}, ServerThread.run, .{ a, io, server_registry_db, srv_log, &srv_err });
+    var srv_stopped = false;
+    defer if (!srv_stopped) {
+        p2p_life.stopping.store(true, .release);
+        srv_th.join();
+    };
+
+    var server_link: ?[]u8 = null;
+    defer if (server_link) |l| a.free(l);
+    for (0..200) |_| {
+        if (Io.Dir.cwd().readFileAlloc(io, srv_log, a, .limited(65536))) |bytes| {
+            defer a.free(bytes);
+            var lines = std.mem.splitScalar(u8, bytes, '\n');
+            while (lines.next()) |line| {
+                if (std.mem.indexOf(u8, line, "\"event\":\"repository\"") != null) {
+                    const RepoEvt = struct { link: []const u8 };
+                    const parsed = try std.json.parseFromSlice(RepoEvt, a, line, .{ .ignore_unknown_fields = true });
+                    defer parsed.deinit();
+                    server_link = try a.dupe(u8, parsed.value.link);
+                    break;
+                }
+            }
+            if (server_link != null) break;
+        } else |_| {}
+        io.sleep(.fromMilliseconds(15), .awake) catch {};
+    }
+    try std.testing.expect(server_link != null);
+    const link_str = server_link.?;
+    const parsed_link = try @import("../collab/link.zig").Link.parse(link_str);
+    const project_hex = std.fmt.bytesToHex(parsed_link.project, .lower);
+
+    // 3. Owner publishes initial `main`, then locks `main` behind 1-approval + `"ci"` check policy;
+    //    Contributor requests access via `join_request` and Owner approves via `join_approve`!
+    const engine_file = try std.fmt.allocPrint(a, "{s}/engine.zig", .{owner_ws});
+    defer a.free(engine_file);
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = engine_file, .data = "pub const version = 1;\n" });
+    {
+        const o1 = try cli.executeCommandAlloc(a, io, owner_ws, &.{ "commit", "-m", "bootstrap main" });
+        defer a.free(o1);
+        const o2 = try cli.executeCommandAlloc(a, io, owner_ws, &.{ "peer", "add", "origin", link_str, owner_dev_file });
+        defer a.free(o2);
+        const o3 = try cli.executeCommandAlloc(a, io, owner_ws, &.{ "peer", "publish", "origin", "--local", "--json" });
+        defer a.free(o3);
+        try std.testing.expect(std.mem.indexOf(u8, o3, "\"ok\":true") != null);
+    }
+
+    const policy_cmd = try std.fmt.allocPrint(
+        a,
+        "{{\"action\":\"policy_set\",\"expected_version\":0,\"policy\":{{\"approvals\":1,\"allow_author_approval\":false,\"required_checks\":[\"ci\"],\"trusted_verifiers\":[\"{s}\"],\"protected_branches\":[\"main\"]}}}}",
+        .{owner_pub_hex},
+    );
+    defer a.free(policy_cmd);
+    {
+        const pol_out = try cli.executeCommandAlloc(a, io, owner_ws, &.{ "peer", "call", link_str, owner_dev_file, "00000000000000000000000000000001", policy_cmd, "--local" });
+        defer a.free(pol_out);
+        try std.testing.expect(std.mem.indexOf(u8, pol_out, "\"ok\":true") != null);
+    }
+
+    // Contributor submits `join_request` for `"proposals/feat-big"`
+    {
+        const j_out = try cli.executeCommandAlloc(
+            a,
+            io,
+            contrib_ws,
+            &.{ "peer", "call", link_str, contrib_dev_file, "00000000000000000000000000000002", "{\"action\":\"join_request\",\"id\":\"join-contrib\",\"target\":\"proposals/feat-big\",\"text\":\"ready to contribute\"}", "--local" },
+        );
+        defer a.free(j_out);
+        try std.testing.expect(std.mem.indexOf(u8, j_out, "\"ok\":true") != null);
+    }
+
+    // Owner mints signed grant tokens (`contributor` on `proposals/feat-big`, `reader` on `main`, `seed` on `project`) via CLI
+    const contrib_grant_raw = try cli.executeCommandAlloc(a, io, server_repo_ws, &.{ "peer", "grant-token", owner_key_file, contrib_pub_hex, "contributor", "proposals/feat-big", "4000000000" });
+    defer a.free(contrib_grant_raw);
+    const contrib_grant_hex = std.mem.trim(u8, contrib_grant_raw, " \r\n\t");
+
+    const reader_grant_raw = try cli.executeCommandAlloc(a, io, server_repo_ws, &.{ "peer", "grant-token", owner_key_file, contrib_pub_hex, "reader", "main", "4000000000" });
+    defer a.free(reader_grant_raw);
+    const reader_grant_hex = std.mem.trim(u8, reader_grant_raw, " \r\n\t");
+
+    const seed_grant_raw = try cli.executeCommandAlloc(a, io, server_repo_ws, &.{ "peer", "grant-token", owner_key_file, seed_pub_hex, "seed", "project", "4000000000" });
+    defer a.free(seed_grant_raw);
+    const seed_grant_hex = std.mem.trim(u8, seed_grant_raw, " \r\n\t");
+
+    {
+        const approve_json = try std.fmt.allocPrint(a, "{{\"action\":\"join_approve\",\"id\":\"join-contrib\",\"grant\":\"{s}\"}}", .{contrib_grant_hex});
+        defer a.free(approve_json);
+        const ap_out = try cli.executeCommandAlloc(a, io, owner_ws, &.{ "peer", "call", link_str, owner_dev_file, "00000000000000000000000000000003", approve_json, "--local" });
+        defer a.free(ap_out);
+
+        const rgrant_json = try std.fmt.allocPrint(a, "{{\"action\":\"grant\",\"grant\":\"{s}\"}}", .{reader_grant_hex});
+        defer a.free(rgrant_json);
+        const rg_out = try cli.executeCommandAlloc(a, io, owner_ws, &.{ "peer", "call", link_str, owner_dev_file, "00000000000000000000000000000004", rgrant_json, "--local" });
+        defer a.free(rg_out);
+
+        const sgrant_json = try std.fmt.allocPrint(a, "{{\"action\":\"grant\",\"grant\":\"{s}\"}}", .{seed_grant_hex});
+        defer a.free(sgrant_json);
+        const sg_out = try cli.executeCommandAlloc(a, io, owner_ws, &.{ "peer", "call", link_str, owner_dev_file, "00000000000000000000000000000005", sgrant_json, "--local" });
+        defer a.free(sg_out);
+    }
+
+    // 4. Contributor fetches `main`, creates a >150 KiB multi-chunk commit on `proposals/feat-big`,
+    //    simulates a mid-chunk crash right after Chunk 0 (`65536` bytes), and resumes cleanly via `peer publish`!
+    {
+        const c1 = try cli.executeCommandAlloc(a, io, contrib_ws, &.{ "peer", "add", "origin", link_str, contrib_dev_file });
+        defer a.free(c1);
+        const c2 = try cli.executeCommandAlloc(a, io, contrib_ws, &.{ "peer", "fetch", "origin", "--local" });
+        defer a.free(c2);
+        const tracking_main = try std.fmt.allocPrint(a, "peers/{s}/main", .{project_hex});
+        defer a.free(tracking_main);
+        const c3 = try cli.executeCommandAlloc(a, io, contrib_ws, &.{ "merge", tracking_main });
+        defer a.free(c3);
+        const c4 = try cli.executeCommandAlloc(a, io, contrib_ws, &.{ "switch", "proposals/feat-big" });
+        defer a.free(c4);
+    }
+
+    // Generate 160 KiB deterministic pseudo-random bytes so ZDL1/zlib cannot compress below 2 * 64 KiB chunks!
+    const big_payload = try a.alloc(u8, 160 * 1024);
+    defer a.free(big_payload);
+    {
+        var prng = std.Random.DefaultPrng.init(0xdead_beef_cafe_1234);
+        prng.random().bytes(big_payload);
+    }
+    const big_file = try std.fmt.allocPrint(a, "{s}/assets.bin", .{contrib_ws});
+    defer a.free(big_file);
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = big_file, .data = big_payload });
+    {
+        const cm = try cli.executeCommandAlloc(a, io, contrib_ws, &.{ "commit", "-m", "add 160 KiB asset" });
+        a.free(cm);
+    }
+
+    // Stage local `.pending-*` journal + send `transfer_begin` + ONLY Chunk 0 (`0..65536`), then stop (mid-transfer crash!)
+    const contrib_db_path = try std.fmt.allocPrint(a, "{s}/.vcs/db.vcs", .{contrib_ws});
+    defer a.free(contrib_db_path);
+    const interrupted_id = "11223344556677889900aabbccddeeff";
+    var proposal_head_hex: [64]u8 = undefined;
+    {
+        var stage_arena = std.heap.ArenaAllocator.init(a);
+        defer stage_arena.deinit();
+        const sa = stage_arena.allocator();
+
+        const contrib_creds = try @import("../p2p/cli.zig").readDevice(sa, io, contrib_dev_file);
+        const caller: collab_cli.Caller = .{ .a = sa, .io = io, .path = contrib_db_path, .address = link_str, .credentials = contrib_creds, .local_network = true };
+        const Ref = struct { name: []const u8, head: []const u8 };
+        const remote_refs = try caller.result(.{ .action = .branches }, null, []Ref);
+        var known: std.ArrayList([]const u8) = .empty;
+        for (remote_refs) |r| try known.append(sa, r.head);
+
+        var cdb = try RepoDb.loadFromFile(sa, io, contrib_db_path);
+        defer cdb.deinit();
+        const bid = cdb.findBranchByName("proposals/feat-big").?;
+        const cid = cdb.branches.items[bid].head_commit;
+        const bundle_bytes = try p2p_obj.exportMissing(sa, &cdb, cid, known.items);
+        try std.testing.expect(bundle_bytes.len > 2 * 65536); // Guaranteed >= 3 chunks!
+
+        const head_h = try p2p_obj.headHash(sa, &cdb, cid);
+        proposal_head_hex = std.fmt.bytesToHex(head_h, .lower);
+        const dev_hex = try p2p_proto.hex(sa, &contrib_creds.certificate.device);
+        const scope = try p2p_proto.hex(sa, &p2p_proto.hash(try std.fmt.allocPrint(sa, "{s}:proposals/feat-big:{s}:{s}::", .{ link_str, dev_hex, interrupted_id })));
+        const pend_key = try std.fmt.allocPrint(sa, "local.pending.{s}", .{scope});
+        const pend_file = try std.fmt.allocPrint(sa, "{s}.pending-{s}", .{ contrib_db_path, scope });
+
+        const pend: collab_sync.Pending = .{
+            .id = interrupted_id,
+            .address = link_str,
+            .branch = "proposals/feat-big",
+            .base = try p2p_proto.hex(sa, &@as(p2p_proto.Hash, @splat(0))),
+            .head = &proposal_head_hex,
+            .device = dev_hex,
+            .hash = try p2p_proto.hex(sa, &p2p_proto.hash(bundle_bytes)),
+            .size = bundle_bytes.len,
+            .creating = true,
+            .download = false,
+            .seed = false,
+            .known = known.items,
+        };
+        {
+            const f = try Io.Dir.cwd().createFile(io, pend_file, .{ .permissions = .fromMode(0o600) });
+            defer f.close(io);
+            try f.writeStreamingAll(io, bundle_bytes);
+            try f.sync(io);
+        }
+        try cdb.setConfig(pend_key, try collab_store.json(sa, pend));
+        try cdb.saveToFile(io, contrib_db_path);
+
+        const deriveReqId = struct {
+            fn get(id: []const u8, action: []const u8, off: u64) [16]u8 {
+                var h = std.crypto.hash.Blake3.init(.{});
+                h.update(id);
+                h.update(action);
+                var bytes: [8]u8 = undefined;
+                std.mem.writeInt(u64, &bytes, off, .little);
+                h.update(&bytes);
+                var out: [32]u8 = undefined;
+                h.final(&out);
+                return out[0..16].*;
+            }
+        }.get;
+
+        _ = try caller.result(.{
+            .action = .transfer_begin,
+            .id = interrupted_id,
+            .target = pend.branch,
+            .base = pend.base,
+            .head = pend.head,
+            .hash = pend.hash,
+            .size = pend.size,
+            .creating = true,
+            .known = pend.known,
+        }, deriveReqId(interrupted_id, "begin", 0), collab_types.Transfer);
+
+        // Upload ONLY Chunk 0 (`0..65536`) and stop!
+        const chunk0 = bundle_bytes[0..65536];
+        const Prog = struct { offset: u64, size: u64 };
+        const prog = try caller.result(.{
+            .action = .transfer_chunk,
+            .id = interrupted_id,
+            .offset = 0,
+            .data = try p2p_proto.hex(sa, chunk0),
+            .hash = try p2p_proto.hex(sa, &p2p_proto.hash(chunk0)),
+        }, deriveReqId(interrupted_id, "chunk", 0), Prog);
+        try std.testing.expectEqual(@as(u64, 65536), prog.offset);
+    }
+
+    // Verify `peer pending` CLI sees the interrupted transfer, then run `peer publish origin proposals/feat-big`
+    // to automatically discover the journal and resume from `offset = 65536`!
+    {
+        const pend_before = try cli.executeCommandAlloc(a, io, contrib_ws, &.{ "peer", "pending" });
+        defer a.free(pend_before);
+        try std.testing.expect(std.mem.indexOf(u8, pend_before, interrupted_id) != null);
+
+        const resumed_pub = try cli.executeCommandAlloc(a, io, contrib_ws, &.{ "peer", "publish", "origin", "proposals/feat-big", "--local", "--json" });
+        defer a.free(resumed_pub);
+        try std.testing.expect(std.mem.indexOf(u8, resumed_pub, "\"ok\":true") != null);
+
+        const pend_after = try cli.executeCommandAlloc(a, io, contrib_ws, &.{ "peer", "pending" });
+        defer a.free(pend_after);
+        try std.testing.expectEqualStrings("[]\n", pend_after);
+    }
+
+    // 5. Open Proposal -> Prepare Candidate -> Approve -> Record `"ci"` Check -> Merge -> Seed Replica!
+    {
+        const open_json = try std.fmt.allocPrint(
+            a,
+            "{{\"action\":\"proposal_create\",\"id\":\"prop-1\",\"source\":\"proposals/feat-big\",\"target\":\"main\",\"head\":\"{s}\",\"title\":\"Ship 160 KiB asset\"}}",
+            .{proposal_head_hex},
+        );
+        defer a.free(open_json);
+        const p_open = try cli.executeCommandAlloc(a, io, contrib_ws, &.{ "peer", "call", link_str, contrib_dev_file, "00000000000000000000000000000006", open_json, "--local" });
+        defer a.free(p_open);
+
+        const p_prep = try cli.executeCommandAlloc(a, io, owner_ws, &.{ "peer", "call", link_str, owner_dev_file, "00000000000000000000000000000007", "{\"action\":\"proposal_prepare\",\"id\":\"prop-1\",\"expected_version\":1}", "--local" });
+        defer a.free(p_prep);
+
+        // Extract `candidate` commit hash from `proposal_prepare` response
+        const PrepEnv = struct { result: struct { candidate: []const u8, version: u64 } };
+        const prep_parsed = try std.json.parseFromSlice(PrepEnv, a, std.mem.trim(u8, p_prep, " \r\n\t"), .{ .ignore_unknown_fields = true });
+        defer prep_parsed.deinit();
+        try std.testing.expectEqual(@as(u64, 2), prep_parsed.value.result.version);
+
+        // Merging BEFORE approval & CI check MUST be rejected!
+        try std.testing.expectError(
+            error.CollaborationRejected,
+            cli.executeCommandAlloc(a, io, owner_ws, &.{ "peer", "call", link_str, owner_dev_file, "00000000000000000000000000000008", "{\"action\":\"proposal_merge\",\"id\":\"prop-1\",\"expected_version\":2}", "--local" }),
+        );
+
+        const rev_json = try std.fmt.allocPrint(a, "{{\"action\":\"proposal_approve\",\"id\":\"prop-1\",\"head\":\"{s}\",\"expected_version\":2}}", .{proposal_head_hex});
+        defer a.free(rev_json);
+        const p_rev = try cli.executeCommandAlloc(a, io, owner_ws, &.{ "peer", "call", link_str, owner_dev_file, "00000000000000000000000000000009", rev_json, "--local" });
+        defer a.free(p_rev);
+
+        const chk_json = try std.fmt.allocPrint(
+            a,
+            "{{\"action\":\"proposal_check\",\"id\":\"prop-1\",\"name\":\"ci\",\"head\":\"{s}\",\"passed\":true,\"command\":\"zig build ci\",\"environment\":\"darwin-arm64\"}}",
+            .{prep_parsed.value.result.candidate},
+        );
+        defer a.free(chk_json);
+        const p_chk = try cli.executeCommandAlloc(a, io, owner_ws, &.{ "peer", "call", link_str, owner_dev_file, "0000000000000000000000000000000a", chk_json, "--local" });
+        defer a.free(p_chk);
+
+        const p_merge = try cli.executeCommandAlloc(a, io, owner_ws, &.{ "peer", "call", link_str, owner_dev_file, "0000000000000000000000000000000b", "{\"action\":\"proposal_merge\",\"id\":\"prop-1\",\"expected_version\":2}", "--local" });
+        defer a.free(p_merge);
+        try std.testing.expect(std.mem.indexOf(u8, p_merge, "\"merged\"") != null);
+
+        // `.seed` role mirrors the >160 KiB merged `main` via multi-chunk `sync-fetch`, while admin exports full `seed` replica!
+        const sf_out = try cli.executeCommandAlloc(a, io, seed_ws, &.{ "peer", "sync-fetch", link_str, "main", seed_dev_file, "--local" });
+        defer a.free(sf_out);
+        try std.testing.expect(std.mem.indexOf(u8, sf_out, "Fetched") != null);
+
+        const s_out = try cli.executeCommandAlloc(a, io, seed_ws, &.{ "peer", "seed", link_str, owner_dev_file, seed_replica_dir, "--local" });
+        defer a.free(s_out);
+        try std.testing.expect(std.mem.indexOf(u8, s_out, "Seed created") != null);
+    }
+
+    // 6. Standby Failover: `handover_fence` freezes primary writes -> `backup` -> `restore` -> `activate-handover` -> `owner-rotate`!
+    const fence_raw = try cli.executeCommandAlloc(a, io, owner_ws, &.{ "peer", "call", link_str, owner_dev_file, "0000000000000000000000000000000c", "{\"action\":\"handover_fence\"}", "--local" });
+    defer a.free(fence_raw);
+    const FenceEnv = struct { result: struct { token: []const u8 } };
+    const fence_parsed = try std.json.parseFromSlice(FenceEnv, a, std.mem.trim(u8, fence_raw, " \r\n\t"), .{ .ignore_unknown_fields = true });
+    defer fence_parsed.deinit();
+
+    // Old primary MUST now reject any new mutation (`AuthorityFenced` -> `CollaborationRejected`)!
+    try std.testing.expectError(
+        error.CollaborationRejected,
+        cli.executeCommandAlloc(a, io, owner_ws, &.{ "peer", "call", link_str, owner_dev_file, "0000000000000000000000000000000d", "{\"action\":\"task_create\",\"id\":\"stale-write\",\"title\":\"must fail\"}", "--local" }),
+    );
+
+    // Stop server cleanly so admin can snapshot & promote standby replica
+    p2p_life.stopping.store(true, .release);
+    srv_th.join();
+    srv_stopped = true;
+    if (srv_err) |e| return e;
+
+    {
+        const b_out = try cli.executeCommandAlloc(a, io, server_repo_ws, &.{ "peer", "backup", backup_file });
+        defer a.free(b_out);
+        const r_out = try cli.executeCommandAlloc(a, io, root, &.{ "peer", "restore", backup_file, standby_dir });
+        defer a.free(r_out);
+        const act_out = try cli.executeCommandAlloc(a, io, standby_dir, &.{ "peer", "activate-handover", owner_key_file, fence_parsed.value.result.token, "--security-current" });
+        defer a.free(act_out);
+        const rot_out = try cli.executeCommandAlloc(a, io, standby_dir, &.{ "peer", "owner-rotate", owner_key_file, next_owner_key_file });
+        defer a.free(rot_out);
+        try std.testing.expect(std.mem.indexOf(u8, rot_out, next_owner_pub_hex) != null);
+
+        const fsck_standby = try cli.executeCommandAlloc(a, io, standby_dir, &.{"fsck"});
+        defer a.free(fsck_standby);
+        try std.testing.expect(std.mem.indexOf(u8, fsck_standby, "fsck ok") != null);
+
+        const fsck_seed = try cli.executeCommandAlloc(a, io, seed_replica_dir, &.{"fsck"});
+        defer a.free(fsck_seed);
+        try std.testing.expect(std.mem.indexOf(u8, fsck_seed, "fsck ok") != null);
+
+        // Materialize `assets.bin` from `main` HEAD (`@`) in the promoted standby checkout and verify byte-for-byte parity!
+        const co_asset = try cli.executeCommandAlloc(a, io, standby_dir, &.{ "restore", "assets.bin", "main" });
+        defer a.free(co_asset);
+        const promoted_asset = try std.fmt.allocPrint(a, "{s}/assets.bin", .{standby_dir});
+        defer a.free(promoted_asset);
+        const disk_bytes = try Io.Dir.cwd().readFileAlloc(io, promoted_asset, a, .limited(256 * 1024));
+        defer a.free(disk_bytes);
+        try std.testing.expectEqualSlices(u8, big_payload, disk_bytes);
+    }
+}

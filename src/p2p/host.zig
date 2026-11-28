@@ -118,6 +118,7 @@ const Context = if (options.iroh) struct {
     requests: std.atomic.Value(u64) = .init(0),
     failures: std.atomic.Value(u64) = .init(0),
     started: i64 = 0,
+    io_timeout_ms: u64 = 15000,
     fn run(self: *@This()) void {
         while (!lifecycle.stopping.load(.acquire)) {
             var connection = self.endpoint.acceptTimeout(250) catch continue;
@@ -133,7 +134,7 @@ const Context = if (options.iroh) struct {
         var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
         defer arena.deinit();
         const a = arena.allocator();
-        var channel = try connection.accept();
+        var channel = try connection.acceptTimeout(self.io_timeout_ms);
         defer channel.deinit();
         const stream = channel.stream();
         const opener = try p.Opener.decode(try stream.receive(a));
@@ -144,27 +145,29 @@ const Context = if (options.iroh) struct {
         const envelope = try stream.receive(a);
         const now = db_mod.currentUnixTimestampSec();
         const verified = try session.verify(challenge, envelope, now);
-        var route: ?@import("../server/registry.zig").Entry = null;
-        defer if (route) |entry| {
-            if (self.registry_path) |rpath| {
-                var released = false;
-                var attempt: usize = 0;
-                while (attempt < 5 and !released) : (attempt += 1) {
-                    if (Registry.open(a, rpath)) |reg| {
-                        defer reg.close();
-                        if (reg.release(entry.project)) |_| {
-                            released = true;
-                        } else |err| {
-                            if (err != error.RepositoryBusy) break;
-                        }
-                    } else |_| {}
-                    if (!released) self.io.sleep(.fromMilliseconds(10), .awake) catch {};
-                }
-                if (!released) std.log.warn("server admission release failed after retries", .{});
-            }
-            entry.deinit(a);
-        };
         const response = blk: {
+            // Release multi-tenant admission immediately when repository execution ends,
+            // BEFORE streaming `response` or waiting on the remote peer's `"OK"` ack.
+            var route: ?@import("../server/registry.zig").Entry = null;
+            defer if (route) |entry| {
+                if (self.registry_path) |rpath| {
+                    var released = false;
+                    var attempt: usize = 0;
+                    while (attempt < 5 and !released) : (attempt += 1) {
+                        if (Registry.open(a, rpath)) |reg| {
+                            defer reg.close();
+                            if (reg.release(entry.project)) |_| {
+                                released = true;
+                            } else |err| {
+                                if (err != error.RepositoryBusy) break;
+                            }
+                        } else |_| {}
+                        if (!released) self.io.sleep(.fromMilliseconds(10), .awake) catch {};
+                    }
+                    if (!released) std.log.warn("server admission release failed after retries", .{});
+                }
+                entry.deinit(a);
+            };
             const db_path = if (self.registry_path) |path| routed: {
                 const reg = try Registry.open(a, path);
                 defer reg.close();
@@ -465,5 +468,551 @@ test "p2p. Iroh manager routes two repositories without sharing permissions or c
         if (failure) |err| return err;
         const rows = try registry.list(a);
         for (rows) |row| try std.testing.expectEqual(@as(u32, 0), row.active);
+    }
+}
+
+
+test "p2p. Iroh MITM relay & cross-connection envelope replay rejected by TLS exporter channel binding" {
+    if (comptime !options.iroh) return error.SkipZigTest else {
+        const a = std.testing.allocator;
+        const io = std.testing.io;
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+        defer a.free(root);
+        const db_path = try std.fmt.allocPrint(a, "{s}/target.vcs", .{root});
+        defer a.free(db_path);
+        const out_path = try std.fmt.allocPrint(a, "{s}/serve.json", .{root});
+        defer a.free(out_path);
+
+        const identity = @import("identity.zig");
+        const client = @import("client.zig");
+        const objects = @import("objects.zig");
+        const owner = try identity.KeyPair.generateDeterministic(@splat(0x21));
+        const device = try identity.KeyPair.generateDeterministic(@splat(0x22));
+        const creds: identity.Credentials = .{
+            .key = device,
+            .certificate = try identity.Certificate.issue(owner, device.public_key.toBytes(), std.math.maxInt(i64)),
+        };
+
+        var db = try db_mod.RepoDb.initNew(a, root);
+        defer db.deinit();
+        try db.editFile(0, "secret.txt", "top-secret-payload");
+        const initial_head = try db.commitWorktree(0, "owner", "init");
+        try adapter_mod.initialize(&db, @splat(0x33), owner.public_key.toBytes());
+        try db.saveToFile(io, db_path);
+
+        // 1. Exercise production `serveOutput(..., once = true, json = true)` for legitimate baseline
+        {
+            const ServeOnce = struct {
+                fn run(alloc: std.mem.Allocator, io_h: std.Io, p_db: []const u8, p_out: []const u8, err_out: *?anyerror) void {
+                    var f = std.Io.Dir.cwd().createFile(io_h, p_out, .{}) catch |e| {
+                        err_out.* = e;
+                        return;
+                    };
+                    defer f.close(io_h);
+                    var wbuf: [4096]u8 = undefined;
+                    var fw = f.writer(io_h, &wbuf);
+                    serveOutput(alloc, io_h, p_db, @splat(0x44), true, true, &fw.interface, true) catch |e| {
+                        err_out.* = e;
+                        return;
+                    };
+                    fw.interface.flush() catch {};
+                }
+            };
+            var serve_err: ?anyerror = null;
+            const th = try std.Thread.spawn(.{}, ServeOnce.run, .{ a, io, db_path, out_path, &serve_err });
+            var host_addr_text: ?[]u8 = null;
+            defer if (host_addr_text) |t| a.free(t);
+            for (0..200) |_| {
+                if (std.Io.Dir.cwd().readFileAlloc(io, out_path, a, .limited(65536))) |bytes| {
+                    defer a.free(bytes);
+                    if (std.mem.indexOf(u8, bytes, "\"event\":\"project\"") != null) {
+                        var lines = std.mem.splitScalar(u8, bytes, '\n');
+                        if (lines.next()) |first_line| {
+                            const Ready = struct { address: []const u8 };
+                            const parsed = try std.json.parseFromSlice(Ready, a, first_line, .{ .ignore_unknown_fields = true });
+                            defer parsed.deinit();
+                            host_addr_text = try a.dupe(u8, parsed.value.address);
+                            break;
+                        }
+                    }
+                } else |_| {}
+                io.sleep(.fromMilliseconds(15), .awake) catch {};
+            }
+            try std.testing.expect(host_addr_text != null);
+            const req_ok: p.Request = .{ .project = @splat(0x33), .id = @splat(0x01), .operation = .fetch, .branch = "main", .expected = @splat(0), .proposed = @splat(0) };
+            const resp = try client.exchange(a, io, @splat(0x45), host_addr_text.?, true, creds, req_ok);
+            defer a.free(resp);
+            try std.testing.expect(std.mem.indexOf(u8, resp, "top-secret-payload") != null);
+            th.join();
+            if (serve_err) |e| return e;
+        }
+
+        // 2. Live QUIC MITM Relay + Cross-Connection Signed Envelope Replay Attack
+        var real_ep = try transport.Endpoint.bind(io, @splat(0x46), true);
+        defer real_ep.deinit();
+        var real_addr = try real_ep.address();
+        defer real_addr.deinit();
+        const real_text = try real_ep.addressText(a);
+        defer a.free(real_text);
+
+        var ctx: Context = .{ .endpoint = &real_ep, .endpoint_id = real_addr.id(), .project = @splat(0x33), .db_path = db_path, .io = io, .io_timeout_ms = 500 };
+        var stop_host: std.atomic.Value(bool) = .init(false);
+        const HostWorker = struct {
+            fn run(c_ptr: *Context, stop: *std.atomic.Value(bool)) void {
+                while (!stop.load(.acquire)) {
+                    var conn = c_ptr.endpoint.acceptTimeout(100) catch continue;
+                    defer conn.deinit();
+                    c_ptr.handle(&conn) catch {};
+                }
+            }
+        };
+        const host_th = try std.Thread.spawn(.{}, HostWorker.run, .{ &ctx, &stop_host });
+        defer {
+            stop_host.store(true, .release);
+            host_th.join();
+        }
+
+        // 2a. MITM Relay: victim dials `mitm_ep`; `mitm_ep` forwards `Opener` to `real_ep` and relays `real_ep`'s challenge back.
+        // Victim's `client.exchange` MUST abort with `error.InvalidChannelBinding`!
+        var mitm_ep = try transport.Endpoint.bind(io, @splat(0x47), true);
+        defer mitm_ep.deinit();
+        const mitm_text = try mitm_ep.addressText(a);
+        defer a.free(mitm_text);
+
+        const MitmRelay = struct {
+            fn run(alloc: std.mem.Allocator, m_ep: *transport.Endpoint, target_text: []const u8, io_h: std.Io) void {
+                var victim_conn = m_ep.acceptTimeout(2000) catch return;
+                defer victim_conn.deinit();
+                var victim_ch = victim_conn.acceptTimeout(1000) catch return;
+                defer victim_ch.deinit();
+                const v_stream = victim_ch.stream();
+                const opener_bytes = v_stream.receive(alloc) catch return;
+                defer alloc.free(opener_bytes);
+
+                var up_ep = transport.Endpoint.bind(io_h, @splat(0x48), true) catch return;
+                defer up_ep.deinit();
+                var t_addr = transport.Address.parse(alloc, target_text) catch return;
+                defer t_addr.deinit();
+                var up_conn = up_ep.connect(t_addr) catch return;
+                defer up_conn.deinit();
+                var up_ch = up_conn.open() catch return;
+                defer up_ch.deinit();
+                const u_stream = up_ch.stream();
+                u_stream.send(opener_bytes) catch return;
+                const real_hello = u_stream.receive(alloc) catch return;
+                defer alloc.free(real_hello);
+                // Relay `real_ep`'s challenge (or even rewrite `.endpoint` to `mitm_ep`'s ID while keeping `.nonce`)
+                var forged_challenge = session.Challenge.decode(real_hello) catch return;
+                var m_addr = m_ep.address() catch return;
+                defer m_addr.deinit();
+                forged_challenge.endpoint = m_addr.id();
+                v_stream.send(&forged_challenge.encode()) catch return;
+            }
+        };
+        const mitm_th = try std.Thread.spawn(.{}, MitmRelay.run, .{ a, &mitm_ep, real_text, io });
+        const victim_req: p.Request = .{ .project = @splat(0x33), .id = @splat(0x02), .operation = .fetch, .branch = "main", .expected = @splat(0), .proposed = @splat(0) };
+        try std.testing.expectError(error.InvalidChannelBinding, client.exchange(a, io, @splat(0x49), mitm_text, true, creds, victim_req));
+        mitm_th.join();
+
+        // 2b. Cross-connection signed envelope replay: sign a valid publish envelope on `conn_a`, then replay it on `conn_b`!
+        var atk_repo = try db_mod.RepoDb.initNew(a, ".");
+        defer atk_repo.deinit();
+        try atk_repo.editFile(0, "pwn.txt", "replayed");
+        const atk_head = try atk_repo.commitWorktree(0, "atk", "replay");
+        const atk_bundle = try objects.exportHead(a, &atk_repo, atk_head);
+        defer a.free(atk_bundle);
+        const pub_req: p.Request = .{
+            .project = @splat(0x33),
+            .id = @splat(0x03),
+            .operation = .publish,
+            .create_branch = true,
+            .branch = "replayed-branch",
+            .expected = @splat(0),
+            .proposed = atk_repo.computeCommitStructuralHash(atk_head),
+            .payload = atk_bundle,
+        };
+
+        var parsed_real = try transport.Address.parse(a, real_text);
+        defer parsed_real.deinit();
+        var client_ep = try transport.Endpoint.bind(io, @splat(0x4a), true);
+        defer client_ep.deinit();
+
+        const stolen_envelope = blk_steal: {
+            var conn_a = try client_ep.connect(parsed_real);
+            defer conn_a.deinit();
+            var ch_a = try conn_a.open();
+            defer ch_a.deinit();
+            const st_a = ch_a.stream();
+            try st_a.send(&(p.Opener{ .project = pub_req.project }).encode());
+            const hello_a = try st_a.receive(a);
+            defer a.free(hello_a);
+            const chal_a = try session.Challenge.decode(hello_a);
+            break :blk_steal try session.envelope(a, chal_a, creds, pub_req);
+        };
+        defer a.free(stolen_envelope);
+
+        {
+            var conn_b = try client_ep.connect(parsed_real);
+            defer conn_b.deinit();
+            var ch_b = try conn_b.open();
+            defer ch_b.deinit();
+            const st_b = ch_b.stream();
+            try st_b.send(&(p.Opener{ .project = pub_req.project }).encode());
+            const hello_b = try st_b.receive(a);
+            defer a.free(hello_b);
+            // Replay `stolen_envelope` (signed for `conn_a`'s TLS exporter nonce) onto `conn_b`!
+            try st_b.send(stolen_envelope);
+            if (st_b.receive(a)) |unexpected| {
+                defer a.free(unexpected);
+                return error.TestExpectedReplayRejection;
+            } else |_| {}
+        }
+
+        // Verify repository was NEVER mutated by the cross-connection replay!
+        var check_db = try db_mod.RepoDb.loadFromFile(a, io, db_path);
+        defer check_db.deinit();
+        try std.testing.expect(check_db.findBranchByName("replayed-branch") == null);
+        try std.testing.expectEqual(initial_head, check_db.branches.items[0].head_commit);
+    }
+}
+
+test "p2p. Iroh Slowloris half-open streams & post-response missing-OK slot starvation defense" {
+    if (comptime !options.iroh) return error.SkipZigTest else {
+        const a = std.testing.allocator;
+        const io = std.testing.io;
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+        defer a.free(root);
+        const registry_path = try std.fmt.allocPrint(a, "{s}/manager.sqlite", .{root});
+        defer a.free(registry_path);
+        const repo_path = try std.fmt.allocPrint(a, "{s}/alpha.vcs", .{root});
+        defer a.free(repo_path);
+
+        const identity = @import("identity.zig");
+        const client = @import("client.zig");
+        const owner = try identity.KeyPair.generateDeterministic(@splat(0x51));
+        const reader = try identity.KeyPair.generateDeterministic(@splat(0x52));
+        const dev_owner = try identity.KeyPair.generateDeterministic(@splat(0x53));
+        const dev_reader = try identity.KeyPair.generateDeterministic(@splat(0x54));
+        const owner_creds: identity.Credentials = .{ .key = dev_owner, .certificate = try identity.Certificate.issue(owner, dev_owner.public_key.toBytes(), std.math.maxInt(i64)) };
+        const reader_creds: identity.Credentials = .{ .key = dev_reader, .certificate = try identity.Certificate.issue(reader, dev_reader.public_key.toBytes(), std.math.maxInt(i64)) };
+
+        var db = try db_mod.RepoDb.initNew(a, root);
+        defer db.deinit();
+        try db.editFile(0, "readme.md", "resilient against slowloris");
+        _ = try db.commitWorktree(0, "owner", "c1");
+        try adapter_mod.initialize(&db, @splat(0x61), owner.public_key.toBytes());
+        try adapter_mod.grant(&db, owner, reader.public_key.toBytes(), .reader, "main", std.math.maxInt(i64));
+        try db.saveToFile(io, repo_path);
+
+        try Registry.init(a, io, registry_path, root, @splat(0x62), owner.public_key.toBytes());
+        {
+            const reg = try Registry.open(a, registry_path);
+            defer reg.close();
+            try reg.register(@splat(0x61), "alpha", repo_path);
+            try reg.setLimit(@splat(0x61), 2); // Only 2 concurrent repository admissions allowed!
+        }
+
+        var endpoint = try transport.Endpoint.bind(io, @splat(0x63), true);
+        defer endpoint.deinit();
+        var ep_addr = try endpoint.address();
+        defer ep_addr.deinit();
+        const addr_text = try endpoint.addressText(a);
+        defer a.free(addr_text);
+
+        var context: Context = .{
+            .endpoint = &endpoint,
+            .endpoint_id = ep_addr.id(),
+            .project = @splat(0),
+            .db_path = "",
+            .registry_path = registry_path,
+            .io = io,
+            .io_timeout_ms = 350,
+        };
+        var stop: std.atomic.Value(bool) = .init(false);
+        const PoolWorker = struct {
+            fn run(c_ptr: *Context, stop_flag: *std.atomic.Value(bool)) void {
+                while (!stop_flag.load(.acquire)) {
+                    var conn = c_ptr.endpoint.acceptTimeout(100) catch continue;
+                    defer conn.deinit();
+                    c_ptr.handle(&conn) catch {};
+                }
+            }
+        };
+        var workers: [4]std.Thread = undefined;
+        for (&workers) |*w| w.* = try std.Thread.spawn(.{}, PoolWorker.run, .{ &context, &stop });
+        defer {
+            stop.store(true, .release);
+            for (workers) |w| w.join();
+        }
+
+        var target_addr = try transport.Address.parse(a, addr_text);
+        defer target_addr.deinit();
+        var atk_ep = try transport.Endpoint.bind(io, @splat(0x64), true);
+        defer atk_ep.deinit();
+
+        // 1. Half-open QUIC connection that NEVER opens a bidirectional stream
+        var half_open_no_bi = try atk_ep.connect(target_addr);
+        defer half_open_no_bi.deinit();
+
+        // 2. Half-open stream that sends Opener, reads Challenge, and stalls without sending Envelope
+        var half_open_conn = try atk_ep.connect(target_addr);
+        defer half_open_conn.deinit();
+        var half_open_ch = try half_open_conn.open();
+        defer half_open_ch.deinit();
+        try half_open_ch.stream().send(&(p.Opener{ .project = @splat(0x61) }).encode());
+        const ignored_hello = try half_open_ch.stream().receive(a);
+        defer a.free(ignored_hello);
+
+        // 3. Post-response missing-"OK" Slowloris attack:
+        //    Open 2 authenticated reader streams (matching `max_active = 2`!), receive full fetch responses,
+        //    and intentionally REFUSE to send `"OK"` while keeping both streams open!
+        var slow_ep_1 = try transport.Endpoint.bind(io, @splat(0x65), true);
+        defer slow_ep_1.deinit();
+        var slow_ep_2 = try transport.Endpoint.bind(io, @splat(0x66), true);
+        defer slow_ep_2.deinit();
+
+        const openSlowReader = struct {
+            fn start(alloc: std.mem.Allocator, ep: *transport.Endpoint, addr: transport.Address, creds: identity.Credentials, req_id: [16]u8) !struct { conn: transport.Connection, ch: transport.Channel } {
+                var conn = try ep.connect(addr);
+                errdefer conn.deinit();
+                var ch = try conn.open();
+                errdefer ch.deinit();
+                const st = ch.stream();
+                const req: p.Request = .{ .project = @splat(0x61), .id = req_id, .operation = .fetch, .branch = "main", .expected = @splat(0), .proposed = @splat(0) };
+                try st.send(&(p.Opener{ .project = req.project }).encode());
+                const hello = try st.receive(alloc);
+                defer alloc.free(hello);
+                const chal = try session.Challenge.decode(hello);
+                const env = try session.envelope(alloc, chal, creds, req);
+                defer alloc.free(env);
+                try st.send(env);
+                const resp = try st.receive(alloc);
+                defer alloc.free(resp);
+                try std.testing.expect(resp.len > 1 and resp[0] == @backingInt(p.Status.accepted));
+                // Intentionally DO NOT send "OK"! Keep `conn` and `ch` alive!
+                return .{ .conn = conn, .ch = ch };
+            }
+        }.start;
+
+        var slow1 = try openSlowReader(a, &slow_ep_1, target_addr, reader_creds, @splat(0x71));
+        defer {
+            slow1.ch.deinit();
+            slow1.conn.deinit();
+        }
+        var slow2 = try openSlowReader(a, &slow_ep_2, target_addr, reader_creds, @splat(0x72));
+        defer {
+            slow2.ch.deinit();
+            slow2.conn.deinit();
+        }
+
+        // Wait for the 2 half-open connections (350ms timeout) to clear at least 1 worker, while `slow1` & `slow2`
+        // (or right away on the remaining workers): legitimate owner MUST NOT hit `error.RepositoryBusy`!
+        io.sleep(.fromMilliseconds(400), .awake) catch {};
+        var slow3 = try openSlowReader(a, &slow_ep_1, target_addr, reader_creds, @splat(0x73));
+        defer {
+            slow3.ch.deinit();
+            slow3.conn.deinit();
+        }
+        var slow4 = try openSlowReader(a, &slow_ep_2, target_addr, reader_creds, @splat(0x74));
+        defer {
+            slow4.ch.deinit();
+            slow4.conn.deinit();
+        }
+
+        // Both `slow3` and `slow4` are actively parked inside `handle()` waiting for `"OK"` RIGHT NOW (`max_active == 2`)!
+        // Because `route` was released BEFORE `stream.send(response)` / `stream.receive(a)`, owner succeeds immediately!
+        const owner_req: p.Request = .{ .project = @splat(0x61), .id = @splat(0x75), .operation = .fetch, .branch = "main", .expected = @splat(0), .proposed = @splat(0) };
+        const owner_resp = try client.exchange(a, io, @splat(0x67), addr_text, true, owner_creds, owner_req);
+        defer a.free(owner_resp);
+        try std.testing.expect(std.mem.indexOf(u8, owner_resp, "resilient against slowloris") != null);
+
+        // Verify all registry admissions cleanly returned to 0!
+        const reg = try Registry.open(a, registry_path);
+        defer reg.close();
+        const entries = try reg.list(a);
+        defer {
+            for (entries) |e| e.deinit(a);
+            a.free(entries);
+        }
+        try std.testing.expectEqual(@as(u32, 0), entries[0].active);
+    }
+}
+
+test "p2p. Iroh 4-worker serveManager concurrent contention & SIGINT lifecycle drain" {
+    if (comptime !options.iroh) return error.SkipZigTest else {
+        const a = std.testing.allocator;
+        const io = std.testing.io;
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+        defer a.free(root);
+        const registry_path = try std.fmt.allocPrint(a, "{s}/manager.sqlite", .{root});
+        defer a.free(registry_path);
+        const repo_path = try std.fmt.allocPrint(a, "{s}/shared.vcs", .{root});
+        defer a.free(repo_path);
+        const log_path = try std.fmt.allocPrint(a, "{s}/manager.log", .{root});
+        defer a.free(log_path);
+
+        const identity = @import("identity.zig");
+        const client = @import("client.zig");
+        const owner = try identity.KeyPair.generateDeterministic(@splat(0x81));
+        const dev = try identity.KeyPair.generateDeterministic(@splat(0x82));
+        const creds: identity.Credentials = .{ .key = dev, .certificate = try identity.Certificate.issue(owner, dev.public_key.toBytes(), std.math.maxInt(i64)) };
+
+        var db = try db_mod.RepoDb.initNew(a, root);
+        defer db.deinit();
+        try db.editFile(0, "main.zig", "pub fn main() void {}\n");
+        _ = try db.commitWorktree(0, "owner", "init");
+        try adapter_mod.initialize(&db, @splat(0x83), owner.public_key.toBytes());
+        try db.saveToFile(io, repo_path);
+
+        try Registry.init(a, io, registry_path, root, @splat(0x84), owner.public_key.toBytes());
+        {
+            const reg = try Registry.open(a, registry_path);
+            defer reg.close();
+            try reg.register(@splat(0x83), "shared", repo_path);
+            try reg.setLimit(@splat(0x83), 4);
+        }
+
+        // Launch the real production `serveManager` (`once = false` -> 4 worker threads + `lifecycle.Guard`)!
+        const ManagerRunner = struct {
+            fn run(alloc: std.mem.Allocator, io_h: std.Io, reg_p: []const u8, log_p: []const u8, err_out: *?anyerror) void {
+                var f = std.Io.Dir.cwd().createFile(io_h, log_p, .{}) catch |e| {
+                    err_out.* = e;
+                    return;
+                };
+                defer f.close(io_h);
+                var wbuf: [4096]u8 = undefined;
+                var fw = f.writer(io_h, &wbuf);
+                serveManager(alloc, io_h, reg_p, @splat(0x85), true, false, &fw.interface) catch |e| {
+                    err_out.* = e;
+                    return;
+                };
+                fw.interface.flush() catch {};
+            }
+        };
+        var mgr_err: ?anyerror = null;
+        const mgr_th = try std.Thread.spawn(.{}, ManagerRunner.run, .{ a, io, registry_path, log_path, &mgr_err });
+        var stopped = false;
+        defer if (!stopped) {
+            lifecycle.stopping.store(true, .release);
+            mgr_th.join();
+        };
+
+        var addr_text: ?[]u8 = null;
+        defer if (addr_text) |t| a.free(t);
+        for (0..200) |_| {
+            if (std.Io.Dir.cwd().readFileAlloc(io, log_path, a, .limited(65536))) |bytes| {
+                defer a.free(bytes);
+                if (std.mem.indexOf(u8, bytes, "shared: zigvcs://") != null) {
+                    var lines = std.mem.splitScalar(u8, bytes, '\n');
+                    if (lines.next()) |line0| {
+                        if (std.mem.startsWith(u8, line0, "Peer address: ")) {
+                            addr_text = try a.dupe(u8, std.mem.trim(u8, line0["Peer address: ".len..], " \r\t"));
+                            break;
+                        }
+                    }
+                }
+            } else |_| {}
+            io.sleep(.fromMilliseconds(15), .awake) catch {};
+        }
+        try std.testing.expect(addr_text != null);
+
+        // Verify `lifecycle.Guard` rejects a second simultaneous host in the same process!
+        if (@import("builtin").os.tag != .windows and @import("builtin").os.tag != .wasi) {
+            try std.testing.expectError(error.PeerHostAlreadyRunning, lifecycle.Guard.install());
+        }
+
+        // Hammer the 4-worker pool from 6 concurrent client threads mixing `.fetch` (shared lock) and `.rpc` (`task_create` exclusive lock)!
+        const ClientHammer = struct {
+            fn run(idx: u8, io_h: std.Io, target: []const u8, cr: identity.Credentials, err_slot: *?anyerror) void {
+                var arena_inst = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+                defer arena_inst.deinit();
+                const ca = arena_inst.allocator();
+
+                for (0..3) |iter| {
+                    var req_id: [16]u8 = @splat(idx + 1);
+                    req_id[1] = @intCast(iter);
+                    const is_write = ((idx + iter) % 2 == 0);
+                    const payload = if (is_write)
+                        (std.fmt.allocPrint(ca, "{{\"action\":\"task_create\",\"id\":\"t-{d}-{d}\",\"title\":\"load-{d}\"}}", .{ idx, iter, iter }) catch |e| {
+                            err_slot.* = e;
+                            return;
+                        })
+                    else
+                        "";
+                    const req: p.Request = .{
+                        .project = @splat(0x83),
+                        .id = req_id,
+                        .operation = if (is_write) .rpc else .fetch,
+                        .branch = if (is_write) "project" else "main",
+                        .expected = @splat(0),
+                        .proposed = @splat(0),
+                        .payload = payload,
+                    };
+                    var seed: [32]u8 = @splat(0x90 + idx);
+                    seed[0] = @intCast(iter);
+                    var attempt: usize = 0;
+                    while (true) : (attempt += 1) {
+                        if (client.exchange(ca, io_h, seed, target, true, cr, req)) |resp| {
+                            if (is_write and std.mem.indexOf(u8, resp, "\"ok\":true") == null) {
+                                err_slot.* = error.UnexpectedRpcFailure;
+                                return;
+                            }
+                            break;
+                        } else |err| {
+                            if (err == error.RepositoryBusy and attempt < 8) {
+                                io_h.sleep(.fromMilliseconds(20), .awake) catch {};
+                                continue;
+                            }
+                            err_slot.* = err;
+                            return;
+                        }
+                    }
+                }
+            }
+        };
+
+        var client_errs: [6]?anyerror = @splat(null);
+        var client_threads: [6]std.Thread = undefined;
+        for (0..6) |i| {
+            client_threads[i] = try std.Thread.spawn(.{}, ClientHammer.run, .{ @as(u8, @intCast(i)), io, addr_text.?, creds, &client_errs[i] });
+        }
+        for (client_threads) |th| th.join();
+        for (client_errs) |ce| if (ce) |e| return e;
+
+        // Trigger the actual `SIGINT` signal handler installed by `lifecycle.Guard` and verify clean drain!
+        if (@import("builtin").os.tag != .windows and @import("builtin").os.tag != .wasi) {
+            _ = std.c.raise(.INT);
+        } else {
+            lifecycle.stopping.store(true, .release);
+        }
+        mgr_th.join();
+        stopped = true;
+        if (mgr_err) |e| return e;
+
+        const final_log = try std.Io.Dir.cwd().readFileAlloc(io, log_path, a, .limited(65536));
+        defer a.free(final_log);
+        try std.testing.expect(std.mem.indexOf(u8, final_log, "Stopped serving; active requests drained.") != null);
+
+        const reg = try Registry.open(a, registry_path);
+        defer reg.close();
+        const entries = try reg.list(a);
+        defer {
+            for (entries) |e| e.deinit(a);
+            a.free(entries);
+        }
+        try std.testing.expectEqual(@as(u32, 0), entries[0].active);
+
+        var final_db = try db_mod.RepoDb.loadFromFile(a, io, repo_path);
+        defer final_db.deinit();
+        _ = try final_db.verifyIntegrity();
+        var ev_arena = std.heap.ArenaAllocator.init(a);
+        defer ev_arena.deinit();
+        try (@import("../collab/store.zig").Store{ .db = &final_db, .allocator = ev_arena.allocator() }).verifyEvents();
     }
 }

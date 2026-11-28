@@ -129,12 +129,15 @@ pub const Connection = struct {
         try check(c.zig_vcs_wait_closed_timeout(&self.raw, 2000));
     }
     pub fn open(self: *Connection) !Channel {
-        return self.channel(false);
+        return self.channel(false, timeout_ms);
     }
     pub fn accept(self: *Connection) !Channel {
-        return self.channel(true);
+        return self.channel(true, timeout_ms);
     }
-    fn channel(self: *Connection, incoming: bool) !Channel {
+    pub fn acceptTimeout(self: *Connection, wait_ms: u64) !Channel {
+        return self.channel(true, wait_ms);
+    }
+    fn channel(self: *Connection, incoming: bool, wait_ms: u64) !Channel {
         if (self.raw == null) return error.TransportFailure;
         var send = c.send_stream_default();
         if (send == null) return error.TransportFailure;
@@ -145,9 +148,10 @@ pub const Connection = struct {
             return error.TransportFailure;
         }
         errdefer c.recv_stream_free(recv);
-        if (incoming) try check(c.zig_vcs_accept_bi_timeout(&self.raw, &send, &recv, timeout_ms)) else try check(c.connection_open_bi(&self.raw, &send, &recv));
+        if (incoming) try check(c.zig_vcs_accept_bi_timeout(&self.raw, &send, &recv, wait_ms)) else try check(c.connection_open_bi(&self.raw, &send, &recv));
         const now_ms = std.Io.Clock.awake.now(self.io).toMilliseconds();
-        return .{ .send = send, .recv = recv, .io = self.io, .deadline = now_ms + 30000, .hard_deadline = now_ms + 120000 };
+        const idle_window_ms: i64 = if (incoming) @intCast(@min(wait_ms, 30000)) else 30000;
+        return .{ .send = send, .recv = recv, .io = self.io, .deadline = now_ms + idle_window_ms, .hard_deadline = now_ms + 120000 };
     }
 };
 pub const Channel = struct {

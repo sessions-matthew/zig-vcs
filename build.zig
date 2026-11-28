@@ -239,7 +239,7 @@ pub fn build(b: *std.Build) void {
     run_fuzz_cov.addArg("--filter=fuzz.");
     run_fuzz_cov.addArg("--fuzz-ms=1500");
     run_fuzz_cov.addPassthruArgs();
-    const fuzz_cov_step = b.step("fuzz-cov", "Run SanitizerCoverage-guided mutation fuzzer across all 8 untrusted parser & algebra targets");
+    const fuzz_cov_step = b.step("fuzz-cov", "Run SanitizerCoverage-guided mutation fuzzer across all 12 untrusted parser, attacker & algebra targets");
     fuzz_cov_step.dependOn(&run_fuzz_cov.step);
 
     // Native Zig 0.17 `libfuzzer` server step (`zig build test-fuzz -- --fuzz=10s`).
@@ -248,4 +248,17 @@ pub fn build(b: *std.Build) void {
     run_libfuzzer.addPassthruArgs();
     const test_fuzz_step = b.step("test-fuzz", "Run fuzz targets via Zig's built-in test runner (supports -- --fuzz=10s)");
     test_fuzz_step.dependOn(&run_libfuzzer.step);
+
+    // Unified CI verification gate: Lean 4 formal proofs + TLA+ model checker + unit/E2E tests +
+    // 12 greybox/attacker fuzzers + SanitizerCoverage >= 67.5% production line-coverage gate.
+    const run_ci_cov = b.addRunArtifact(cov_tests);
+    run_ci_cov.addArg("--min-line-pct=67.5");
+    run_ci_cov.step.dependOn(&run_fuzz_cov.step);
+    run_ci_cov.step.dependOn(&run_mod_tests.step);
+
+    const ci_step = b.step("ci", "Run full CI gate (Lean 4 proofs, TLA+, tests, 12 fuzzers, and >=67.5% coverage floor)");
+    ci_step.dependOn(b.getInstallStep());
+    ci_step.dependOn(prove_step);
+    ci_step.dependOn(&run_exe_tests.step);
+    ci_step.dependOn(&run_ci_cov.step);
 }
