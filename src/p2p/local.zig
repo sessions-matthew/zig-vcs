@@ -25,6 +25,25 @@ fn key(a: A, name: []const u8) ![]u8 {
     if (!valid(name)) return error.InvalidPeerName;
     return std.fmt.allocPrint(a, "{s}{s}", .{ prefix, name });
 }
+pub fn hasPeer(a: A, db: *const db_mod.RepoDb, name: []const u8) bool {
+    const cfg_key = key(a, name) catch return false;
+    defer a.free(cfg_key);
+    return db.getConfig(cfg_key) != null;
+}
+
+pub fn defaultPeerName(db: *const db_mod.RepoDb) ?[]const u8 {
+    var single: ?[]const u8 = null;
+    var count: usize = 0;
+    for (db.configs.items) |cfg| {
+        if (!std.mem.startsWith(u8, cfg.name, prefix)) continue;
+        const pname = cfg.name[prefix.len..];
+        if (eq(pname, "origin")) return "origin";
+        single = pname;
+        count += 1;
+    }
+    return if (count == 1) single else null;
+}
+
 pub fn resolve(a: A, db: *const db_mod.RepoDb, name: []const u8) !Peer {
     const text = db.getConfig(try key(a, name)) orelse return error.UnknownNamedPeer;
     const value = try std.json.parseFromSliceLeaky(Peer, a, text, .{ .allocate = .alloc_always });
@@ -156,7 +175,10 @@ pub fn execute(backing: A, io: std.Io, workspace: []const u8, raw: []const []con
 
 /// Names select saved, pinned connections. Publication defaults never force-replace history.
 pub fn syncNamed(backing: A, io: std.Io, workspace: []const u8, args: []const []const u8, out: *std.Io.Writer) !bool {
-    if (!eq(args[0], "fetch") and !eq(args[0], "publish")) return false;
+    const is_pull = eq(args[0], "pull");
+    const is_fetch = eq(args[0], "fetch");
+    const upload = eq(args[0], "publish");
+    if (!is_fetch and !upload and !is_pull) return false;
     if (args.len < 2) return error.InvalidPeerArguments;
     if (!valid(args[1])) return error.InvalidPeerName;
     var arena = std.heap.ArenaAllocator.init(backing);
@@ -183,7 +205,6 @@ pub fn syncNamed(backing: A, io: std.Io, workspace: []const u8, args: []const []
     if (!p.validBranch(branch)) return error.InvalidBranch;
     const device_path = if (positional.items.len > 1) positional.items[1] else peer.device_file;
     const cert = if (positional.items.len > 1) try keys.readDevice(a, io, device_path) else try credentials(a, io, peer);
-    const upload = eq(args[0], "publish");
     var translated: std.ArrayList([]const u8) = .empty;
     try translated.appendSlice(a, &.{ if (upload) "sync-publish" else "sync-fetch", peer.link, branch });
     if (upload) {
@@ -227,7 +248,30 @@ pub fn syncNamed(backing: A, io: std.Io, workspace: []const u8, args: []const []
         try translated.appendSlice(a, &.{ expected, device_path, id });
     } else try translated.append(a, device_path);
     if (local_network) try translated.append(a, "--local");
-    if (json) try translated.append(a, "--json");
+    if (json and !is_pull) try translated.append(a, "--json");
+    if (is_pull) {
+        var fetch_aw: std.Io.Writer.Allocating = .init(a);
+        try sync.executeCertified(a, io, ctx.db_path, translated.items, &fetch_aw.writer, cert);
+        const link = try Link.parse(peer.link);
+        const tracking = try std.fmt.allocPrint(a, "peers/{s}/{s}", .{ try p.hex(a, &link.project), branch });
+
+        const lock = try host.lockRepository(a, io, ctx.db_path);
+        defer lock.close(io);
+        var db = try db_mod.RepoDb.loadFromFile(a, io, ctx.db_path);
+        defer db.deinit();
+        _ = try materializer.syncWorktreeFromDisk(a, io, &db, ctx.wt_id, ctx.worktree_dir);
+        const author = try db.resolveCommitAuthorAlloc(a, null);
+        const msg = try std.fmt.allocPrint(a, "Pull {s}/{s}", .{ args[1], branch });
+        const cid = try db.mergeBranch(ctx.wt_id, tracking, author, msg);
+        try materializer.materializeWorktreeToDir(a, io, &db, ctx.wt_id, ctx.worktree_dir);
+        try db.saveToFile(io, ctx.db_path);
+        if (json) {
+            try out.print("{s}\n", .{try std.json.Stringify.valueAlloc(a, .{ .ok = true, .operation = "pull", .peer = args[1], .branch = branch, .commit = cid }, .{})});
+        } else {
+            try out.print("Pulled {s}/{s} -> commit c{d}\n", .{ args[1], branch, cid });
+        }
+        return true;
+    }
     try sync.executeCertified(a, io, ctx.db_path, translated.items, out, cert);
     return true;
 }

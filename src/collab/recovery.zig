@@ -45,7 +45,7 @@ pub fn identityCommand(a: A, io: std.Io, args: []const []const u8, out: *std.Io.
         try cert.verify(0);
         const device = try identity.KeyPair.generateDeterministic(old[0..32].*);
         if (!p.eql(cert.user, user.public_key.toBytes()) or !p.eql(cert.device, device.public_key.toBytes())) return error.InvalidKeyFile;
-        const expires = try std.fmt.parseInt(i64, args[4], 10);
+        const expires = try keys.parseExpiryOrDuration(args[4], db_mod.currentUnixTimestampSec());
         if (expires <= db_mod.currentUnixTimestampSec()) return error.ExpiredDevice;
         var renewed: [168]u8 = undefined;
         defer @memset(&renewed, 0);

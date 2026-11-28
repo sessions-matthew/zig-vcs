@@ -1,0 +1,764 @@
+//! Human-friendly CLI subcommands for collaboration: `pr` (`proposal`), `task`, `join`, and `invite`.
+//! Resolves default peer connections, device credentials, version numbers, and commit hashes automatically,
+//! while keeping `peer call '<JSON>'` untouched for low-level automation.
+const std = @import("std");
+const builtin = @import("builtin");
+const A = std.mem.Allocator;
+
+const p = @import("../p2p/protocol.zig");
+const identity = @import("../p2p/identity.zig");
+const policy = @import("../p2p/policy.zig");
+const keys = @import("../p2p/cli.zig");
+const local = @import("../p2p/local.zig");
+const defaults_mod = @import("../p2p/defaults.zig");
+const adapter = @import("../p2p/repo_adapter.zig");
+const db_mod = @import("../storage/repo_db.zig");
+const materializer = @import("../worktree/materializer.zig");
+const cli = @import("cli.zig");
+const t = @import("types.zig");
+const Link = @import("link.zig").Link;
+
+pub fn handlesCommand(cmd: []const u8) bool {
+    return std.mem.eql(u8, cmd, "pr") or
+        std.mem.eql(u8, cmd, "proposal") or
+        std.mem.eql(u8, cmd, "task") or
+        std.mem.eql(u8, cmd, "join") or
+        std.mem.eql(u8, cmd, "invite");
+}
+
+const CommonOpts = struct {
+    peer: ?[]const u8 = null,
+    device: ?[]const u8 = null,
+    owner_key: ?[]const u8 = null,
+    local_network: bool = false,
+    json: bool = false,
+    request_id: ?[16]u8 = null,
+    help: bool = false,
+};
+
+const ResolvedEndpoint = struct {
+    db_path: []const u8,
+    worktree_id: u32,
+    current_branch: []const u8,
+    head_message: []const u8,
+    project_hex: []const u8,
+    address: []const u8,
+    creds: identity.Credentials,
+    home: []const u8,
+
+    fn caller(self: ResolvedEndpoint, a: A, io: std.Io, opts: CommonOpts) cli.Caller {
+        return .{
+            .a = a,
+            .io = io,
+            .path = self.db_path,
+            .address = self.address,
+            .credentials = self.creds,
+            .local_network = opts.local_network,
+            .json = opts.json,
+        };
+    }
+
+    fn ownerKey(self: ResolvedEndpoint, a: A, io: std.Io, opts: CommonOpts) !identity.KeyPair {
+        if (opts.owner_key) |path| return keys.readKey(a, io, path);
+        return (defaults_mod.Defaults{ .root = self.home }).user(a, io);
+    }
+};
+
+fn parseCommonAndRest(a: A, raw_args: []const []const u8) !struct { opts: CommonOpts, rest: []const []const u8 } {
+    var opts: CommonOpts = .{};
+    var rest: std.ArrayList([]const u8) = .empty;
+    var i: usize = 0;
+    while (i < raw_args.len) : (i += 1) {
+        const arg = raw_args[i];
+        if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
+            opts.help = true;
+        } else if (std.mem.eql(u8, arg, "--local")) {
+            opts.local_network = true;
+        } else if (std.mem.eql(u8, arg, "--json")) {
+            opts.json = true;
+        } else if (std.mem.eql(u8, arg, "--peer") and i + 1 < raw_args.len) {
+            i += 1;
+            opts.peer = raw_args[i];
+        } else if (std.mem.startsWith(u8, arg, "--peer=")) {
+            opts.peer = arg["--peer=".len..];
+        } else if (std.mem.eql(u8, arg, "--device") and i + 1 < raw_args.len) {
+            i += 1;
+            opts.device = raw_args[i];
+        } else if (std.mem.startsWith(u8, arg, "--device=")) {
+            opts.device = arg["--device=".len..];
+        } else if (std.mem.eql(u8, arg, "--owner-key") and i + 1 < raw_args.len) {
+            i += 1;
+            opts.owner_key = raw_args[i];
+        } else if (std.mem.startsWith(u8, arg, "--owner-key=")) {
+            opts.owner_key = arg["--owner-key=".len..];
+        } else if (std.mem.eql(u8, arg, "--request-id") and i + 1 < raw_args.len) {
+            i += 1;
+            opts.request_id = try cli.requestId(raw_args[i]);
+        } else {
+            try rest.append(a, arg);
+        }
+    }
+    return .{ .opts = opts, .rest = try rest.toOwnedSlice(a) };
+}
+
+fn resolveEndpoint(a: A, io: std.Io, workspace: []const u8, opts: CommonOpts, home: []const u8) !ResolvedEndpoint {
+    const ctx = try materializer.resolveWorkspaceContext(a, io, workspace);
+    var db = try db_mod.RepoDb.loadFromFileLazy(a, io, ctx.db_path);
+    defer db.deinit();
+
+    const wt = db.worktrees.items[ctx.wt_id];
+    const br = db.branches.items[wt.branch_id];
+    const head_c = db.commits.items[br.head_commit];
+
+    var address: []const u8 = "local";
+    var pinned_dev: ?[]const u8 = null;
+    var project_hex: []const u8 = try a.dupe(u8, db.getConfig("p2p.project") orelse "");
+
+    if (opts.peer) |peer_arg| {
+        if (std.mem.eql(u8, peer_arg, "local")) {
+            address = "local";
+        } else if (std.mem.startsWith(u8, peer_arg, "zigvcs://")) {
+            address = try a.dupe(u8, peer_arg);
+            const parsed = try Link.parse(peer_arg);
+            project_hex = try p.hex(a, &parsed.project);
+        } else {
+            const peer = try local.resolve(a, &db, peer_arg);
+            address = try a.dupe(u8, peer.link);
+            pinned_dev = try a.dupe(u8, peer.device_file);
+            const parsed = try Link.parse(peer.link);
+            project_hex = try p.hex(a, &parsed.project);
+        }
+    } else if (local.defaultPeerName(&db)) |def_name| {
+        const peer = try local.resolve(a, &db, def_name);
+        address = try a.dupe(u8, peer.link);
+        pinned_dev = try a.dupe(u8, peer.device_file);
+        const parsed = try Link.parse(peer.link);
+        project_hex = try p.hex(a, &parsed.project);
+    } else if (db.getConfig("p2p.project") == null) {
+        return error.UnknownNamedPeer;
+    }
+
+    const creds = if (opts.device) |df|
+        try keys.readDevice(a, io, df)
+    else if (pinned_dev) |pf|
+        try keys.readDevice(a, io, pf)
+    else blk_dev: {
+        const df = try (defaults_mod.Defaults{ .root = home }).deviceFile(a, io);
+        break :blk_dev try keys.readDevice(a, io, df);
+    };
+
+    return .{
+        .db_path = ctx.db_path,
+        .worktree_id = ctx.wt_id,
+        .current_branch = try a.dupe(u8, br.name),
+        .head_message = try a.dupe(u8, head_c.message),
+        .project_hex = project_hex,
+        .address = address,
+        .creds = creds,
+        .home = home,
+    };
+}
+
+fn reqId(io: std.Io, opts: CommonOpts) ![16]u8 {
+    if (opts.request_id) |rid| return rid;
+    var id: [16]u8 = undefined;
+    try io.randomSecure(&id);
+    return id;
+}
+
+fn sanitizeSlug(a: A, source_branch: []const u8) ![]const u8 {
+    const tail = if (std.mem.lastIndexOfScalar(u8, source_branch, '/')) |idx|
+        source_branch[idx + 1 ..]
+    else
+        source_branch;
+    var out: std.ArrayList(u8) = .empty;
+    for (tail) |ch| {
+        if (std.ascii.isAlphanumeric(ch) or ch == '-' or ch == '_') {
+            try out.append(a, ch);
+        } else if (out.items.len > 0 and out.items[out.items.len - 1] != '-') {
+            try out.append(a, '-');
+        }
+        if (out.items.len >= 48) break;
+    }
+    if (out.items.len == 0) try out.appendSlice(a, "pr-1");
+    return out.toOwnedSlice(a);
+}
+
+fn requireId(arg: ?[]const u8) ![]const u8 {
+    const id = arg orelse return error.InvalidPeerArguments;
+    if (!t.validId(id)) return error.InvalidCollaborationId;
+    return id;
+}
+
+const Ack = struct { ok: bool = true, cursor: u64 = 0 };
+
+fn printJson(a: A, out: *std.Io.Writer, val: anytype) !void {
+    try out.print("{s}\n", .{try std.json.Stringify.valueAlloc(a, val, .{})});
+}
+
+pub fn printHelp(out: *std.Io.Writer, topic: []const u8) !void {
+    if (std.mem.eql(u8, topic, "pr") or std.mem.eql(u8, topic, "proposal")) {
+        try out.writeAll(
+            \\Usage: zig_vcs pr <subcommand> [args...] [--peer <name>] [--local] [--json]
+            \\  (alias: proposal)
+            \\
+            \\Subcommands:
+            \\  list                                   List proposals visible to your identity
+            \\  show <id>                              Inspect proposal status, branches & candidate
+            \\  create [id] [-t "<title>"] [-d "<text>"] [--source <br>] [--target <br>] [--no-push]
+            \\                                         Push current branch (unless --no-push) & open proposal
+            \\  prepare <id> [--version N]             Build algebraic merge candidate on server
+            \\  approve <id> [--version N]             Approve current proposal revision
+            \\  request-changes <id> [--version N]     Request changes on current revision
+            \\  comment <id> "<text>"                  Post review comment
+            \\  check <id> <name> [--pass|--fail] [--cmd "<c>"] [--env "<e>"] [--text "<t>"]
+            \\                                         Record CI / verification result (auto-prepares candidate)
+            \\  merge <id> [--version N]               Verify approvals/checks & merge to target branch
+            \\  review <id> <new-directory>            Materialize isolated review worktree
+            \\  close <id> [--version N]               Close an open proposal without merging
+            \\
+        );
+    } else if (std.mem.eql(u8, topic, "task")) {
+        try out.writeAll(
+            \\Usage: zig_vcs task <subcommand> [args...] [--peer <name>] [--local] [--json]
+            \\
+            \\Subcommands:
+            \\  list                                   List project tasks
+            \\  show <id>                              Show task details
+            \\  create <id> "<title>" [-d "<text>"] [--branch <br>]
+            \\                                         Create a new collaboration task
+            \\  comment <id> "<text>"                  Append a comment to a task
+            \\  handoff <id> <assignee-pub-hex> [--version N]
+            \\                                         Reassign task to another collaborator
+            \\  close <id> [--version N]               Mark task closed
+            \\
+        );
+    } else if (std.mem.eql(u8, topic, "join")) {
+        try out.writeAll(
+            \\Usage: zig_vcs join <subcommand> [args...] [--peer <name>] [--local] [--json]
+            \\
+            \\Subcommands:
+            \\  list                                   List pending join requests (owner/admin)
+            \\  request <branch> ["<text>"] [--id ID]  Request access to collaborate on <branch>
+            \\  approve <id> [--role R] [--expires 90d] [--owner-key <path>]
+            \\                                         Approve join request and mint signed grant
+            \\  reject <id>                            Reject a pending join request
+            \\
+        );
+    } else if (std.mem.eql(u8, topic, "invite")) {
+        try out.writeAll(
+            \\Usage: zig_vcs invite <subcommand> [args...] [--peer <name>] [--local] [--json]
+            \\
+            \\Subcommands:
+            \\  create <user-pub-hex> <role> <branch> [--expires 90d] [--id ID] [--owner-key <path>]
+            \\                                         Create signed invite for a collaborator
+            \\  redeem <id>                            Redeem an invite targeted to your user key
+            \\
+        );
+    }
+}
+
+pub fn execute(backing: A, io: std.Io, workspace: []const u8, args: []const []const u8, out: *std.Io.Writer) !void {
+    const home = try defaults_mod.rootPath(backing);
+    defer backing.free(home);
+    return executeWithHome(backing, io, workspace, args, out, home);
+}
+
+pub fn executeWithHome(backing: A, io: std.Io, workspace: []const u8, args: []const []const u8, out: *std.Io.Writer, home: []const u8) !void {
+    if (args.len == 0 or !handlesCommand(args[0])) return error.UnknownCommand;
+    var arena = std.heap.ArenaAllocator.init(backing);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const parsed = try parseCommonAndRest(a, args[1..]);
+    const opts = parsed.opts;
+    const rest = parsed.rest;
+
+    if (opts.help) {
+        try printHelp(out, args[0]);
+        try out.flush();
+        return;
+    }
+
+    const ep = try resolveEndpoint(a, io, workspace, opts, home);
+    const caller = ep.caller(a, io, opts);
+
+    if (std.mem.eql(u8, args[0], "pr") or std.mem.eql(u8, args[0], "proposal")) {
+        try handleProposal(a, io, workspace, ep, caller, opts, rest, out);
+    } else if (std.mem.eql(u8, args[0], "task")) {
+        try handleTask(a, io, caller, opts, rest, out);
+    } else if (std.mem.eql(u8, args[0], "join")) {
+        try handleJoin(a, io, ep, caller, opts, rest, out);
+    } else if (std.mem.eql(u8, args[0], "invite")) {
+        try handleInvite(a, io, ep, caller, opts, rest, out);
+    }
+    try out.flush();
+}
+
+fn handleProposal(
+    a: A,
+    io: std.Io,
+    workspace: []const u8,
+    ep: ResolvedEndpoint,
+    caller: cli.Caller,
+    opts: CommonOpts,
+    rest: []const []const u8,
+    out: *std.Io.Writer,
+) !void {
+    const sub = if (rest.len == 0) "list" else rest[0];
+    const tail = if (rest.len > 1) rest[1..] else &.{};
+
+    if (std.mem.eql(u8, sub, "list")) {
+        const Page = struct { items: []t.Proposal, cursor: u64 = 0, latest: u64 = 0 };
+        const page = try caller.result(.{ .action = .proposal_list, .limit = 50 }, null, Page);
+        if (opts.json) return printJson(a, out, page);
+        if (page.items.len == 0) {
+            try out.writeAll("No proposals found.\n");
+            return;
+        }
+        try out.writeAll("ID                STATE    BRANCHES                  VER  CANDIDATE   TITLE\n");
+        for (page.items) |pr| {
+            const cand_str: []const u8 = if (pr.conflicted)
+                "conflicted"
+            else if (pr.candidate.len >= 8)
+                pr.candidate[0..8]
+            else
+                "-";
+            const branches = try std.fmt.allocPrint(a, "{s}->{s}", .{ pr.source, pr.target });
+            try out.print("{s: <16}  {s: <7}  {s: <24}  v{d: <2}  {s: <10}  {s}\n", .{
+                pr.id,
+                @tagName(pr.state),
+                branches,
+                pr.version,
+                cand_str,
+                pr.title,
+            });
+        }
+    } else if (std.mem.eql(u8, sub, "show")) {
+        const id = try requireId(if (tail.len > 0) tail[0] else null);
+        const pr = try caller.result(.{ .action = .proposal_show, .id = id }, null, t.Proposal);
+        if (opts.json) return printJson(a, out, pr);
+        try out.print(
+            "Proposal {s} ({s}, v{d}, rev {d})\n  Title     : {s}\n  Branches  : {s} -> {s}\n  Head      : {s}\n  Candidate : {s} (conflicted={any})\n",
+            .{ pr.id, @tagName(pr.state), pr.version, pr.revision, pr.title, pr.source, pr.target, pr.head, if (pr.candidate.len != 0) pr.candidate else "(not prepared)", pr.conflicted },
+        );
+    } else if (std.mem.eql(u8, sub, "create")) {
+        var id_opt: ?[]const u8 = null;
+        var title_opt: ?[]const u8 = null;
+        var body: []const u8 = "";
+        var source: []const u8 = ep.current_branch;
+        var target: []const u8 = "main";
+        var no_push = false;
+        var i: usize = 0;
+        while (i < tail.len) : (i += 1) {
+            const arg = tail[i];
+            if ((std.mem.eql(u8, arg, "-t") or std.mem.eql(u8, arg, "--title")) and i + 1 < tail.len) {
+                i += 1;
+                title_opt = tail[i];
+            } else if ((std.mem.eql(u8, arg, "-d") or std.mem.eql(u8, arg, "--body")) and i + 1 < tail.len) {
+                i += 1;
+                body = tail[i];
+            } else if ((std.mem.eql(u8, arg, "--source") or std.mem.eql(u8, arg, "-s")) and i + 1 < tail.len) {
+                i += 1;
+                source = tail[i];
+            } else if ((std.mem.eql(u8, arg, "--target") or std.mem.eql(u8, arg, "--base")) and i + 1 < tail.len) {
+                i += 1;
+                target = tail[i];
+            } else if (std.mem.eql(u8, arg, "--no-push")) {
+                no_push = true;
+            } else if (std.mem.startsWith(u8, arg, "-")) {
+                return error.UnknownFlag;
+            } else if (id_opt == null) {
+                id_opt = arg;
+            } else return error.InvalidPeerArguments;
+        }
+        const id = id_opt orelse try sanitizeSlug(a, source);
+        if (!t.validId(id)) return error.InvalidCollaborationId;
+        const title = title_opt orelse ep.head_message;
+
+        if (!no_push and !std.mem.eql(u8, ep.address, "local")) {
+            var db_r = try db_mod.RepoDb.loadFromFileLazy(a, io, ep.db_path);
+            const peer_name = opts.peer orelse local.defaultPeerName(&db_r);
+            db_r.deinit();
+            if (peer_name) |pn| {
+                var push_args: std.ArrayList([]const u8) = .empty;
+                try push_args.appendSlice(a, &.{ "publish", pn, source });
+                if (opts.local_network) try push_args.append(a, "--local");
+                var sink = std.Io.Writer.Allocating.init(a);
+                _ = try local.syncNamed(a, io, workspace, push_args.items, &sink.writer);
+            }
+        }
+
+        var pr = try caller.result(.{
+            .action = .proposal_create,
+            .id = id,
+            .source = source,
+            .target = target,
+            .title = title,
+            .text = body,
+        }, try reqId(io, opts), t.Proposal);
+
+        // Opportunistically prepare merge candidate if caller has write permission on target;
+        // contributors without target write access still get their open proposal cleanly!
+        var prep_id: [16]u8 = undefined;
+        try io.randomSecure(&prep_id);
+        if (caller.result(.{ .action = .proposal_prepare, .id = id, .expected_version = pr.version }, prep_id, t.Proposal)) |prepared| {
+            pr = prepared;
+        } else |_| {}
+
+        if (opts.json) return printJson(a, out, pr);
+        try out.print("Opened proposal '{s}' ({s} -> {s}, v{d}, head={s})\n", .{ pr.id, pr.source, pr.target, pr.version, pr.head[0..@min(12, pr.head.len)] });
+    } else if (std.mem.eql(u8, sub, "prepare") or std.mem.eql(u8, sub, "merge") or std.mem.eql(u8, sub, "close")) {
+        const id = try requireId(if (tail.len > 0) tail[0] else null);
+        var ver_opt: ?u64 = null;
+        var i: usize = 1;
+        while (i < tail.len) : (i += 1) {
+            if (std.mem.eql(u8, tail[i], "--version") and i + 1 < tail.len) {
+                i += 1;
+                ver_opt = try std.fmt.parseInt(u64, tail[i], 10);
+            } else if (std.mem.startsWith(u8, tail[i], "-")) return error.UnknownFlag;
+        }
+        var pr = try caller.result(.{ .action = .proposal_show, .id = id }, null, t.Proposal);
+        var version = ver_opt orelse pr.version;
+
+        if (std.mem.eql(u8, sub, "merge") and pr.candidate.len == 0) {
+            var pid: [16]u8 = undefined;
+            try io.randomSecure(&pid);
+            pr = try caller.result(.{ .action = .proposal_prepare, .id = id, .expected_version = version }, pid, t.Proposal);
+            version = pr.version;
+        }
+        if (std.mem.eql(u8, sub, "close")) {
+            const ack = try caller.result(.{ .action = .proposal_close, .id = id, .expected_version = version }, try reqId(io, opts), Ack);
+            if (opts.json) return printJson(a, out, ack);
+            try out.print("Proposal '{s}' -> closed (v{d})\n", .{ id, version + 1 });
+        } else {
+            const action: t.Action = if (std.mem.eql(u8, sub, "prepare")) .proposal_prepare else .proposal_merge;
+            const res = try caller.result(.{ .action = action, .id = id, .expected_version = version }, try reqId(io, opts), t.Proposal);
+            if (opts.json) return printJson(a, out, res);
+            try out.print("Proposal '{s}' -> {s} (v{d})\n", .{ res.id, @tagName(res.state), res.version });
+        }
+    } else if (std.mem.eql(u8, sub, "approve") or std.mem.eql(u8, sub, "request-changes")) {
+        const id = try requireId(if (tail.len > 0) tail[0] else null);
+        var ver_opt: ?u64 = null;
+        var head_opt: ?[]const u8 = null;
+        var i: usize = 1;
+        while (i < tail.len) : (i += 1) {
+            if (std.mem.eql(u8, tail[i], "--version") and i + 1 < tail.len) {
+                i += 1;
+                ver_opt = try std.fmt.parseInt(u64, tail[i], 10);
+            } else if (std.mem.eql(u8, tail[i], "--head") and i + 1 < tail.len) {
+                i += 1;
+                head_opt = tail[i];
+            } else if (std.mem.startsWith(u8, tail[i], "-")) return error.UnknownFlag;
+        }
+        const pr = if (ver_opt == null or head_opt == null)
+            try caller.result(.{ .action = .proposal_show, .id = id }, null, t.Proposal)
+        else
+            null;
+        const version = ver_opt orelse pr.?.version;
+        const head = head_opt orelse pr.?.head;
+        const approve = std.mem.eql(u8, sub, "approve");
+        const ack = try caller.result(.{
+            .action = if (approve) .proposal_approve else .proposal_request_changes,
+            .id = id,
+            .head = head,
+            .expected_version = version,
+        }, try reqId(io, opts), Ack);
+        if (opts.json) return printJson(a, out, ack);
+        try out.print("{s} proposal '{s}' ({s})\n", .{ if (approve) "Approved" else "Requested changes on", id, head[0..@min(12, head.len)] });
+    } else if (std.mem.eql(u8, sub, "comment")) {
+        const id = try requireId(if (tail.len > 0) tail[0] else null);
+        const text = if (tail.len > 1) tail[1] else return error.EmptyComment;
+        const ack = try caller.result(.{ .action = .proposal_comment, .id = id, .text = text }, try reqId(io, opts), Ack);
+        if (opts.json) return printJson(a, out, ack);
+        try out.print("Commented on proposal '{s}'\n", .{id});
+    } else if (std.mem.eql(u8, sub, "check")) {
+        const id = try requireId(if (tail.len > 0) tail[0] else null);
+        const name = if (tail.len > 1) tail[1] else return error.InvalidPeerArguments;
+        var passed = true;
+        var cmd_str: []const u8 = "zig_vcs pr check";
+        var env_str: []const u8 = @tagName(builtin.os.tag) ++ "-" ++ @tagName(builtin.cpu.arch);
+        var text: []const u8 = "";
+        var head_opt: ?[]const u8 = null;
+        var i: usize = 2;
+        while (i < tail.len) : (i += 1) {
+            const arg = tail[i];
+            if (std.mem.eql(u8, arg, "--pass")) {
+                passed = true;
+            } else if (std.mem.eql(u8, arg, "--fail")) {
+                passed = false;
+            } else if (std.mem.eql(u8, arg, "--cmd") and i + 1 < tail.len) {
+                i += 1;
+                cmd_str = tail[i];
+            } else if (std.mem.eql(u8, arg, "--env") and i + 1 < tail.len) {
+                i += 1;
+                env_str = tail[i];
+            } else if (std.mem.eql(u8, arg, "--text") and i + 1 < tail.len) {
+                i += 1;
+                text = tail[i];
+            } else if (std.mem.eql(u8, arg, "--head") and i + 1 < tail.len) {
+                i += 1;
+                head_opt = tail[i];
+            } else if (std.mem.startsWith(u8, arg, "-")) return error.UnknownFlag;
+        }
+        const cand_head = if (head_opt) |h| h else blk_h: {
+            var pr = try caller.result(.{ .action = .proposal_show, .id = id }, null, t.Proposal);
+            if (pr.candidate.len == 0) {
+                var pid: [16]u8 = undefined;
+                try io.randomSecure(&pid);
+                pr = try caller.result(.{ .action = .proposal_prepare, .id = id, .expected_version = pr.version }, pid, t.Proposal);
+            }
+            break :blk_h pr.candidate;
+        };
+        const ack = try caller.result(.{
+            .action = .proposal_check,
+            .id = id,
+            .name = name,
+            .head = cand_head,
+            .passed = passed,
+            .command = cmd_str,
+            .environment = env_str,
+            .text = text,
+        }, try reqId(io, opts), Ack);
+        if (opts.json) return printJson(a, out, ack);
+        try out.print("Recorded check '{s}' ({s}) on proposal '{s}' ({s})\n", .{ name, if (passed) "passed" else "failed", id, cand_head[0..@min(12, cand_head.len)] });
+    } else if (std.mem.eql(u8, sub, "review")) {
+        const id = if (tail.len > 0) tail[0] else return error.InvalidPeerArguments;
+        const dir = if (tail.len > 1) tail[1] else return error.InvalidPeerArguments;
+        const target_hash: []const u8 = if (p.parseHash(id)) |_|
+            id
+        else |_| blk_rev: {
+            const pr = try caller.result(.{ .action = .proposal_show, .id = id }, null, t.Proposal);
+            if (!std.mem.eql(u8, ep.address, "local")) {
+                var db_r = try db_mod.RepoDb.loadFromFileLazy(a, io, ep.db_path);
+                const peer_name = opts.peer orelse local.defaultPeerName(&db_r);
+                db_r.deinit();
+                if (peer_name) |pn| {
+                    var sink = std.Io.Writer.Allocating.init(a);
+                    if (pr.source.len > 0) {
+                        var fetch_src: std.ArrayList([]const u8) = .empty;
+                        try fetch_src.appendSlice(a, &.{ "fetch", pn, pr.source });
+                        if (opts.local_network) try fetch_src.append(a, "--local");
+                        _ = local.syncNamed(a, io, workspace, fetch_src.items, &sink.writer) catch {};
+                    }
+                    if (pr.target.len > 0) {
+                        var fetch_dst: std.ArrayList([]const u8) = .empty;
+                        try fetch_dst.appendSlice(a, &.{ "fetch", pn, pr.target });
+                        if (opts.local_network) try fetch_dst.append(a, "--local");
+                        _ = local.syncNamed(a, io, workspace, fetch_dst.items, &sink.writer) catch {};
+                    }
+                }
+            }
+            var db_chk = try db_mod.RepoDb.loadFromFileLazy(a, io, ep.db_path);
+            defer db_chk.deinit();
+            const hashes = try db_chk.computeAllCommitStructuralHashes(a);
+            var resolved_hash: []const u8 = pr.head;
+            if (pr.candidate.len == 64) {
+                if (p.parseHash(pr.candidate)) |cand_bytes| {
+                    for (hashes) |h| {
+                        if (p.eql(h, cand_bytes)) {
+                            resolved_hash = pr.candidate;
+                            break;
+                        }
+                    }
+                } else |_| {}
+            }
+            if (resolved_hash.len == 0) return error.UnknownCommit;
+            break :blk_rev resolved_hash;
+        };
+        _ = try cli.execute(a, io, workspace, &.{ "review", target_hash, dir }, out);
+    } else return error.InvalidPeerArguments;
+}
+
+fn handleTask(a: A, io: std.Io, caller: cli.Caller, opts: CommonOpts, rest: []const []const u8, out: *std.Io.Writer) !void {
+    const sub = if (rest.len == 0) "list" else rest[0];
+    const tail = if (rest.len > 1) rest[1..] else &.{};
+
+    if (std.mem.eql(u8, sub, "list")) {
+        const Page = struct { items: []t.Task, cursor: u64 = 0, latest: u64 = 0 };
+        const page = try caller.result(.{ .action = .task_list, .limit = 50 }, null, Page);
+        if (opts.json) return printJson(a, out, page);
+        if (page.items.len == 0) {
+            try out.writeAll("No tasks found.\n");
+            return;
+        }
+        try out.writeAll("ID                STATE   VER  BRANCH          TITLE\n");
+        for (page.items) |tk| {
+            try out.print("{s: <16}  {s: <6}  v{d: <2}  {s: <14}  {s}\n", .{ tk.id, tk.state, tk.version, tk.branch, tk.title });
+        }
+    } else if (std.mem.eql(u8, sub, "show")) {
+        const id = try requireId(if (tail.len > 0) tail[0] else null);
+        const tk = try caller.result(.{ .action = .task_show, .id = id }, null, t.Task);
+        if (opts.json) return printJson(a, out, tk);
+        try out.print("Task {s} ({s}, v{d})\n  Title    : {s}\n  Branch   : {s}\n  Assignee : {s}\n", .{ tk.id, tk.state, tk.version, tk.title, tk.branch, tk.assignee });
+    } else if (std.mem.eql(u8, sub, "create")) {
+        const id = try requireId(if (tail.len > 0) tail[0] else null);
+        const title = if (tail.len > 1) tail[1] else return error.InvalidPeerArguments;
+        var body: []const u8 = "";
+        var branch: []const u8 = "main";
+        var i: usize = 2;
+        while (i < tail.len) : (i += 1) {
+            if ((std.mem.eql(u8, tail[i], "-d") or std.mem.eql(u8, tail[i], "--body")) and i + 1 < tail.len) {
+                i += 1;
+                body = tail[i];
+            } else if (std.mem.eql(u8, tail[i], "--branch") and i + 1 < tail.len) {
+                i += 1;
+                branch = tail[i];
+            } else if (std.mem.startsWith(u8, tail[i], "-")) return error.UnknownFlag;
+        }
+        const tk = try caller.result(.{ .action = .task_create, .id = id, .title = title, .text = body, .target = branch }, try reqId(io, opts), t.Task);
+        if (opts.json) return printJson(a, out, tk);
+        try out.print("Created task '{s}' ({s})\n", .{ tk.id, tk.title });
+    } else if (std.mem.eql(u8, sub, "comment")) {
+        const id = try requireId(if (tail.len > 0) tail[0] else null);
+        const text = if (tail.len > 1) tail[1] else return error.InvalidPeerArguments;
+        const resp = try caller.call(.{ .action = .task_comment, .id = id, .text = text }, try reqId(io, opts));
+        if (opts.json) try out.print("{s}\n", .{resp}) else try out.print("Commented on task '{s}'\n", .{id});
+    } else if (std.mem.eql(u8, sub, "handoff") or std.mem.eql(u8, sub, "close")) {
+        const id = try requireId(if (tail.len > 0) tail[0] else null);
+        const is_handoff = std.mem.eql(u8, sub, "handoff");
+        const assignee = if (is_handoff) (if (tail.len > 1) tail[1] else return error.InvalidPeerArguments) else "";
+        var ver_opt: ?u64 = null;
+        var i: usize = if (is_handoff) 2 else 1;
+        while (i < tail.len) : (i += 1) {
+            if (std.mem.eql(u8, tail[i], "--version") and i + 1 < tail.len) {
+                i += 1;
+                ver_opt = try std.fmt.parseInt(u64, tail[i], 10);
+            } else if (std.mem.startsWith(u8, tail[i], "-")) return error.UnknownFlag;
+        }
+        const version = ver_opt orelse (try caller.result(.{ .action = .task_show, .id = id }, null, t.Task)).version;
+        const tk = if (is_handoff)
+            try caller.result(.{ .action = .task_handoff, .id = id, .user = assignee, .expected_version = version }, try reqId(io, opts), t.Task)
+        else
+            try caller.result(.{ .action = .task_update, .id = id, .name = "done", .expected_version = version }, try reqId(io, opts), t.Task);
+        if (opts.json) return printJson(a, out, tk);
+        try out.print("Task '{s}' updated (state={s}, v{d})\n", .{ tk.id, tk.state, tk.version });
+    } else return error.InvalidPeerArguments;
+}
+
+fn handleJoin(a: A, io: std.Io, ep: ResolvedEndpoint, caller: cli.Caller, opts: CommonOpts, rest: []const []const u8, out: *std.Io.Writer) !void {
+    const sub = if (rest.len == 0) "list" else rest[0];
+    const tail = if (rest.len > 1) rest[1..] else &.{};
+
+    if (std.mem.eql(u8, sub, "list")) {
+        const Page = struct { items: []t.Join, cursor: u64 = 0, latest: u64 = 0 };
+        const page = try caller.result(.{ .action = .join_list, .limit = 50 }, null, Page);
+        if (opts.json) return printJson(a, out, page);
+        if (page.items.len == 0) {
+            try out.writeAll("No join requests.\n");
+            return;
+        }
+        try out.writeAll("ID                APPROVED  BRANCH              USER\n");
+        for (page.items) |j| {
+            try out.print("{s: <16}  {any: <8}  {s: <18}  {s}\n", .{ j.id, j.approved, j.branch, j.user });
+        }
+    } else if (std.mem.eql(u8, sub, "request")) {
+        const branch = if (tail.len > 0) tail[0] else return error.InvalidPeerArguments;
+        var text: []const u8 = "request access";
+        var id_opt: ?[]const u8 = null;
+        var i: usize = 1;
+        while (i < tail.len) : (i += 1) {
+            if (std.mem.eql(u8, tail[i], "--id") and i + 1 < tail.len) {
+                i += 1;
+                id_opt = tail[i];
+            } else if (std.mem.startsWith(u8, tail[i], "-")) {
+                return error.UnknownFlag;
+            } else {
+                text = tail[i];
+            }
+        }
+        const id = if (id_opt) |v| try requireId(v) else blk_id: {
+            var rnd: [4]u8 = undefined;
+            try io.randomSecure(&rnd);
+            break :blk_id try std.fmt.allocPrint(a, "join-{s}", .{std.fmt.bytesToHex(rnd, .lower)});
+        };
+        const ack = try caller.result(.{ .action = .join_request, .id = id, .target = branch, .text = text }, try reqId(io, opts), Ack);
+        if (opts.json) return printJson(a, out, ack) else try out.print("Submitted join request '{s}' for branch '{s}'\n", .{ id, branch });
+    } else if (std.mem.eql(u8, sub, "approve")) {
+        const id = try requireId(if (tail.len > 0) tail[0] else null);
+        var role: policy.Role = .contributor;
+        var exp_arg: []const u8 = "90d";
+        var i: usize = 1;
+        while (i < tail.len) : (i += 1) {
+            if (std.mem.eql(u8, tail[i], "--role") and i + 1 < tail.len) {
+                i += 1;
+                role = std.meta.stringToEnum(policy.Role, tail[i]) orelse return error.InvalidRole;
+            } else if (std.mem.eql(u8, tail[i], "--expires") and i + 1 < tail.len) {
+                i += 1;
+                exp_arg = tail[i];
+            } else if (std.mem.startsWith(u8, tail[i], "-")) return error.UnknownFlag;
+        }
+        const Page = struct { items: []t.Join, cursor: u64 = 0, latest: u64 = 0 };
+        const page = try caller.result(.{ .action = .join_list, .limit = 100 }, null, Page);
+        var target_join: ?t.Join = null;
+        for (page.items) |j| if (std.mem.eql(u8, j.id, id)) {
+            target_join = j;
+            break;
+        };
+        const j = target_join orelse return error.JoinNotFound;
+        const owner = try ep.ownerKey(a, io, opts);
+        const now = db_mod.currentUnixTimestampSec();
+        const expires = try keys.parseExpiryOrDuration(exp_arg, now);
+        var grant: policy.Grant = .{
+            .project = try p.parseHash(ep.project_hex),
+            .user = try p.parseHash(j.user),
+            .role = role,
+            .branch = j.branch,
+            .expires = expires,
+        };
+        try grant.sign(a, owner);
+        const ack = try caller.result(.{ .action = .join_approve, .id = id, .grant = try p.hex(a, try grant.encode(a)) }, try reqId(io, opts), Ack);
+        if (opts.json) return printJson(a, out, ack);
+        try out.print("Approved join request '{s}' ({s} as {s} on '{s}')\n", .{ id, j.user[0..12], @tagName(role), j.branch });
+    } else if (std.mem.eql(u8, sub, "reject")) {
+        const id = try requireId(if (tail.len > 0) tail[0] else null);
+        const ack = try caller.result(.{ .action = .join_reject, .id = id }, try reqId(io, opts), Ack);
+        if (opts.json) return printJson(a, out, ack) else try out.print("Rejected join request '{s}'\n", .{id});
+    } else return error.InvalidPeerArguments;
+}
+
+fn handleInvite(a: A, io: std.Io, ep: ResolvedEndpoint, caller: cli.Caller, opts: CommonOpts, rest: []const []const u8, out: *std.Io.Writer) !void {
+    const sub = if (rest.len > 0) rest[0] else return error.InvalidPeerArguments;
+    const tail = if (rest.len > 1) rest[1..] else &.{};
+
+    if (std.mem.eql(u8, sub, "create")) {
+        if (tail.len < 3) return error.InvalidPeerArguments;
+        const user_hex = tail[0];
+        const role = std.meta.stringToEnum(policy.Role, tail[1]) orelse return error.InvalidRole;
+        const branch = tail[2];
+        var exp_arg: []const u8 = "90d";
+        var id_opt: ?[]const u8 = null;
+        var i: usize = 3;
+        while (i < tail.len) : (i += 1) {
+            if (std.mem.eql(u8, tail[i], "--expires") and i + 1 < tail.len) {
+                i += 1;
+                exp_arg = tail[i];
+            } else if (std.mem.eql(u8, tail[i], "--id") and i + 1 < tail.len) {
+                i += 1;
+                id_opt = tail[i];
+            } else if (std.mem.startsWith(u8, tail[i], "-")) return error.UnknownFlag;
+        }
+        const id = if (id_opt) |v| try requireId(v) else blk_id: {
+            var rnd: [4]u8 = undefined;
+            try io.randomSecure(&rnd);
+            break :blk_id try std.fmt.allocPrint(a, "inv-{s}", .{std.fmt.bytesToHex(rnd, .lower)});
+        };
+        const owner = try ep.ownerKey(a, io, opts);
+        const now = db_mod.currentUnixTimestampSec();
+        var grant: policy.Grant = .{
+            .project = try p.parseHash(ep.project_hex),
+            .user = try p.parseHash(user_hex),
+            .role = role,
+            .branch = branch,
+            .expires = try keys.parseExpiryOrDuration(exp_arg, now),
+        };
+        try grant.sign(a, owner);
+        const inv = try caller.result(.{ .action = .invite_create, .id = id, .grant = try p.hex(a, try grant.encode(a)) }, try reqId(io, opts), t.Invite);
+        if (opts.json) return printJson(a, out, inv);
+        try out.print("Created invite '{s}' for user {s} ({s} on '{s}')\n", .{ inv.id, user_hex[0..12], @tagName(role), branch });
+    } else if (std.mem.eql(u8, sub, "redeem")) {
+        const id = try requireId(if (tail.len > 0) tail[0] else null);
+        const ack = try caller.result(.{ .action = .invite_redeem, .id = id }, try reqId(io, opts), Ack);
+        if (opts.json) return printJson(a, out, ack) else try out.print("Redeemed invite '{s}'\n", .{id});
+    } else return error.InvalidPeerArguments;
+}

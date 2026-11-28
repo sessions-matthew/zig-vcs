@@ -89,7 +89,7 @@ test "CLI E2E Matrix 1: init, status (default/-s/--short/--json), fsck (default/
             "bisect",      "search",   "log",      "diff",       "draft",   "worktree",
             "undo",        "redo",     "oplog",    "fsck",       "gc",      "clone",
             "remote",      "fetch",    "pull",     "push",       "archive", "git-export",
-            "git-import",
+            "git-import",  "pr",       "task",     "join",       "invite",
         };
         for (help_topics) |t_name| {
             const h_txt = try cli.executeCommandAlloc(gpa, io, ws, &.{ "help", t_name });
@@ -103,11 +103,10 @@ test "CLI E2E Matrix 1: init, status (default/-s/--short/--json), fsck (default/
 
         const out_ver = try cli.executeCommandAlloc(gpa, io, ws, &.{"--version"});
         defer gpa.free(out_ver);
-        try std.testing.expect(std.mem.indexOf(u8, out_ver, "zig_vcs 0.1.0") != null);
+        try std.testing.expect(std.mem.indexOf(u8, out_ver, "zig_vcs 0.2.0") != null);
 
-        const out_unk = try cli.executeCommandAlloc(gpa, io, ws, &.{"not-a-subcmd"});
-        defer gpa.free(out_unk);
-        try std.testing.expect(std.mem.indexOf(u8, out_unk, "Unknown command 'not-a-subcmd'.") != null);
+        try std.testing.expectError(error.UnknownCommand, cli.executeCommandAlloc(gpa, io, ws, &.{"not-a-subcmd"}));
+        try std.testing.expectError(error.UnknownFlag, cli.executeCommandAlloc(gpa, io, ws, &.{ "branch", "--not-a-flag" }));
     }
 
     // 2. `init` + root command inside an initialized repository
@@ -209,10 +208,12 @@ test "CLI E2E Matrix 2: mv, rm, commit, restore, show, diff, log, blame, search,
         defer gpa.free(c1);
         try std.testing.expect(std.mem.indexOf(u8, c1, "Created commit c1: Add a.txt only") != null);
 
-        // Commit remaining with default commit message (no message arg)
-        const c2 = try cli.executeCommandAlloc(gpa, io, ws, &.{"commit"});
+        // Bare `commit` without message fails non-interactively with MissingCommitMessage; `-m` commits remaining files.
+        try std.testing.expectError(error.MissingCommitMessage, cli.executeCommandAlloc(gpa, io, ws, &.{"commit"}));
+        try std.testing.expectError(error.UnknownFlag, cli.executeCommandAlloc(gpa, io, ws, &.{ "commit", "--amend" }));
+        const c2 = try cli.executeCommandAlloc(gpa, io, ws, &.{ "commit", "-m", "Commit remaining docs/b.txt" });
         defer gpa.free(c2);
-        try std.testing.expect(std.mem.indexOf(u8, c2, "Created commit c2: Snapshot commit") != null);
+        try std.testing.expect(std.mem.indexOf(u8, c2, "Created commit c2: Commit remaining docs/b.txt") != null);
     }
 
     // 2. `mv` and `rm`
@@ -984,11 +985,13 @@ test "CLI E2E Matrix 7: Usability features (config, -m/--author flags, aliases, 
 
     // 4. Levenshtein typo suggestions ("Did you mean '...'?") & `formatCliErrorAlloc`
     {
-        const typo1 = try cli.executeCommandAlloc(gpa, io, ws, &.{"stauts"});
+        try std.testing.expectError(error.UnknownCommand, cli.executeCommandAlloc(gpa, io, ws, &.{"stauts"}));
+        const typo1 = try cli.formatCliErrorAlloc(gpa, error.UnknownCommand, &.{"stauts"});
         defer gpa.free(typo1);
         try std.testing.expect(std.mem.indexOf(u8, typo1, "Unknown command 'stauts'. Did you mean 'status'?") != null);
 
-        const typo2 = try cli.executeCommandAlloc(gpa, io, ws, &.{"comit"});
+        try std.testing.expectError(error.UnknownCommand, cli.executeCommandAlloc(gpa, io, ws, &.{"comit"}));
+        const typo2 = try cli.formatCliErrorAlloc(gpa, error.UnknownCommand, &.{"comit"});
         defer gpa.free(typo2);
         try std.testing.expect(std.mem.indexOf(u8, typo2, "Unknown command 'comit'. Did you mean 'commit'?") != null);
 

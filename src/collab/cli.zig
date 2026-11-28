@@ -12,6 +12,37 @@ const sm = @import("store.zig");
 const t = @import("types.zig");
 const Link = @import("link.zig").Link;
 const A = std.mem.Allocator;
+const defaults_mod = @import("../p2p/defaults.zig");
+const local_mod = @import("../p2p/local.zig");
+
+pub fn mapRemoteError(err_opt: ?[]const u8) anyerror {
+    const code = err_opt orelse return error.CollaborationRejected;
+    const Map = [_]struct { k: []const u8, e: anyerror }{
+        .{ .k = "PermissionDenied", .e = error.PermissionDenied },
+        .{ .k = "ApprovalsRequired", .e = error.ApprovalsRequired },
+        .{ .k = "VerificationRequired", .e = error.VerificationRequired },
+        .{ .k = "ChangesRequested", .e = error.ChangesRequested },
+        .{ .k = "ProposalNotPrepared", .e = error.ProposalNotPrepared },
+        .{ .k = "AuthorCannotApprove", .e = error.AuthorCannotApprove },
+        .{ .k = "UntrustedVerifier", .e = error.UntrustedVerifier },
+        .{ .k = "UntrustedReviewer", .e = error.UntrustedReviewer },
+        .{ .k = "AuthorityFenced", .e = error.AuthorityFenced },
+        .{ .k = "ReadOnlyReplica", .e = error.ReadOnlyReplica },
+        .{ .k = "ProtectedBranch", .e = error.ProtectedBranch },
+        .{ .k = "DirectWriteBlocked", .e = error.ProtectedBranch },
+        .{ .k = "StaleHead", .e = error.StaleHead },
+        .{ .k = "StaleVersion", .e = error.StaleVersion },
+        .{ .k = "TransferAlreadyExists", .e = error.TransferAlreadyExists },
+        .{ .k = "ProposalNotFound", .e = error.ProposalNotFound },
+        .{ .k = "JoinNotFound", .e = error.JoinNotFound },
+        .{ .k = "InviteNotFound", .e = error.InviteNotFound },
+        .{ .k = "TaskNotFound", .e = error.TaskNotFound },
+        .{ .k = "InvalidGrant", .e = error.InvalidGrant },
+        .{ .k = "InvalidInvite", .e = error.InvalidInvite },
+    };
+    for (Map) |entry| if (std.mem.eql(u8, code, entry.k)) return entry.e;
+    return error.CollaborationRejected;
+}
 
 pub const Caller = struct {
     a: A,
@@ -22,7 +53,9 @@ pub const Caller = struct {
     local_network: bool,
     json: bool = false,
     pub fn call(self: Caller, cmd: t.Command, id: ?[16]u8) ![]u8 {
-        return self.raw(try sm.json(self.a, cmd), id);
+        const payload = try sm.json(self.a, cmd);
+        defer self.a.free(payload);
+        return self.raw(payload, id);
     }
     pub fn raw(self: Caller, json: []const u8, id: ?[16]u8) ![]u8 {
         var request: p.Request = .{ .project = undefined, .id = undefined, .operation = .rpc, .branch = "project", .expected = @splat(0), .proposed = @splat(0), .payload = json };
@@ -51,10 +84,9 @@ pub const Caller = struct {
     pub fn result(self: Caller, cmd: t.Command, id: ?[16]u8, comptime T: type) !T {
         const bytes = try self.call(cmd, id);
         const Reply = struct { ok: bool, result: ?T = null, err: ?[]const u8 = null };
-        const reply = try std.json.parseFromSliceLeaky(Reply, self.a, bytes, .{ .allocate = .alloc_always });
+        const reply = try std.json.parseFromSliceLeaky(Reply, self.a, bytes, .{ .allocate = .alloc_always, .ignore_unknown_fields = true });
         if (!reply.ok) {
-            if (!self.json) std.log.err("collaboration: {s}", .{reply.err orelse "RemoteRejectedRequest"});
-            return error.CollaborationRejected;
+            return mapRemoteError(reply.err);
         }
         return reply.result orelse return error.InvalidCollaborationResponse;
     }
@@ -96,6 +128,47 @@ pub fn execute(backing: A, io: std.Io, workspace: []const u8, args: []const []co
     }
     if (std.mem.eql(u8, cmd, "call") or std.mem.eql(u8, cmd, "poll")) {
         const polling = std.mem.eql(u8, cmd, "poll");
+        // Short ergonomic form: `peer call '<json>' [--peer <p>] [--device <d>] [--local]`
+        if (!polling and args.len >= 2 and (args[1].len > 0 and args[1][0] == '{')) {
+            const raw_json = args[1];
+            var peer_opt: ?[]const u8 = null;
+            var dev_opt: ?[]const u8 = null;
+            var local_network = false;
+            var req_id_opt: ?[16]u8 = null;
+            var i: usize = 2;
+            while (i < args.len) : (i += 1) {
+                const arg = args[i];
+                if (std.mem.eql(u8, arg, "--local")) {
+                    local_network = true;
+                } else if (std.mem.eql(u8, arg, "--peer") and i + 1 < args.len) {
+                    i += 1;
+                    peer_opt = args[i];
+                } else if (std.mem.eql(u8, arg, "--device") and i + 1 < args.len) {
+                    i += 1;
+                    dev_opt = args[i];
+                } else if (std.mem.eql(u8, arg, "--request-id") and i + 1 < args.len) {
+                    i += 1;
+                    req_id_opt = try requestId(args[i]);
+                } else return error.InvalidPeerArguments;
+            }
+            const resolved = try resolveShortPeerAndCreds(a, io, ctx.db_path, peer_opt, dev_opt);
+            const caller: Caller = .{ .a = a, .io = io, .path = ctx.db_path, .address = resolved.address, .credentials = resolved.creds, .local_network = local_network };
+            const command = try std.json.parseFromSliceLeaky(t.Command, a, raw_json, .{});
+            var auto_id: [16]u8 = undefined;
+            const id: ?[16]u8 = if (req_id_opt) |rid| rid else if (t.mutation(command.action)) blk_id: {
+                try io.randomSecure(&auto_id);
+                break :blk_id auto_id;
+            } else null;
+            const response = try caller.raw(raw_json, id);
+            try out.print("{s}\n", .{response});
+            const Envelope = struct { ok: bool, err: ?[]const u8 = null };
+            const env = std.json.parseFromSliceLeaky(Envelope, a, response, .{ .ignore_unknown_fields = true }) catch return error.InvalidCollaborationResponse;
+            if (!env.ok) {
+                try out.flush();
+                return mapRemoteError(env.err);
+            }
+            return true;
+        }
         const n: usize = if (polling) 4 else 5;
         if (args.len != n and !(args.len == n + 1 and std.mem.eql(u8, args[n], "--local"))) return error.InvalidPeerArguments;
         const caller: Caller = .{ .a = a, .io = io, .path = ctx.db_path, .address = args[1], .credentials = try keys.readDevice(a, io, args[2]), .local_network = args.len == n + 1 };
@@ -105,11 +178,11 @@ pub fn execute(backing: A, io: std.Io, workspace: []const u8, args: []const []co
             if (id == null and t.mutation(command.action)) return error.MutationRequiresRequestId;
             const response = try caller.raw(args[4], id);
             try out.print("{s}\n", .{response});
-            const Envelope = struct { ok: bool };
+            const Envelope = struct { ok: bool, err: ?[]const u8 = null };
             const env = std.json.parseFromSliceLeaky(Envelope, a, response, .{ .ignore_unknown_fields = true }) catch return error.InvalidCollaborationResponse;
             if (!env.ok) {
                 try out.flush();
-                return error.CollaborationRejected;
+                return mapRemoteError(env.err);
             }
         }
         return true;
@@ -126,13 +199,28 @@ pub fn execute(backing: A, io: std.Io, workspace: []const u8, args: []const []co
         if (args.len != 2 and args.len != 3) return error.InvalidPeerArguments;
         try out.print("{s}\n", .{try (Link{ .project = try adapter.projectId(&db), .endpoint = try p.parseHash(args[1]), .invite = if (args.len == 3) args[2] else "" }).format(a)});
     } else if (std.mem.eql(u8, cmd, "grant-token")) {
-        if (args.len != 6) return error.InvalidPeerArguments;
-        const owner = try keys.readKey(a, io, args[1]);
-        if (!p.eql(owner.public_key.toBytes(), try adapter.ownerId(&db))) return error.NotProjectOwner;
-        var grant: @import("../p2p/policy.zig").Grant = .{ .project = try adapter.projectId(&db), .user = try p.parseHash(args[2]), .role = std.meta.stringToEnum(@import("../p2p/policy.zig").Role, args[3]) orelse return error.InvalidRole, .branch = args[4], .expires = try std.fmt.parseInt(i64, args[5], 10) };
-        if (grant.expires <= db_mod.currentUnixTimestampSec()) return error.ExpiredGrant;
-        try grant.sign(a, owner);
-        try out.print("{s}\n", .{try p.hex(a, try grant.encode(a))});
+        const now = db_mod.currentUnixTimestampSec();
+        const short_form = args.len >= 4 and (if (p.parseHash(args[1])) |_| true else |_| false) and std.meta.stringToEnum(@import("../p2p/policy.zig").Role, args[2]) != null;
+        if (short_form) {
+            if (args.len != 4 and args.len != 5) return error.InvalidPeerArguments;
+            const home = try defaults_mod.rootPath(a);
+            const owner = try (defaults_mod.Defaults{ .root = home }).user(a, io);
+            if (!p.eql(owner.public_key.toBytes(), try adapter.ownerId(&db))) return error.NotProjectOwner;
+            const expires = if (args.len == 5) try keys.parseExpiryOrDuration(args[4], now) else now + 90 * 86400;
+            var grant: @import("../p2p/policy.zig").Grant = .{ .project = try adapter.projectId(&db), .user = try p.parseHash(args[1]), .role = std.meta.stringToEnum(@import("../p2p/policy.zig").Role, args[2]) orelse return error.InvalidRole, .branch = args[3], .expires = expires };
+            if (grant.expires <= now) return error.ExpiredGrant;
+            try grant.sign(a, owner);
+            try out.print("{s}\n", .{try p.hex(a, try grant.encode(a))});
+        } else {
+            if (args.len != 5 and args.len != 6) return error.InvalidPeerArguments;
+            const owner = try keys.readKey(a, io, args[1]);
+            if (!p.eql(owner.public_key.toBytes(), try adapter.ownerId(&db))) return error.NotProjectOwner;
+            const expires = if (args.len == 6) try keys.parseExpiryOrDuration(args[5], now) else now + 90 * 86400;
+            var grant: @import("../p2p/policy.zig").Grant = .{ .project = try adapter.projectId(&db), .user = try p.parseHash(args[2]), .role = std.meta.stringToEnum(@import("../p2p/policy.zig").Role, args[3]) orelse return error.InvalidRole, .branch = args[4], .expires = expires };
+            if (grant.expires <= now) return error.ExpiredGrant;
+            try grant.sign(a, owner);
+            try out.print("{s}\n", .{try p.hex(a, try grant.encode(a))});
+        }
     } else if (std.mem.eql(u8, cmd, "review")) {
         if (args.len != 3) return error.InvalidPeerArguments;
         const s: sm.Store = .{ .db = &db, .allocator = a };
@@ -160,6 +248,46 @@ pub fn execute(backing: A, io: std.Io, workspace: []const u8, args: []const []co
         try @import("recovery.zig").transferGc(a, io, &db, ctx.db_path, out);
     } else try @import("recovery.zig").repositoryCommand(a, io, &db, ctx.db_path, args, out);
     return true;
+}
+
+fn resolveShortPeerAndCreds(
+    a: A,
+    io: std.Io,
+    db_path: []const u8,
+    peer_opt: ?[]const u8,
+    dev_opt: ?[]const u8,
+) !struct { address: []const u8, creds: identity.Credentials } {
+    var db = try db_mod.RepoDb.loadFromFileLazy(a, io, db_path);
+    defer db.deinit();
+
+    var address: []const u8 = "local";
+    var pinned_dev: ?[]const u8 = null;
+    if (peer_opt) |peer_arg| {
+        if (std.mem.startsWith(u8, peer_arg, "zigvcs://") or std.mem.eql(u8, peer_arg, "local")) {
+            address = peer_arg;
+        } else {
+            const peer = try local_mod.resolve(a, &db, peer_arg);
+            address = peer.link;
+            pinned_dev = peer.device_file;
+        }
+    } else if (local_mod.defaultPeerName(&db)) |def_name| {
+        const peer = try local_mod.resolve(a, &db, def_name);
+        address = peer.link;
+        pinned_dev = peer.device_file;
+    } else if (db.getConfig("p2p.project") != null) {
+        address = "local";
+    } else return error.UnknownNamedPeer;
+
+    const creds = if (dev_opt) |df|
+        try keys.readDevice(a, io, df)
+    else if (pinned_dev) |pf|
+        try keys.readDevice(a, io, pf)
+    else blk_dev: {
+        const home = try defaults_mod.rootPath(a);
+        const df = try (defaults_mod.Defaults{ .root = home }).deviceFile(a, io);
+        break :blk_dev try keys.readDevice(a, io, df);
+    };
+    return .{ .address = address, .creds = creds };
 }
 
 fn poll(caller: Caller, name: []const u8, out: *std.Io.Writer) !void {

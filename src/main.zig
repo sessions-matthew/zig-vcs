@@ -26,7 +26,8 @@ pub fn main(init: std.process.Init) !void {
         try args_list.append(gpa, arg);
     }
 
-    zig_vcs.cli.executeCommandInDir(gpa, io, ".", args_list.items, stdout) catch |err| {
+    const is_tty = Io.File.stdout().isTty(io) catch false;
+    zig_vcs.cli.executeCommandInDirWithTty(gpa, io, ".", args_list.items, stdout, is_tty) catch |err| {
         var stderr_buffer: [4096]u8 = undefined;
         var stderr_file_writer: Io.File.Writer = .init(.stderr(), io, &stderr_buffer);
         zig_vcs.cli.printCliError(gpa, err, args_list.items, &stderr_file_writer.interface);

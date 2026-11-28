@@ -54,6 +54,43 @@ pub fn writePrivate(a: A, io: std.Io, path: []const u8, bytes: []const u8) !void
     try f.writeStreamingAll(io, bytes);
     try f.sync(io);
 }
+pub fn parseExpiryOrDuration(text: []const u8, now: i64) !i64 {
+    if (text.len == 0) return error.InvalidPeerArguments;
+    if (text[0] == '+') {
+        const delta = try std.fmt.parseInt(i64, text[1..], 10);
+        if (delta <= 0) return error.InvalidPeerArguments;
+        return std.math.add(i64, now, delta);
+    }
+    if (text.len >= 2) {
+        const suffix = text[text.len - 1];
+        const mult: ?i64 = switch (suffix) {
+            's' => 1,
+            'm' => 60,
+            'h' => 3600,
+            'd' => 86400,
+            'w' => 604800,
+            'y' => 31536000,
+            else => null,
+        };
+        if (mult) |m| {
+            var all_digits = true;
+            for (text[0 .. text.len - 1]) |ch| {
+                if (!std.ascii.isDigit(ch)) {
+                    all_digits = false;
+                    break;
+                }
+            }
+            if (all_digits) {
+                const count = try std.fmt.parseInt(i64, text[0 .. text.len - 1], 10);
+                if (count <= 0) return error.InvalidPeerArguments;
+                const delta = try std.math.mul(i64, count, m);
+                return std.math.add(i64, now, delta);
+            }
+        }
+    }
+    return std.fmt.parseInt(i64, text, 10);
+}
+
 pub fn readKey(a: A, io: std.Io, path: []const u8) !identity.KeyPair {
     const bytes = try readPrivate(a, io, path);
     defer {
@@ -93,6 +130,10 @@ pub fn executeWithHome(a: A, io: std.Io, workspace: []const u8, args: []const []
     }
     if (try @import("local.zig").execute(a, io, workspace, args, out, home)) return;
     if (try @import("local.zig").syncNamed(a, io, workspace, args, out)) return;
+    if (@import("../collab/human_cli.zig").handlesCommand(cmd)) {
+        try @import("../collab/human_cli.zig").executeWithHome(a, io, workspace, args, out, home);
+        return;
+    }
     if (try @import("../collab/cli.zig").execute(a, io, workspace, args, out)) return;
     if (std.mem.eql(u8, cmd, "identity")) {
         if (args.len == 1) {
@@ -110,17 +151,34 @@ pub fn executeWithHome(a: A, io: std.Io, workspace: []const u8, args: []const []
         return;
     }
     if (std.mem.eql(u8, cmd, "device")) {
-        if (args.len != 4) return error.InvalidPeerArguments;
-        const user = try readKey(a, io, args[1]);
-        const expires = try std.fmt.parseInt(i64, args[3], 10);
-        if (expires <= db_mod.currentUnixTimestampSec()) return error.ExpiredDevice;
+        const now = db_mod.currentUnixTimestampSec();
+        if (args.len == 1) {
+            const dev_file = try defaults.deviceFile(a, io);
+            defer a.free(dev_file);
+            const creds = try readDevice(a, io, dev_file);
+            try out.print("Device public key: {s}\n", .{std.fmt.bytesToHex(creds.certificate.device, .lower)});
+            return;
+        }
+        var user: identity.KeyPair = undefined;
+        var dest_path: []const u8 = undefined;
+        var expires: i64 = now + 365 * 86400;
+        if (args.len == 2 or args.len == 3) {
+            user = try defaults.user(a, io);
+            dest_path = args[1];
+            if (args.len == 3) expires = try parseExpiryOrDuration(args[2], now);
+        } else if (args.len == 4) {
+            user = try readKey(a, io, args[1]);
+            dest_path = args[2];
+            expires = try parseExpiryOrDuration(args[3], now);
+        } else return error.InvalidPeerArguments;
+        if (expires <= now) return error.ExpiredDevice;
         var bytes: [168]u8 = undefined;
         defer @memset(&bytes, 0);
         try io.randomSecure(bytes[0..32]);
         const key = try identity.KeyPair.generateDeterministic(bytes[0..32].*);
         const cert = try identity.Certificate.issue(user, key.public_key.toBytes(), expires);
         bytes[32..168].* = cert.encode();
-        try writePrivate(a, io, args[2], &bytes);
+        try writePrivate(a, io, dest_path, &bytes);
         try out.print("Device public key: {s}\n", .{std.fmt.bytesToHex(cert.device, .lower)});
         return;
     }
@@ -155,18 +213,36 @@ pub fn executeWithHome(a: A, io: std.Io, workspace: []const u8, args: []const []
         var project: p.Hash = undefined;
         try io.randomSecure(&project);
         try adapter_mod.initialize(&db, project, owner.public_key.toBytes());
+        try adapter_mod.grant(&db, owner, owner.public_key.toBytes(), .maintainer, "main", db_mod.currentUnixTimestampSec() + 10 * 365 * 86400);
         try out.print("Project: {s}\n", .{std.fmt.bytesToHex(project, .lower)});
     } else if (std.mem.eql(u8, cmd, "grant")) {
-        if (args.len != 6) return error.InvalidPeerArguments;
-        const role = std.meta.stringToEnum(@import("policy.zig").Role, args[3]) orelse return error.InvalidRole;
-        const expires = try std.fmt.parseInt(i64, args[5], 10);
-        if (expires <= db_mod.currentUnixTimestampSec()) return error.ExpiredGrant;
-        try adapter_mod.grant(&db, try readKey(a, io, args[1]), try adapter_mod.parseHash(args[2]), role, args[4], expires);
+        const now = db_mod.currentUnixTimestampSec();
+        const short_form = args.len >= 4 and (if (adapter_mod.parseHash(args[1])) |_| true else |_| false) and std.meta.stringToEnum(@import("policy.zig").Role, args[2]) != null;
+        if (short_form) {
+            if (args.len != 4 and args.len != 5) return error.InvalidPeerArguments;
+            const owner = try defaults.user(a, io);
+            const role = std.meta.stringToEnum(@import("policy.zig").Role, args[2]) orelse return error.InvalidRole;
+            const expires = if (args.len == 5) try parseExpiryOrDuration(args[4], now) else now + 90 * 86400;
+            if (expires <= now) return error.ExpiredGrant;
+            try adapter_mod.grant(&db, owner, try adapter_mod.parseHash(args[1]), role, args[3], expires);
+        } else {
+            if (args.len != 5 and args.len != 6) return error.InvalidPeerArguments;
+            const role = std.meta.stringToEnum(@import("policy.zig").Role, args[3]) orelse return error.InvalidRole;
+            const expires = if (args.len == 6) try parseExpiryOrDuration(args[5], now) else now + 90 * 86400;
+            if (expires <= now) return error.ExpiredGrant;
+            try adapter_mod.grant(&db, try readKey(a, io, args[1]), try adapter_mod.parseHash(args[2]), role, args[4], expires);
+        }
     } else if (std.mem.eql(u8, cmd, "revoke")) {
-        if (args.len != 4) return error.InvalidPeerArguments;
-        const device = std.mem.eql(u8, args[2], "device");
-        if (!device and !std.mem.eql(u8, args[2], "user")) return error.InvalidPeerArguments;
-        try adapter_mod.revoke(&db, try readKey(a, io, args[1]), try adapter_mod.parseHash(args[3]), device);
+        const short_form = args.len == 3 and (std.mem.eql(u8, args[1], "device") or std.mem.eql(u8, args[1], "user"));
+        if (short_form) {
+            const device = std.mem.eql(u8, args[1], "device");
+            try adapter_mod.revoke(&db, try defaults.user(a, io), try adapter_mod.parseHash(args[2]), device);
+        } else {
+            if (args.len != 4) return error.InvalidPeerArguments;
+            const device = std.mem.eql(u8, args[2], "device");
+            if (!device and !std.mem.eql(u8, args[2], "user")) return error.InvalidPeerArguments;
+            try adapter_mod.revoke(&db, try readKey(a, io, args[1]), try adapter_mod.parseHash(args[3]), device);
+        }
     } else return error.UnknownPeerCommand;
     try db.saveToFile(io, ctx.db_path);
 }
@@ -185,6 +261,7 @@ pub fn prepareServe(a: A, io: std.Io, path: []const u8, defaults: defaults_mod.D
         var project: p.Hash = undefined;
         try io.randomSecure(&project);
         try adapter_mod.initialize(&db, project, owner.public_key.toBytes());
+        try adapter_mod.grant(&db, owner, owner.public_key.toBytes(), .maintainer, "main", db_mod.currentUnixTimestampSec() + 10 * 365 * 86400);
     }
     _ = try adapter_mod.ownerId(&db);
     const key = if (explicit_key) |file| try readKey(a, io, file) else try defaults.peerEndpoint(a, io, try adapter_mod.projectId(&db));

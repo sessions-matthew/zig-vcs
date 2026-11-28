@@ -237,6 +237,14 @@ pub fn executeInDirectory(backing: A, io: std.Io, workspace: []const u8, raw: []
         var project: p.Hash = undefined;
         try io.randomSecure(&project);
         try adapter.initialize(&db, project, owner);
+        if (home.len != 0) {
+            const user_key_path = try std.fs.path.join(a, &.{ home, "user.key" });
+            if (keys.readKey(a, io, user_key_path)) |owner_kp| {
+                if (p.eql(owner_kp.public_key.toBytes(), owner)) {
+                    try adapter.grant(&db, owner_kp, owner, .maintainer, "main", db_mod.currentUnixTimestampSec() + 10 * 365 * 86400);
+                }
+            } else |_| {}
+        }
         try db.saveToFile(io, path);
         try registry.register(project, args[3], path);
         registered = true;

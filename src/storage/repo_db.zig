@@ -2240,11 +2240,43 @@ pub const RepoDb = struct {
     // 3. Lookups & Draft Table Helpers
     // ========================================================================
 
+    pub fn isInternalTrackingBranchName(name: []const u8) bool {
+        return std.mem.startsWith(u8, name, "peers/") or std.mem.startsWith(u8, name, "reviews/");
+    }
+
     pub fn findBranchByName(self: *const RepoDb, name: []const u8) ?BranchId {
         for (self.branches.items) |b| {
             if (std.mem.eql(u8, b.name, name)) return b.id;
         }
         return null;
+    }
+
+    /// Resolve a local branch name, canonical tracking ref (`peers/<hex>/<branch>`),
+    /// or friendly `<peer>/<branch>` / `remotes/<peer>/<branch>` alias (read/merge/rebase only).
+    pub fn resolveBranchOrPeerRef(self: *const RepoDb, name: []const u8) ?BranchId {
+        if (self.findBranchByName(name)) |bid| return bid;
+        const trimmed = if (std.mem.startsWith(u8, name, "remotes/")) name["remotes/".len..] else name;
+        const slash_idx = std.mem.indexOfScalar(u8, trimmed, '/') orelse return null;
+        const peer_name = trimmed[0..slash_idx];
+        const remote_br = trimmed[slash_idx + 1 ..];
+        if (peer_name.len == 0 or remote_br.len == 0) return null;
+
+        var key_buf: [192]u8 = undefined;
+        const cfg_key = std.fmt.bufPrint(&key_buf, "local.peer.{s}", .{peer_name}) catch return null;
+        const cfg_json = self.getConfig(cfg_key) orelse return null;
+        const PeerMeta = struct { link: []const u8 = "" };
+        const parsed = std.json.parseFromSlice(PeerMeta, self.allocator, cfg_json, .{ .ignore_unknown_fields = true }) catch return null;
+        defer parsed.deinit();
+        const link = @import("../collab/link.zig").Link.parse(parsed.value.link) catch return null;
+        const proj_hex = std.fmt.bytesToHex(link.project, .lower);
+        var full_buf: [512]u8 = undefined;
+        if (std.fmt.bufPrint(&full_buf, "peers/{s}/{s}", .{ proj_hex, remote_br })) |full| {
+            return self.findBranchByName(full);
+        } else |_| {
+            const full_alloc = std.fmt.allocPrint(self.allocator, "peers/{s}/{s}", .{ proj_hex, remote_br }) catch return null;
+            defer self.allocator.free(full_alloc);
+            return self.findBranchByName(full_alloc);
+        }
     }
 
     /// Atomically publish an existing commit with optimistic concurrency control.
@@ -2990,7 +3022,7 @@ pub const RepoDb = struct {
         author: []const u8,
         message: []const u8,
     ) !CommitId {
-        const src_br = self.findBranchByName(source_branch_name) orelse return error.BranchNotFound;
+        const src_br = self.resolveBranchOrPeerRef(source_branch_name) orelse return error.BranchNotFound;
         const target_br = self.worktrees.items[wt_id].branch_id;
         const ours_cid = self.branches.items[target_br].head_commit;
         const theirs_cid = self.branches.items[src_br].head_commit;
@@ -3135,7 +3167,7 @@ pub const RepoDb = struct {
         onto_branch_name: []const u8,
     ) !CommitId {
         const br_id = self.findBranchByName(branch_name) orelse return error.BranchNotFound;
-        const onto_br_id = self.findBranchByName(onto_branch_name) orelse return error.BranchNotFound;
+        const onto_br_id = self.resolveBranchOrPeerRef(onto_branch_name) orelse return error.BranchNotFound;
 
         const old_head_cid = self.branches.items[br_id].head_commit;
         const onto_head_cid = self.branches.items[onto_br_id].head_commit;
@@ -3778,7 +3810,7 @@ pub const RepoDb = struct {
                 const bid = self.worktrees.items[wt_id].branch_id;
                 break :blk self.branches.items[bid].head_commit;
             }
-            if (self.findBranchByName(base_str)) |bid| {
+            if (self.resolveBranchOrPeerRef(base_str)) |bid| {
                 break :blk self.branches.items[bid].head_commit;
             }
             if (self.findTagByName(base_str)) |tcid| {
@@ -4247,7 +4279,7 @@ pub const RepoDb = struct {
         var last_theirs_cid: ?CommitId = null;
 
         for (source_branches) |src_name| {
-            const src_br = self.findBranchByName(src_name) orelse return error.BranchNotFound;
+            const src_br = self.resolveBranchOrPeerRef(src_name) orelse return error.BranchNotFound;
             const theirs_cid = self.branches.items[src_br].head_commit;
             const base_tid = try self.computeVirtualMergeBaseTree(ours_cid, theirs_cid);
             const theirs_tid = self.commits.items[theirs_cid].root_tree_id;

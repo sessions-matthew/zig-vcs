@@ -683,7 +683,7 @@ test "p2p. offline sync-publish, sync-fetch, seed, pending, transfer-gc, join_re
     // 1. `.seed` role can read `status`, but CANNOT mutate collaboration state (`task_create`)
     _ = try cli.executeCommandAlloc(a, io, ws, &.{ "peer", "call", "local", seed_dev_path, "-", "{\"action\":\"status\"}" });
     try std.testing.expectError(
-        error.CollaborationRejected,
+        error.PermissionDenied,
         cli.executeCommandAlloc(a, io, ws, &.{ "peer", "call", "local", seed_dev_path, "11111111111111111111111111111111", "{\"action\":\"task_create\",\"id\":\"t1\",\"title\":\"nope\",\"target\":\"main\"}" }),
     );
 

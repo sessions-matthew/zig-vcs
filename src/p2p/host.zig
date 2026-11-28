@@ -742,7 +742,7 @@ test "p2p. Iroh Slowloris half-open streams & post-response missing-OK slot star
                 }
             }
         };
-        var workers: [4]std.Thread = undefined;
+        var workers: [8]std.Thread = undefined;
         for (&workers) |*w| w.* = try std.Thread.spawn(.{}, PoolWorker.run, .{ &context, &stop });
         defer {
             stop.store(true, .release);
