@@ -17,11 +17,15 @@ Merges and rebases never stop mid-operation (`MERGE_HEAD` does not exist), and `
 A 3-way merge of `ours` ($B$) and `theirs` ($C$) over common ancestor `base` ($A$) computes $B + C - A$, combined with unique-anchor 3-way line merging ([`src/algebra/diff3_anchors.zig`](src/algebra/diff3_anchors.zig)). If all hunks between unique anchors resolve cleanly, the merged file collapses to a single blob hash; otherwise the structured conflict sum is stored in the tree and rendered as diff3 markers only when materialized to disk. Rebasing a conflicted commit onto the branch that caused the conflict, or backing out a conflicted merge, cancels opposite terms algebraically ($(B + C - A) + A - C = B$).
 
 ### Single-file storage and undo log
-Repository state lives in `.vcs/db.vcs` on a 4 KiB shadow-paged, dual-superblock storage engine ([`src/storage/paged_file.zig`](src/storage/paged_file.zig)) with BLAKE3 content addressing and rolling-hash byte-delta compression ([`src/storage/delta.zig`](src/storage/delta.zig)). Artifacts and commits are append-only. Every mutating command snapshots `(branches, worktrees, drafts, tags, remotes)` into the operation log inside the same transaction, so `zig_vcs undo`, `zig_vcs redo`, and `zig_vcs oplog restore <N>` restore prior repository state in one step.
+Repository state lives in `.vcs/db.vcs` using [SQLite WAL](src/storage/sqlite_repo.zig) with full synchronization, BLAKE3 record checksums, and rolling-hash [delta compression](src/storage/delta.zig). Artifacts and commits are append-only. Saves atomically persist artifacts, working state, and operation-log snapshots; stale writers are rejected. Undo/redo restores metadata snapshots in one step. SQLite is the only repository backend and requires the system SQLite library at build/link time. A live database may have WAL/SHM sidecars: use `peer backup <path>` for consistent backups. Old custom database files require explicit conversion; no legacy fallback is retained.
 
 See [`ARCHITECTURE.md`](ARCHITECTURE.md) for the storage layout and formal invariants (`INV-1` through `INV-6`).
 
 ## Build
+
+Optional direct collaboration is implemented in the isolated [`src/p2p/`](src/p2p/)
+subsystem. See [`P2P.md`](P2P.md) for Iroh builds, identities, grants, serving, fetching
+and publishing. Local builds do not require the networking dependency.
 
 Requires Zig `0.17.0`. Re-checking the Lean proofs in `proofs/` also requires Lean 4 (`leanprover/lean4:v4.33.1`).
 
@@ -52,6 +56,24 @@ zig_vcs show @-                # supports @, @-, @-N, HEAD~N, c<N>, tags, and re
 zig_vcs undo
 zig_vcs redo
 ```
+
+### Peer collaboration and hosting
+
+```sh
+zig_vcs peer serve                       # host the current repository
+zig_vcs peer add origin '<project-link>' # save a connection in a client repo
+zig_vcs peer fetch origin                # import history; preserve checkout
+zig_vcs peer publish origin              # publish after integrating remote history
+zig_vcs peer status --json               # inspect context for automation
+
+zig_vcs peer server init ./server        # explicitly create a server instance
+zig_vcs peer server repo create ./server project
+zig_vcs peer server serve ./server
+```
+
+Inside an initialized server directory, omit its path. Server discovery never falls
+back to a global instance. See [P2P.md](P2P.md) for authorization and [SERVER.md](SERVER.md)
+for multi-repository administration and service definitions.
 
 ### Git and GitHub remotes
 
@@ -101,7 +123,7 @@ Run `zig_vcs` with no arguments inside a workspace for a status summary, `zig_vc
 | `remote [list\|-v\|add\|set-url\|rm]` | Manage named remotes |
 | `fetch` / `pull` / `push` | Sync with `.vcs` or Git remotes (`pull` alias: `up`) |
 | `fsck [--json]` | Verify BLAKE3 hashes, DAG acyclicity, and tree invariants |
-| `gc` | Compact `.vcs/db.vcs` and reclaim inactive shadow pages |
+| `gc` | Compact `.vcs/db.vcs` and run SQLite VACUUM while preserving history and undo |
 | `archive <out.tar> [rev] [--prefix <dir>]` | Export a commit tree as a POSIX `ustar` `.tar` archive |
 | `git-export` / `git-import` | Export or import a `git fast-export` stream |
 
@@ -113,6 +135,11 @@ Run `zig_vcs` with no arguments inside a workspace for a status summary, `zig_vc
 | `zig build prove` | Lean 4 theorems (`proofs/VcsProofs/Basic.lean`), explicit-state model checker (`SafeVcsSpec` vs `NaiveVcsSpec`), 1,000-step conformance fuzzer, and HTML state explorer (`zig-out/vcs-model-explorer.html`) |
 | `zig build fuzz` | 1,500-step randomized differential conformance fuzzer and 150 torn-write crash recovery fault injections |
 | `zig build bench` | Multi-branch / multi-worktree repository benchmark suite (`src/testing/perf_profiler.zig`) |
+
+Extended review, administration, sync, recovery and agent workflows are documented
+in [COLLABORATION.md](COLLABORATION.md).
+For hosting multiple repositories through one endpoint with a SQLite registry,
+see [SERVER.md](SERVER.md).
 
 ## References
 

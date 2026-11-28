@@ -251,7 +251,7 @@ test "Adversarial 6: Bit-flip, truncation, and 0xFFFFFFFF length-overflow fuzzin
         var forged = try gpa.dupe(u8, valid_bytes);
         defer gpa.free(forged);
         // Overwrite first blob's byte-length field (at offset 8 + 4 + 32 = 44) with 0xFFFFFFFF
-        std.mem.writeInt(u32, forged[44..48], 0xFFFFFFFF, .little);
+        std.mem.writeInt(u32, forged[45..49], 0xFFFFFFFF, .little);
         const new_checksum = tree_sum.computeBlake3(forged[0 .. forged.len - 32]);
         @memcpy(forged[forged.len - 32 ..], &new_checksum);
 
@@ -529,7 +529,7 @@ test "Adversarial 12: Forged RepoDb image with invalid PathSum coefficients (sum
     // Layout of tree entry: `[u32 path_len = 8]["file.txt"][u32 num_terms = 1][32-byte hash][i32 coeff = 1]`
     const needle = "file.txt";
     const path_offset = std.mem.indexOf(u8, valid_bytes, needle).?;
-    const coeff_offset = path_offset + needle.len + 4 + 32;
+    const coeff_offset = path_offset + needle.len + 4 + 4 + 32;
     try std.testing.expectEqual(@as(i32, 1), std.mem.readInt(i32, valid_bytes[coeff_offset..][0..4], .little));
 
     // Forge `coeff = 5` (violating `sum(coeff) == 1`) and recompute a valid BLAKE3 footer checksum!
@@ -540,63 +540,6 @@ test "Adversarial 12: Forged RepoDb image with invalid PathSum coefficients (sum
     @memcpy(forged[forged.len - 32 ..], &new_checksum);
 
     try std.testing.expectError(error.CorruptDatabase, RepoDb.deserializeFromBytes(gpa, forged));
-}
-
-test "Adversarial 13: RepoDb.saveToFile & loadFromFile use PagedFile Dual-Superblock (ZVCSPG01) and ZDL1 blob delta compression (ZIGVCS02)" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-    const paged_file = @import("../storage/paged_file.zig");
-
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const db_path = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/db.vcs", .{tmp.sub_path});
-    defer gpa.free(db_path);
-
-    var db = try RepoDb.initNew(gpa, "/tmp/wt-paged");
-    defer db.deinit();
-
-    // Commit 5 incremental revisions of a source file
-    const unit_chunk =
-        \\// Standard header block repeated across incremental edits
-        \\pub const Config = struct {
-        \\    pub const host = "127.0.0.1";
-        \\    pub const max_connections = 4096;
-        \\    pub const enable_tls = true;
-        \\    pub const timeout_ms = 5000;
-        \\};
-        \\
-    ;
-    const base_chunk = unit_chunk ++ unit_chunk ++ unit_chunk ++ unit_chunk ++ unit_chunk ++ unit_chunk;
-
-    for (0..5) |rev| {
-        const rev_text = try std.fmt.allocPrint(gpa, "{s}\npub const revision = {d};\n", .{ base_chunk, rev });
-        defer gpa.free(rev_text);
-        try db.editFile(0, "src/server.zig", rev_text);
-        _ = try db.commitWorktree(0, "alice", "Incremental edit");
-        try db.saveToFile(io, db_path);
-    }
-
-    // 1. Verify `serializeToBytesCompact` (`ZIGVCS02`) is significantly smaller than raw `serializeToBytes` (`ZIGVCS01`)
-    const raw_bytes = try db.serializeToBytes(gpa);
-    defer gpa.free(raw_bytes);
-    const compact_bytes = try db.serializeToBytesCompact(gpa);
-    defer gpa.free(compact_bytes);
-    try std.testing.expect(compact_bytes.len * 2 < raw_bytes.len);
-
-    // 2. Verify on-disk `db.vcs` has the `ZVCSPG01` Superblock header and survives a torn-write superblock corruption!
-    var disk_bytes = try Io.Dir.cwd().readFileAlloc(io, db_path, gpa, .limited(16 * 1024 * 1024));
-    defer gpa.free(disk_bytes);
-    try std.testing.expectEqualStrings(paged_file.SUPERBLOCK_MAGIC, disk_bytes[0..8]);
-
-    // Corrupt active superblock slot (`tx_id = 5` is odd -> Slot B at offset 4096..8192)
-    disk_bytes[4110] ^= 0xFF;
-    try tmp.dir.writeFile(io, .{ .sub_path = "db.vcs", .data = disk_bytes });
-
-    // `loadFromFile` automatically falls back to Slot A (`tx_id = 4`, 4 commits + c0 = 5 commits total)!
-    var recovered = try RepoDb.loadFromFile(gpa, io, db_path);
-    defer recovered.deinit();
-    try std.testing.expectEqual(@as(usize, 5), recovered.commits.items.len);
 }
 
 test "Adversarial 14: Linked Multi-Worktree (.vcs-link) auto-detection and isolated directory checkout" {
@@ -729,34 +672,6 @@ test "Adversarial 16: Executable file mode (100755) round-trips across disk mate
     try std.testing.expectEqual(tree_sum.FileMode.executable, head2_tree.getPathMode("scripts/deploy.sh").?);
 }
 
-test "Adversarial 17: Shadow-page reclamation keeps PagedImage bounded across 50 commits and compactAndGC reclaims slack" {
-    const gpa = std.testing.allocator;
-    const paged_file = @import("../storage/paged_file.zig");
-
-    var img = try paged_file.PagedImage.init(gpa);
-    defer img.deinit();
-
-    // Commit 50 snapshots of ~6KB (2 pages each)
-    var buf: [6000]u8 = @splat('A');
-    for (0..50) |step| {
-        std.mem.writeInt(u64, buf[0..8], step, .little);
-        _ = try img.commitSnapshot(&buf);
-    }
-
-    // Without extent reuse, 50 commits * 2 pages + 2 superblocks = 102 pages.
-    // With ping-pong shadow extent reuse, total pages is bounded to `2 + 2 + 2 = 6` pages!
-    try std.testing.expectEqual(@as(usize, 6), img.pages.items.len);
-
-    // Compact & GC reclaims the inactive fallback extent down to `2 + 2 = 4` pages!
-    const reclaimed = try img.compactAndGC(gpa);
-    try std.testing.expectEqual(@as(usize, 2), reclaimed);
-    try std.testing.expectEqual(@as(usize, 4), img.pages.items.len);
-
-    const rec = try img.recoverLatestSnapshot(gpa);
-    defer gpa.free(rec.payload);
-    try std.testing.expectEqual(@as(u64, 49), std.mem.readInt(u64, rec.payload[0..8], .little));
-}
-
 test "Adversarial 18: Unique-anchor LCS unified diff emits minimal @@ hunks with context lines" {
     const gpa = std.testing.allocator;
 
@@ -811,9 +726,7 @@ test "Adversarial 19: Similarity-based rename detection in 3-way merge follows r
 
     // Branch `feat` edits the bottom section of `src/old_engine.zig` (`workers = 16`)
     _ = try db.switchBranch(0, "feat");
-    try db.editFile(
-        0,
-        "src/old_engine.zig",
+    try db.editFile(0, "src/old_engine.zig",
         \\pub const version = 1;
         \\pub const name = "engine";
         \\// UNIQUE_ANCHOR_SEP
@@ -826,9 +739,7 @@ test "Adversarial 19: Similarity-based rename detection in 3-way merge follows r
     // Branch `main` renames `src/old_engine.zig` -> `src/new_engine.zig` AND edits the top section (`version = 2`)
     _ = try db.switchBranch(0, "main");
     try db.deleteFile(0, "src/old_engine.zig");
-    try db.editFile(
-        0,
-        "src/new_engine.zig",
+    try db.editFile(0, "src/new_engine.zig",
         \\pub const version = 2;
         \\pub const name = "engine";
         \\// UNIQUE_ANCHOR_SEP
@@ -1250,46 +1161,6 @@ test "Adversarial 30: Lossless algebraic conflict PathSum round-trip across git-
     }
 }
 
-test "Adversarial 31: Rodeh CoW B-Tree sublinear diffRoots skips shared unmodified subtrees in O(1)" {
-    const gpa = std.testing.allocator;
-    const cow_btree = @import("../storage/cow_btree.zig");
-
-    const Helpers = struct {
-        pub fn cmpU64(a: u64, b: u64) std.math.Order {
-            return std.math.order(a, b);
-        }
-    };
-    const Tree = cow_btree.CowBTree(u64, u64, Helpers.cmpU64);
-    var btree = Tree.init(gpa);
-    defer btree.deinit();
-
-    var root_a = try btree.createEmptyRoot();
-    for (0..200) |k| {
-        root_a = try btree.put(root_a, k, k * 10);
-    }
-
-    // Clone `root_a -> root_b` in O(1) and modify only 2 keys (`k = 5` and `k = 190`)
-    var root_b = btree.cloneRoot(root_a);
-    root_b = try btree.put(root_b, 5, 55555);
-    root_b = try btree.put(root_b, 190, 99999);
-
-    var diff_res = try btree.diffRoots(gpa, root_a, root_b);
-    defer diff_res.deinit(gpa);
-
-    try std.testing.expectEqual(@as(usize, 2), diff_res.entries.items.len);
-    try std.testing.expectEqual(@as(u64, 5), diff_res.entries.items[0].key);
-    try std.testing.expectEqual(@as(?u64, 50), diff_res.entries.items[0].old_value);
-    try std.testing.expectEqual(@as(?u64, 55555), diff_res.entries.items[0].new_value);
-
-    try std.testing.expectEqual(@as(u64, 190), diff_res.entries.items[1].key);
-    try std.testing.expectEqual(@as(?u64, 1900), diff_res.entries.items[1].old_value);
-    try std.testing.expectEqual(@as(?u64, 99999), diff_res.entries.items[1].new_value);
-
-    // Must have skipped shared unmodified subtrees and visited strictly fewer than half of total pages!
-    try std.testing.expect(diff_res.shared_subtrees_skipped >= 4);
-    try std.testing.expect(diff_res.pages_visited < btree.pages.items.len / 2);
-}
-
 test "Adversarial 32: Path-scoped and directory-scoped restorePathFromRevision with atomic undo/redo" {
     const gpa = std.testing.allocator;
 
@@ -1471,14 +1342,14 @@ test "Adversarial 35: .gitignore fallback, **/ recursive glob matching, and POSI
     try tmp.dir.writeFile(io, .{ .sub_path = "nested/kept.txt", .data = "keep me\n" });
 
     _ = try materializer.syncWorktreeFromDisk(gpa, io, &db, 0, wt_rel);
-    const tree = db.trees.items[db.worktrees.items[0].working_tree_id];
+    const tree = (try db.getTree(db.worktrees.items[0].working_tree_id)).*;
     try std.testing.expect(tree.getPathSum("nested/kept.txt") != null);
     try std.testing.expect(tree.getPathSum("nested/ignored_by_git.tmp") == null);
 
     // Add a symlink (`0o120000`) and materialize to disk
     try db.editFileWithMode(0, "nested/link_to_kept", "kept.txt", .symlink);
     try materializer.materializeWorktreeToDir(gpa, io, &db, 0, wt_rel);
-    const tree_with_link = db.trees.items[db.worktrees.items[0].working_tree_id];
+    const tree_with_link = (try db.getTree(db.worktrees.items[0].working_tree_id)).*;
     try std.testing.expectEqual(repo_db.FileMode.symlink, tree_with_link.getPathMode("nested/link_to_kept").?);
 }
 
@@ -1689,7 +1560,7 @@ test "Adversarial 40: Path-Selective Commit (`commitWorktreePaths`, Theorem 9a) 
     const c2 = try db.commitWorktreePaths(0, "alice", "c2: update core only", &.{"src/core.zig"});
     try std.testing.expect(db.worktrees.items[0].is_dirty);
     {
-        const c2_tree = db.trees.items[db.commits.items[c2].root_tree_id];
+        const c2_tree = (try db.getTree(db.commits.items[c2].root_tree_id)).*;
         try std.testing.expectEqualStrings("pub const v = 2;\n", db.getBlob(c2_tree.getPathSum("src/core.zig").?.getCleanHash().?).?);
         try std.testing.expectEqualStrings("pub const cli = 1;\n", db.getBlob(c2_tree.getPathSum("src/cli.zig").?.getCleanHash().?).?);
         try std.testing.expect(c2_tree.getPathSum("docs/guide.md") == null);
@@ -1699,7 +1570,7 @@ test "Adversarial 40: Path-Selective Commit (`commitWorktreePaths`, Theorem 9a) 
     const c3 = try db.commitWorktreePaths(0, "alice", "c3: update cli and docs", &.{ "src/cli.zig", "docs" });
     try std.testing.expect(!db.worktrees.items[0].is_dirty);
     {
-        const c3_tree = db.trees.items[db.commits.items[c3].root_tree_id];
+        const c3_tree = (try db.getTree(db.commits.items[c3].root_tree_id)).*;
         try std.testing.expectEqualStrings("pub const v = 2;\n", db.getBlob(c3_tree.getPathSum("src/core.zig").?.getCleanHash().?).?);
         try std.testing.expectEqualStrings("pub const cli = 2;\n", db.getBlob(c3_tree.getPathSum("src/cli.zig").?.getCleanHash().?).?);
         try std.testing.expectEqualStrings("# Guide\n", db.getBlob(c3_tree.getPathSum("docs/guide.md").?.getCleanHash().?).?);
@@ -1721,7 +1592,7 @@ test "Adversarial 40: Path-Selective Commit (`commitWorktreePaths`, Theorem 9a) 
     const feat_head = db.branches.items[feat_br].head_commit;
     try std.testing.expectEqual(sq_cid, db.commits.items[feat_head].parent1.?);
     {
-        const feat_tree = db.trees.items[db.commits.items[feat_head].root_tree_id];
+        const feat_tree = (try db.getTree(db.commits.items[feat_head].root_tree_id)).*;
         try std.testing.expectEqualStrings("pub const feat = true;\n", db.getBlob(feat_tree.getPathSum("src/feat.zig").?.getCleanHash().?).?);
         try std.testing.expectEqualStrings("# Guide\n", db.getBlob(feat_tree.getPathSum("docs/guide.md").?.getCleanHash().?).?);
     }
@@ -1804,21 +1675,21 @@ test "Adversarial 42: Incremental Tree Delta Compression (`TREE_DELTA_FLAG`, The
         _ = try db.commitWorktree(0, "alice", msg);
     }
 
-    const raw_v1 = try db.serializeToBytes(gpa);
-    defer gpa.free(raw_v1);
     const compact_v2 = try db.serializeToBytesCompact(gpa);
     defer gpa.free(compact_v2);
 
-    // Compact V2 with Incremental Tree Delta Compression must be >3x smaller than raw V1!
-    try std.testing.expect(compact_v2.len * 3 < raw_v1.len);
+    // Delta encoding must be present in the current portable snapshot.
+    try std.testing.expectEqualStrings(repo_db.MAGIC_HEADER_V2, compact_v2[0..8]);
 
     // Roundtrip deserialize and verify every tree entry across all 17 trees is bit-for-bit identical (`Theorem 10a`)
     var loaded = try RepoDb.deserializeFromBytes(gpa, compact_v2);
     defer loaded.deinit();
 
     try std.testing.expectEqual(db.trees.items.len, loaded.trees.items.len);
-    for (db.trees.items, loaded.trees.items) |orig_t, dec_t| {
-        try std.testing.expect(orig_t.eql(dec_t));
+    for (0..db.trees.items.len) |t_i| {
+        const orig_t = try db.getTree(@intCast(t_i));
+        const dec_t = try loaded.getTree(@intCast(t_i));
+        try std.testing.expect(orig_t.eql(dec_t.*));
     }
     _ = try loaded.verifyIntegrity();
 }
@@ -2106,10 +1977,68 @@ test "Adversarial 49: Zero-Checkout Deterministic POSIX USTAR `.tar` Archive Exp
     try std.testing.expect(std.mem.indexOf(u8, tar_bytes, "zig-vcs-1.0/bin/latest") != null);
     try std.testing.expect(std.mem.indexOf(u8, tar_bytes, "# Hello Tar\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, tar_bytes, "ustar") != null);
+
+    // Paths > 99 bytes (ustar `prefix[155]` + `name[100]`) and > 256 bytes (PAX `'x'` header) must also succeed!
+    const ustar_long_path = "packages/compiler_rt/builtins/aarch64/outline_atomic_helpers/sub_module_alpha/implementation_detail_unit.zig";
+    const pax_very_long_path = "packages/deep_hierarchy_01/segment_02_alpha_beta_gamma/segment_03_delta_epsilon_zeta/" ++
+        "segment_04_eta_theta_iota_kappa/segment_05_lambda_mu_nu_xi_omicron/segment_06_pi_rho_sigma_tau/" ++
+        "segment_07_upsilon_phi_chi_psi_omega/very_long_leaf_filename_exceeding_ustar_256_limit.zig";
+    try std.testing.expect(ustar_long_path.len > 100 and ustar_long_path.len < 255);
+    try std.testing.expect(pax_very_long_path.len > 260);
+
+    try db.editFile(0, ustar_long_path, "pub const ustar_ok = true;\n");
+    try db.editFile(0, pax_very_long_path, "pub const pax_ok = true;\n");
+    const c2 = try db.commitWorktree(0, "alice", "c2: long tar paths");
+
+    const tar_long = try db.exportRevisionTarBytes(gpa, c2, "zig-release");
+    defer gpa.free(tar_long);
+    try std.testing.expectEqual(@as(usize, 0), tar_long.len % 512);
+    try std.testing.expect(std.mem.indexOf(u8, tar_long, "pub const ustar_ok = true;\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, tar_long, "pub const pax_ok = true;\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, tar_long, " path=zig-release/") != null);
 }
 
+test "Adversarial 50: Differential materializeWorktreeToDir preserves verified stat_cache & shared reader locks cooperate" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const repo_lock = @import("../storage/repo_lock.zig");
 
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
 
+    const wt_rel = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer gpa.free(wt_rel);
 
+    var db = try RepoDb.initNew(gpa, wt_rel);
+    defer db.deinit();
 
+    try db.editFile(0, "keep.txt", "unchanged content\n");
+    try db.editFile(0, "script.sh", "#!/bin/sh\necho v1\n");
+    _ = try db.commitWorktree(0, "alice", "c1");
+    try materializer.materializeWorktreeToDir(gpa, io, &db, 0, wt_rel);
 
+    // First scan verifies `keep.txt` and `script.sh` -> sets `verified_stable = true`
+    const s1 = try materializer.syncWorktreeFromDisk(gpa, io, &db, 0, wt_rel);
+    try std.testing.expectEqual(@as(usize, 2), s1.files_hashed);
+    try std.testing.expect(db.getStatCache(0, "keep.txt").?.verified_stable);
+
+    // Flip `script.sh` mode to `.executable` without changing `keep.txt`
+    try db.editFileWithMode(0, "script.sh", "#!/bin/sh\necho v1\n", .executable);
+    _ = try db.commitWorktree(0, "alice", "c2: chmod +x script.sh");
+    try materializer.materializeWorktreeToDir(gpa, io, &db, 0, wt_rel);
+
+    // `keep.txt` must STILL have `verified_stable == true` (was not rewritten!), so next scan hashes only `script.sh`!
+    try std.testing.expect(db.getStatCache(0, "keep.txt").?.verified_stable);
+    const s2 = try materializer.syncWorktreeFromDisk(gpa, io, &db, 0, wt_rel);
+    try std.testing.expectEqual(@as(usize, 1), s2.stat_cache_hits);
+    try std.testing.expectEqual(@as(usize, 1), s2.files_hashed);
+
+    // Shared reader locks cooperate with each other while blocking exclusive writer locks
+    const lock_db_path = try std.fmt.allocPrint(gpa, "{s}/dummy.vcs", .{wt_rel});
+    defer gpa.free(lock_db_path);
+    const r1 = try repo_lock.acquireShared(gpa, io, lock_db_path);
+    defer r1.close(io);
+    const r2 = try repo_lock.acquireShared(gpa, io, lock_db_path);
+    try std.testing.expectError(error.RepositoryBusy, repo_lock.acquire(gpa, io, lock_db_path));
+    r2.close(io);
+}

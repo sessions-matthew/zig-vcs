@@ -52,13 +52,17 @@ pub const PathSum = struct {
 
     pub fn clone(self: PathSum, allocator: Allocator) !PathSum {
         var copy: PathSum = .{};
-        try copy.terms.appendSlice(allocator, self.terms.items);
+        if (self.terms.items.len > 0) {
+            try copy.terms.ensureTotalCapacityPrecise(allocator, self.terms.items.len);
+            copy.terms.appendSliceAssumeCapacity(self.terms.items);
+        }
         return copy;
     }
 
     pub fn fromClean(allocator: Allocator, hash: ArtifactHash) !PathSum {
         var p: PathSum = .{};
-        try p.terms.append(allocator, .{ .hash = hash, .coeff = 1 });
+        try p.terms.ensureTotalCapacityPrecise(allocator, 1);
+        p.terms.appendAssumeCapacity(.{ .hash = hash, .coeff = 1 });
         return p;
     }
 
@@ -237,6 +241,53 @@ pub const PathEntry = struct {
     mode: FileMode = .regular,
 };
 
+/// Returns true if Unicode codepoint `cp` is an HFS+ / Unicode Default_Ignorable_Code_Point
+/// stripped during filesystem filename lookup (`CVE-2014-9390` homoglyph vector).
+pub fn isIgnorableFsCodepoint(cp: u21) bool {
+    return cp == 0x00AD or
+        cp == 0x034F or
+        cp == 0x061C or
+        (cp >= 0x180B and cp <= 0x180E) or
+        (cp >= 0x200B and cp <= 0x200F) or
+        (cp >= 0x202A and cp <= 0x202E) or
+        (cp >= 0x2060 and cp <= 0x206F) or
+        (cp >= 0xFE00 and cp <= 0xFE0F) or
+        cp == 0xFEFF or
+        (cp >= 0xFFF0 and cp <= 0xFFF8);
+}
+
+/// Checks whether `seg` (after stripping HFS+/Unicode ignorable format codepoints and ASCII case-folding)
+/// aliases `.`, `..`, or any reserved VCS metadata segment (`.vcs`, `.git`, `.vcs-link`, `.vcs-wt`).
+pub fn isReservedOrTraversalSegment(seg: []const u8) bool {
+    var stripped: [16]u8 = undefined;
+    var out_len: usize = 0;
+    var i: usize = 0;
+    while (i < seg.len) {
+        const b0 = seg[i];
+        if (b0 < 0x80) {
+            if (out_len >= stripped.len) return false;
+            stripped[out_len] = std.ascii.toLower(b0);
+            out_len += 1;
+            i += 1;
+            continue;
+        }
+        const seq_len = std.unicode.utf8ByteSequenceLength(b0) catch return false;
+        if (i + seq_len > seg.len) return false;
+        const cp = std.unicode.utf8Decode(seg[i .. i + seq_len]) catch return false;
+        i += seq_len;
+        if (isIgnorableFsCodepoint(cp)) continue;
+        return false;
+    }
+    const clean = stripped[0..out_len];
+    return clean.len == 0 or
+        std.mem.eql(u8, clean, ".") or
+        std.mem.eql(u8, clean, "..") or
+        std.mem.eql(u8, clean, ".vcs") or
+        std.mem.eql(u8, clean, ".git") or
+        std.mem.eql(u8, clean, ".vcs-link") or
+        std.mem.eql(u8, clean, ".vcs-wt");
+}
+
 /// Validate and canonicalize a repository-relative path:
 /// - Rejects empty paths, leading `/`, Windows `\`, NUL bytes, `.vcs` internal paths, and `..` traversal components.
 /// - Collapses redundant `.` segments and duplicate `//` slashes (e.g. `"./src//app.zig"` -> `"src/app.zig"`).
@@ -252,14 +303,7 @@ pub fn validateAndNormalizePath(allocator: Allocator, raw_path: []const u8) ![]u
     var it = std.mem.splitScalar(u8, raw_path, '/');
     while (it.next()) |seg| {
         if (seg.len == 0 or std.mem.eql(u8, seg, ".")) continue;
-        if (std.mem.eql(u8, seg, "..")) return error.InvalidRepoPath;
-        if (std.mem.eql(u8, seg, ".vcs") or
-            std.mem.eql(u8, seg, ".git") or
-            std.mem.eql(u8, seg, ".vcs-link") or
-            std.mem.eql(u8, seg, ".vcs-wt"))
-        {
-            return error.InvalidRepoPath;
-        }
+        if (isReservedOrTraversalSegment(seg)) return error.InvalidRepoPath;
         if (out.items.len > 0) try out.append(allocator, '/');
         try out.appendSlice(allocator, seg);
     }
@@ -285,15 +329,7 @@ pub fn isValidNormalizedPath(path: []const u8) bool {
 
 fn isValidPathSegment(seg: []const u8) bool {
     if (seg.len == 0) return false;
-    if (std.mem.eql(u8, seg, ".") or std.mem.eql(u8, seg, "..")) return false;
-    if (std.mem.eql(u8, seg, ".vcs") or
-        std.mem.eql(u8, seg, ".git") or
-        std.mem.eql(u8, seg, ".vcs-link") or
-        std.mem.eql(u8, seg, ".vcs-wt"))
-    {
-        return false;
-    }
-    return true;
+    return !isReservedOrTraversalSegment(seg);
 }
 
 /// Multi-path Tree Manifest mapping sorted repository paths to their `PathSum` (`Z[A_bot]`).
@@ -542,8 +578,31 @@ pub const TreeManifest = struct {
     }
 
     pub fn hasDirectoryFileConflicts(self: TreeManifest) bool {
-        for (self.entries.items) |e| {
-            if (self.isFileShadowedBySubpath(e.path)) return true;
+        const items = self.entries.items;
+        for (items, 0..) |e, idx| {
+            // In sorted entries, a descendant "<path>/..." can exist only if the immediate
+            // next entry shares `e.path` as a prefix (since '/' sorts after end-of-string and
+            // any sibling sharing the prefix sits immediately after `e.path` or before a '/' child).
+            if (idx + 1 >= items.len) break;
+            if (!std.mem.startsWith(u8, items[idx + 1].path, e.path)) continue;
+            var lo: usize = idx + 1;
+            var hi: usize = items.len;
+            while (lo < hi) {
+                const mid = lo + (hi - lo) / 2;
+                switch (orderAgainstPrefixSlash(items[mid].path, e.path)) {
+                    .lt => lo = mid + 1,
+                    .gt, .eq => hi = mid,
+                }
+            }
+            if (lo < items.len) {
+                const other = items[lo].path;
+                if (other.len > e.path.len and
+                    std.mem.startsWith(u8, other, e.path) and
+                    other[e.path.len] == '/')
+                {
+                    return true;
+                }
+            }
         }
         return false;
     }
@@ -555,27 +614,52 @@ pub const TreeManifest = struct {
         return self.hasDirectoryFileConflicts();
     }
 
+    /// Stream one canonical tree entry into a `ZIGVCS_TREE_V1` BLAKE3 hasher.
+    pub fn feedEntryHash(hasher: *std.crypto.hash.Blake3, path: []const u8, mode: FileMode, terms: []const Term) void {
+        if (terms.len == 1 and path.len <= 211) {
+            var buf: [256]u8 = undefined;
+            @memcpy(buf[0..path.len], path);
+            var pos: usize = path.len;
+            buf[pos] = 0;
+            pos += 1;
+            if (mode != .regular) {
+                std.mem.writeInt(u32, buf[pos..][0..4], @intFromEnum(mode), .little);
+                pos += 4;
+            }
+            std.mem.writeInt(u32, buf[pos..][0..4], 1, .little);
+            pos += 4;
+            std.mem.writeInt(i32, buf[pos..][0..4], terms[0].coeff, .little);
+            pos += 4;
+            @memcpy(buf[pos..][0..32], &terms[0].hash);
+            pos += 32;
+            hasher.update(buf[0..pos]);
+            return;
+        }
+        hasher.update(path);
+        var hdr: [9]u8 = undefined;
+        hdr[0] = 0;
+        var hpos: usize = 1;
+        if (mode != .regular) {
+            std.mem.writeInt(u32, hdr[hpos..][0..4], @intFromEnum(mode), .little);
+            hpos += 4;
+        }
+        std.mem.writeInt(u32, hdr[hpos..][0..4], @intCast(terms.len), .little);
+        hpos += 4;
+        hasher.update(hdr[0..hpos]);
+        var tbuf: [36]u8 = undefined;
+        for (terms) |t| {
+            std.mem.writeInt(i32, tbuf[0..4], t.coeff, .little);
+            @memcpy(tbuf[4..36], &t.hash);
+            hasher.update(&tbuf);
+        }
+    }
+
     /// Compute a deterministic BLAKE3 structural hash over all `(path, mode, terms)` in the tree.
     pub fn computeTreeHash(self: TreeManifest) ArtifactHash {
         var hasher = std.crypto.hash.Blake3.init(.{});
         hasher.update("ZIGVCS_TREE_V1\x00");
         for (self.entries.items) |e| {
-            hasher.update(e.path);
-            hasher.update("\x00");
-            if (e.mode != .regular) {
-                var mode_buf: [4]u8 = undefined;
-                std.mem.writeInt(u32, &mode_buf, @intFromEnum(e.mode), .little);
-                hasher.update(&mode_buf);
-            }
-            var count_buf: [4]u8 = undefined;
-            std.mem.writeInt(u32, &count_buf, @intCast(e.sum.terms.items.len), .little);
-            hasher.update(&count_buf);
-            for (e.sum.terms.items) |t| {
-                var coeff_buf: [4]u8 = undefined;
-                std.mem.writeInt(i32, &coeff_buf, t.coeff, .little);
-                hasher.update(&coeff_buf);
-                hasher.update(&t.hash);
-            }
+            feedEntryHash(&hasher, e.path, e.mode, e.sum.terms.items);
         }
         var out: ArtifactHash = undefined;
         hasher.final(&out);
@@ -592,6 +676,8 @@ pub const TreeManifest = struct {
         return true;
     }
 };
+
+pub const feedTreeEntryHash = TreeManifest.feedEntryHash;
 
 /// Perform multi-path 3-way algebraic tree merge `B + C - A` in O(F) sorted-cursor time.
 pub fn threeWayMergeTrees(

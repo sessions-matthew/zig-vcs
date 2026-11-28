@@ -189,14 +189,14 @@ pub fn renderPathForCheckout(
     const sum = manifest.getPathSum(path) orelse return null;
 
     if (sum.getCleanHash()) |clean_hash| {
-        const bytes = db.getBlob(clean_hash) orelse return error.MissingArtifactBlob;
+        const bytes = try db.getBlobChecked(clean_hash);
         return try allocator.dupe(u8, bytes);
     }
 
     if (sum.extractTwoSidedConflict()) |two_sided| {
-        const base_bytes = db.getBlob(two_sided.base) orelse "";
-        const ours_bytes = db.getBlob(two_sided.ours) orelse "";
-        const theirs_bytes = db.getBlob(two_sided.theirs) orelse "";
+        const base_bytes = try db.getBlobChecked(two_sided.base);
+        const ours_bytes = try db.getBlobChecked(two_sided.ours);
+        const theirs_bytes = try db.getBlobChecked(two_sided.theirs);
 
         const rendered = try diff3.mergeTextAnchorDiff3(
             allocator,
@@ -215,7 +215,7 @@ pub fn renderPathForCheckout(
     errdefer out.deinit(allocator);
     try out.appendSlice(allocator, "<<<<<<< algebraic-conflict\n");
     for (sum.terms.items) |t| {
-        const blob = db.getBlob(t.hash) orelse "";
+        const blob = try db.getBlobChecked(t.hash);
         if (t.coeff > 0) {
             try out.appendSlice(allocator, "+++++++ (+)\n");
         } else {
@@ -235,8 +235,8 @@ fn deleteEmptyParentDirs(dir: Io.Dir, io: Io, rel_path: []const u8) void {
     }
 }
 
-/// Ensure all path components of `parent_dir` can be created as directories by unlinking
-/// any stale regular file blocking a directory component.
+/// Ensure all path components of `parent_dir` can be created as real directories (never symlinks)
+/// by unlinking any blocking non-directory component before creating and opening with `O_NOFOLLOW`.
 fn ensureParentDirSafe(dir: Io.Dir, io: Io, parent_dir: []const u8) !void {
     var end: usize = 0;
     while (end < parent_dir.len) {
@@ -247,7 +247,7 @@ fn ensureParentDirSafe(dir: Io.Dir, io: Io, parent_dir: []const u8) !void {
         }
         const prefix = parent_dir[0..end];
         if (prefix.len > 0) {
-            if (dir.statFile(io, prefix, .{})) |st| {
+            if (dir.statFile(io, prefix, .{ .follow_symlinks = false })) |st| {
                 if (st.kind != .directory) {
                     dir.deleteFile(io, prefix) catch {};
                 }
@@ -256,6 +256,172 @@ fn ensureParentDirSafe(dir: Io.Dir, io: Io, parent_dir: []const u8) !void {
         end += 1;
     }
     try dir.createDirPath(io, parent_dir);
+}
+
+fn openParentDirNoFollow(root_dir: Io.Dir, io: Io, parent_dir: []const u8) !Io.Dir {
+    var cur: Io.Dir = root_dir;
+    var owns_cur = false;
+    errdefer if (owns_cur) cur.close(io);
+
+    var it = std.mem.splitScalar(u8, parent_dir, '/');
+    while (it.next()) |seg| {
+        if (seg.len == 0) continue;
+        const next_dir = try cur.openDir(io, seg, .{ .follow_symlinks = false });
+        if (owns_cur) cur.close(io);
+        cur = next_dir;
+        owns_cur = true;
+    }
+    if (!owns_cur) return root_dir.openDir(io, ".", .{ .follow_symlinks = false });
+    return cur;
+}
+
+fn isSafeSymlinkTarget(entry_path: []const u8, target: []const u8) bool {
+    if (target.len == 0 or target[0] == '/') return false;
+    for (target) |ch| {
+        if (ch == 0 or ch == '\\') return false;
+    }
+    var depth: usize = 0;
+    for (entry_path) |ch| {
+        if (ch == '/') depth += 1;
+    }
+    var it = std.mem.splitScalar(u8, target, '/');
+    while (it.next()) |seg| {
+        if (seg.len == 0 or std.mem.eql(u8, seg, ".")) continue;
+        if (std.mem.eql(u8, seg, "..")) {
+            if (depth == 0) return false;
+            depth -= 1;
+        } else if (tree_sum.isReservedOrTraversalSegment(seg)) {
+            return false;
+        } else {
+            depth += 1;
+        }
+    }
+    return true;
+}
+
+/// Decompose common precomposed Latin-1 (`U+00C0..U+00FF`) codepoints into `(ascii_lower_base, combining_mark)`
+/// so APFS/HFS+ NFD filename equivalence (`"caf\u{00e9}"` == `"cafe\u{0301}"`) and ASCII case-folding
+/// are detected without external ICU dependencies.
+const ApfsFoldIter = struct {
+    bytes: []const u8,
+    pos: usize = 0,
+    pending_mark: u21 = 0,
+
+    fn decomposeLatin1(cp_in: u21) struct { base: u21, mark: u21 } {
+        const cp: u21 = if (cp_in >= 'A' and cp_in <= 'Z')
+            cp_in + 32
+        else if (cp_in >= 0x00C0 and cp_in <= 0x00DE and cp_in != 0x00D7)
+            cp_in + 32
+        else
+            cp_in;
+
+        return switch (cp) {
+            0x00e0 => .{ .base = 'a', .mark = 0x0300 },
+            0x00e1 => .{ .base = 'a', .mark = 0x0301 },
+            0x00e2 => .{ .base = 'a', .mark = 0x0302 },
+            0x00e3 => .{ .base = 'a', .mark = 0x0303 },
+            0x00e4 => .{ .base = 'a', .mark = 0x0308 },
+            0x00e5 => .{ .base = 'a', .mark = 0x030a },
+            0x00e7 => .{ .base = 'c', .mark = 0x0327 },
+            0x00e8 => .{ .base = 'e', .mark = 0x0300 },
+            0x00e9 => .{ .base = 'e', .mark = 0x0301 },
+            0x00ea => .{ .base = 'e', .mark = 0x0302 },
+            0x00eb => .{ .base = 'e', .mark = 0x0308 },
+            0x00ec => .{ .base = 'i', .mark = 0x0300 },
+            0x00ed => .{ .base = 'i', .mark = 0x0301 },
+            0x00ee => .{ .base = 'i', .mark = 0x0302 },
+            0x00ef => .{ .base = 'i', .mark = 0x0308 },
+            0x00f1 => .{ .base = 'n', .mark = 0x0303 },
+            0x00f2 => .{ .base = 'o', .mark = 0x0300 },
+            0x00f3 => .{ .base = 'o', .mark = 0x0301 },
+            0x00f4 => .{ .base = 'o', .mark = 0x0302 },
+            0x00f5 => .{ .base = 'o', .mark = 0x0303 },
+            0x00f6 => .{ .base = 'o', .mark = 0x0308 },
+            0x00f9 => .{ .base = 'u', .mark = 0x0300 },
+            0x00fa => .{ .base = 'u', .mark = 0x0301 },
+            0x00fb => .{ .base = 'u', .mark = 0x0302 },
+            0x00fc => .{ .base = 'u', .mark = 0x0308 },
+            0x00fd, 0x00ff => .{ .base = 'y', .mark = if (cp == 0x00fd) 0x0301 else 0x0308 },
+            else => .{ .base = cp, .mark = 0 },
+        };
+    }
+
+    fn next(self: *ApfsFoldIter) ?u21 {
+        if (self.pending_mark != 0) {
+            const m = self.pending_mark;
+            self.pending_mark = 0;
+            return m;
+        }
+        while (self.pos < self.bytes.len) {
+            const b0 = self.bytes[self.pos];
+            if (b0 < 0x80) {
+                self.pos += 1;
+                return std.ascii.toLower(b0);
+            }
+            const seq_len = std.unicode.utf8ByteSequenceLength(b0) catch {
+                self.pos += 1;
+                return 0x10_ffff + @as(u21, b0);
+            };
+            if (self.pos + seq_len > self.bytes.len) {
+                self.pos += 1;
+                return 0x10_ffff + @as(u21, b0);
+            }
+            const cp = std.unicode.utf8Decode(self.bytes[self.pos .. self.pos + seq_len]) catch {
+                self.pos += 1;
+                return 0x10_ffff + @as(u21, b0);
+            };
+            self.pos += seq_len;
+            if (tree_sum.isIgnorableFsCodepoint(cp)) continue;
+            const dec = decomposeLatin1(cp);
+            self.pending_mark = dec.mark;
+            return dec.base;
+        }
+        return null;
+    }
+};
+
+fn fsFoldedPathEqual(a: []const u8, b: []const u8) bool {
+    if (a.len == b.len and std.ascii.eqlIgnoreCase(a, b)) return true;
+    var ita: ApfsFoldIter = .{ .bytes = a };
+    var itb: ApfsFoldIter = .{ .bytes = b };
+    while (true) {
+        const ca = ita.next();
+        const cb = itb.next();
+        if (ca != cb) return false;
+        if (ca == null) return true;
+    }
+}
+
+fn hasCaseInsensitiveSubpathCollision(manifest: TreeManifest, path: []const u8) bool {
+    for (manifest.entries.items) |other| {
+        if (other.path.len > path.len and
+            other.path[path.len] == '/' and
+            std.ascii.eqlIgnoreCase(other.path[0..path.len], path))
+        {
+            return true;
+        }
+        // Also check non-ASCII APFS Unicode NFD/NFC + ignorable-codepoint prefix collisions
+        var slash_pos: usize = 0;
+        while (std.mem.indexOfScalarPos(u8, other.path, slash_pos, '/')) |idx| {
+            if (!std.mem.eql(u8, other.path[0..idx], path) and fsFoldedPathEqual(other.path[0..idx], path)) {
+                return true;
+            }
+            slash_pos = idx + 1;
+        }
+    }
+    return false;
+}
+
+fn isPathDfShadowed(manifest: TreeManifest, path: []const u8) bool {
+    return manifest.isFileShadowedBySubpath(path) or hasCaseInsensitiveSubpathCollision(manifest, path);
+}
+
+fn manifestHasAnyDfConflict(manifest: TreeManifest) bool {
+    if (manifest.hasDirectoryFileConflicts()) return true;
+    for (manifest.entries.items) |entry| {
+        if (hasCaseInsensitiveSubpathCollision(manifest, entry.path)) return true;
+    }
+    return false;
 }
 
 /// Materialize all files in worktree `wt_id` into directory `dir_path` on disk,
@@ -276,34 +442,49 @@ pub fn materializeWorktreeToDir(
     const manifest = (try db.getTree(wt.working_tree_id)).*;
 
     // 1. Unlink any previously tracked files in `stat_cache` for `wt_id` that are absent in `manifest`
-    //    (including conflicted files and `~df-conflict` shadow files) and prune empty parent directories.
-    var idx: usize = db.stat_cache.items.len;
-    while (idx > 0) {
-        idx -= 1;
-        const sc = db.stat_cache.items[idx];
-        if (sc.worktree_id != wt_id) continue;
+    //    (including conflicted files and `~df-conflict` shadow files) and prune empty parent directories
+    //    in a single O(F) compaction pass.
+    {
+        var write_idx: usize = 0;
+        for (db.stat_cache.items) |*sc| {
+            if (sc.worktree_id != wt_id) {
+                if (write_idx != @intFromPtr(sc) - @intFromPtr(db.stat_cache.items.ptr)) {}
+                db.stat_cache.items[write_idx] = sc.*;
+                write_idx += 1;
+                continue;
+            }
 
-        const should_remove = if (std.mem.endsWith(u8, sc.path, "~df-conflict")) blk: {
-            const logical = sc.path[0 .. sc.path.len - "~df-conflict".len];
-            break :blk (manifest.getPathSum(logical) == null or !manifest.isFileShadowedBySubpath(logical));
-        } else blk: {
-            break :blk (manifest.getPathSum(sc.path) == null or manifest.isFileShadowedBySubpath(sc.path));
-        };
+            const should_remove = if (std.mem.endsWith(u8, sc.path, "~df-conflict")) blk: {
+                const logical = sc.path[0 .. sc.path.len - "~df-conflict".len];
+                break :blk (manifest.getPathSum(logical) == null or !isPathDfShadowed(manifest, logical));
+            } else blk: {
+                break :blk (manifest.getPathSum(sc.path) == null or isPathDfShadowed(manifest, sc.path));
+            };
 
-        if (should_remove) {
-            dir.deleteFile(io, sc.path) catch {};
-            deleteEmptyParentDirs(dir, io, sc.path);
-            var removed = db.stat_cache.orderedRemove(idx);
-            removed.deinit(allocator);
+            if (should_remove) {
+                dir.deleteFile(io, sc.path) catch {};
+                deleteEmptyParentDirs(dir, io, sc.path);
+                sc.deinit(allocator);
+            } else {
+                db.stat_cache.items[write_idx] = sc.*;
+                write_idx += 1;
+            }
         }
+        db.stat_cache.items.len = write_idx;
     }
 
-    // 2. Write all entries in `manifest` to disk and refresh `stat_cache`
-    const has_any_df_conflict = manifest.hasDirectoryFileConflicts();
+    // 2. Materialize changed/missing entries in `manifest` to disk and refresh `stat_cache`,
+    //    skipping clean regular/executable files whose verified `stat_cache` entry matches on-disk stat.
+    const has_any_df_conflict = manifestHasAnyDfConflict(manifest);
+    if (db.stat_cache.items.len == 0 and manifest.entries.items.len > 0) {
+        try db.stat_cache.ensureTotalCapacity(allocator, manifest.entries.items.len);
+    }
     var last_parent_dir: ?[]const u8 = null;
+    var cached_subdir: ?Io.Dir = null;
+    defer if (cached_subdir) |*sd| sd.close(io);
 
     for (manifest.entries.items) |entry| {
-        const is_df_shadowed = if (has_any_df_conflict) manifest.isFileShadowedBySubpath(entry.path) else false;
+        const is_df_shadowed = if (has_any_df_conflict) isPathDfShadowed(manifest, entry.path) else false;
         const target_disk_path = if (is_df_shadowed)
             try std.fmt.allocPrint(allocator, "{s}~df-conflict", .{entry.path})
         else
@@ -318,54 +499,126 @@ pub fn materializeWorktreeToDir(
             dir.deleteDir(io, target_disk_path) catch {};
         }
 
-        if (std.fs.path.dirname(target_disk_path)) |parent_dir| {
+        const parent_dir_opt = std.fs.path.dirname(target_disk_path);
+        if (parent_dir_opt) |parent_dir| {
             if (last_parent_dir == null or !std.mem.eql(u8, last_parent_dir.?, parent_dir)) {
+                if (cached_subdir) |*sd| {
+                    sd.close(io);
+                    cached_subdir = null;
+                }
+                last_parent_dir = null;
+                cached_subdir = openParentDirNoFollow(dir, io, parent_dir) catch null;
+                if (cached_subdir != null and !is_df_shadowed) last_parent_dir = parent_dir;
+            }
+        } else if (cached_subdir != null) {
+            if (cached_subdir) |*sd| sd.close(io);
+            cached_subdir = null;
+            last_parent_dir = null;
+        }
+        const leaf_name: []const u8 = if (parent_dir_opt != null) std.fs.path.basename(target_disk_path) else target_disk_path;
+
+        // Fast path: skip rewriting untouched clean files whose verified stat_cache entry matches disk!
+        if (!is_df_shadowed and entry.mode != .symlink) {
+            if (entry.sum.getCleanHash()) |clean_hash| {
+                if (db.getStatCache(wt_id, entry.path)) |sc| {
+                    if (sc.verified_stable and tree_sum.hashEql(sc.hash, clean_hash)) {
+                        const check_dir_opt: ?Io.Dir = if (parent_dir_opt != null) cached_subdir else dir;
+                        if (check_dir_opt) |check_dir| {
+                            if (check_dir.statFile(io, leaf_name, .{ .follow_symlinks = false })) |st| {
+                                const mtime_ns: i64 = @truncate(st.mtime.nanoseconds);
+                                const disk_mode: tree_sum.FileMode = if (comptime @hasDecl(Io.File.Permissions, "toMode"))
+                                    (if ((st.permissions.toMode() & 0o111) != 0) .executable else .regular)
+                                else
+                                    entry.mode;
+                                if (st.kind == .file and
+                                    disk_mode == entry.mode and
+                                    mtime_ns == sc.mtime_ns and
+                                    st.size == sc.size_bytes)
+                                {
+                                    continue;
+                                }
+                            } else |_| {}
+                        }
+                    }
+                }
+            }
+        }
+
+        if (parent_dir_opt) |parent_dir| {
+            if (cached_subdir == null) {
                 try ensureParentDirSafe(dir, io, parent_dir);
+                cached_subdir = try openParentDirNoFollow(dir, io, parent_dir);
                 if (!is_df_shadowed) last_parent_dir = parent_dir;
             }
         }
+        const active_dir: Io.Dir = if (parent_dir_opt != null) cached_subdir.? else dir;
 
         var owned_rendered: ?[]u8 = null;
         defer if (owned_rendered) |r| allocator.free(r);
 
         const rendered: []const u8 = if (entry.sum.getCleanHash()) |clean_hash|
-            (db.getBlob(clean_hash) orelse continue)
+            try db.getBlobChecked(clean_hash)
         else blk_conf: {
             owned_rendered = (try renderPathForCheckout(allocator, db, wt_id, entry.path)) orelse continue;
             break :blk_conf owned_rendered.?;
         };
 
-        if (entry.mode == .symlink and !entry.sum.isConflicted() and comptime @hasDecl(Io.Dir, "symLink")) {
-            dir.deleteFile(io, target_disk_path) catch {};
-            dir.symLink(io, rendered, target_disk_path, .{}) catch {
-                const file = try dir.createFile(io, target_disk_path, .{ .permissions = .default_file });
+        var written_stat: ?Io.File.Stat = null;
+        if (entry.mode == .symlink and
+            !entry.sum.isConflicted() and
+            (comptime @hasDecl(Io.Dir, "symLink")) and
+            isSafeSymlinkTarget(entry.path, rendered) and
+            !hasCaseInsensitiveSubpathCollision(manifest, entry.path))
+        {
+            active_dir.deleteFile(io, leaf_name) catch {};
+            active_dir.symLink(io, rendered, leaf_name, .{}) catch {
+                const file = try active_dir.createFile(io, leaf_name, .{ .permissions = .default_file });
                 defer file.close(io);
-                var buf: [4096]u8 = undefined;
-                var writer: Io.File.Writer = .init(file, io, &buf);
-                try writer.interface.writeAll(rendered);
-                try writer.interface.flush();
+                try file.writeStreamingAll(io, rendered);
+                written_stat = file.stat(io) catch null;
             };
         } else {
-            dir.deleteFile(io, target_disk_path) catch {};
-            const file = try dir.createFile(io, target_disk_path, .{
-                .permissions = if (entry.mode == .executable) .fromMode(0o755) else .default_file,
-            });
+            const perms: Io.File.Permissions = if (entry.mode == .executable) .fromMode(0o755) else .default_file;
+            var shadowed_fallback_name: ?[]u8 = null;
+            defer if (shadowed_fallback_name) |sn| allocator.free(sn);
+            const file = active_dir.createFile(io, leaf_name, .{
+                .exclusive = true,
+                .permissions = perms,
+            }) catch |err| switch (err) {
+                error.PathAlreadyExists => blk_recreate: {
+                    active_dir.deleteFile(io, leaf_name) catch {};
+                    break :blk_recreate active_dir.createFile(io, leaf_name, .{ .permissions = perms }) catch |err2| switch (err2) {
+                        error.IsDir => blk_df: {
+                            const fb = try std.fmt.allocPrint(allocator, "{s}~df-conflict", .{leaf_name});
+                            shadowed_fallback_name = fb;
+                            break :blk_df try active_dir.createFile(io, fb, .{ .permissions = perms });
+                        },
+                        else => return err2,
+                    };
+                },
+                error.IsDir => blk_df_direct: {
+                    const fb = try std.fmt.allocPrint(allocator, "{s}~df-conflict", .{leaf_name});
+                    shadowed_fallback_name = fb;
+                    break :blk_df_direct try active_dir.createFile(io, fb, .{ .permissions = perms });
+                },
+                else => return err,
+            };
             defer file.close(io);
-
-            var buf: [4096]u8 = undefined;
-            var writer: Io.File.Writer = .init(file, io, &buf);
-            try writer.interface.writeAll(rendered);
-            try writer.interface.flush();
+            try file.writeStreamingAll(io, rendered);
+            written_stat = file.stat(io) catch null;
         }
 
         if (!is_df_shadowed) {
             if (entry.sum.getCleanHash()) |clean_hash| {
-                if (dir.statFile(io, target_disk_path, .{})) |st| {
+                const st_opt = written_stat orelse (active_dir.statFile(io, leaf_name, .{ .follow_symlinks = false }) catch null);
+                if (st_opt) |st| {
                     const mtime_ns: i64 = @truncate(st.mtime.nanoseconds);
                     // Mark `verified_stable = false` on freshly materialized files to close the
                     // racy stat-cache window (same-timestamp, same-size immediate overwrites)!
                     _ = try db.upsertStatCache(wt_id, entry.path, mtime_ns, st.size, clean_hash, false);
-                } else |_| {}
+                } else {
+                    _ = try db.upsertStatCache(wt_id, entry.path, 0, rendered.len, clean_hash, false);
+                }
             } else {
                 // Record conflicted file path in `stat_cache` with `ABSENT_HASH` and `verified_stable = false`
                 // so it is never treated as a clean stat hit, yet is ALWAYS unlinked on branch switch!
@@ -458,7 +711,7 @@ pub fn syncWorktreeFromDisk(
     }
 
     new_manifest_owned = false;
-    const new_tid = try db.internTreeOwned(new_manifest);
+    const new_tid = try db.internTreeWithBaseHint(new_manifest, old_tid);
     stats.tree_changed = try db.applyWorkingTreeSync(wt_id, new_tid);
     return stats;
 }
@@ -542,10 +795,10 @@ fn scanDirectoryRecursive(
         defer allocator.free(rel_path);
 
         const is_dir = (entry.kind == .directory);
-        if (std.mem.eql(u8, entry.name, ".vcs") or
-            std.mem.eql(u8, entry.name, ".git") or
-            std.mem.eql(u8, entry.name, ".vcs-link") or
-            std.mem.eql(u8, entry.name, ".vcs-wt"))
+        if (std.ascii.eqlIgnoreCase(entry.name, ".vcs") or
+            std.ascii.eqlIgnoreCase(entry.name, ".git") or
+            std.ascii.eqlIgnoreCase(entry.name, ".vcs-link") or
+            std.ascii.eqlIgnoreCase(entry.name, ".vcs-wt"))
         {
             continue;
         }
@@ -639,8 +892,15 @@ fn scanDirectoryRecursive(
                 }
             }
 
+            const prev_hash_opt: ?repo_db.ArtifactHash = if (old_manifest.getPathSum(logical_path)) |es| blk_ph: {
+                if (es.getCleanHash()) |ch| break :blk_ph ch;
+                for (es.terms.items) |t| {
+                    if (!tree_sum.hashEql(t.hash, repo_db.ABSENT_HASH)) break :blk_ph t.hash;
+                }
+                break :blk_ph null;
+            } else null;
             stats.files_hashed += 1;
-            const blob_hash = try db.putBlob(file_bytes);
+            const blob_hash = try db.putBlobWithBaseHint(file_bytes, prev_hash_opt);
             try recordScannedCleanFile(allocator, new_manifest, seen_paths, logical_path, blob_hash, disk_mode);
             if (std.mem.eql(u8, logical_path, rel_path)) {
                 if (try db.upsertStatCache(wt_id, logical_path, mtime_ns, size_bytes, blob_hash, true)) {

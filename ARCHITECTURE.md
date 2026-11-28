@@ -47,10 +47,10 @@ flowchart TB
 
     subgraph SingleDB["Layer 0 & 1: Single-File Repository Database (<repo>.vcs)"]
         subgraph ImmutableStore["Enduring Append-Only Artifact Bag"]
-            BLOBS["artifacts (BLAKE3 Content-Addressed Blobs & Zstd Deltas)"]
+            BLOBS["artifacts (BLAKE3 Content-Addressed Blobs & ZDL1 Deltas)"]
             COMMITS["commits (Immutable Commit DAG & Root Tree Pointers)"]
         end
-        subgraph MutableMVCC["Transactional MVCC View & Oplog (SQLite WAL / Rodeh CoW B-Tree)"]
+        subgraph MutableMVCC["Transactional MVCC View & Oplog (SQLite WAL)"]
             BRANCHES["branches (BranchId -> CommitId)"]
             WORKTREES["worktrees (WorktreeId -> BranchId, ActiveTreeId, IsDirty)"]
             DRAFTS["drafts ((WorktreeId, BranchId) -> TreeId)"]
@@ -87,136 +87,33 @@ Every implementation layer of `zig-vcs` is constrained by six formal invariants 
 
 ## 4. Layer-by-Layer Architecture
 
-### 4.1 Layer 0: Single-File Transactional Storage Engine
+### 4.1 Layer 0: SQLite Repository Storage
 
-A `zig-vcs` repository resides in a single file (`<repo>.vcs`) using a dual-horizon storage architecture inspired by Fossil ([`fossil_theory1.wiki`](ref/papers/fossil_theory1.wiki)) and Rodeh's CoW B-Trees ([`rodeh_2007_cow_btrees_shadowing_clones.pdf`](ref/papers/rodeh_2007_cow_btrees_shadowing_clones.pdf)):
+SQLite is the sole production backend for `.vcs/db.vcs`. The VCS state machine remains in `repo_db.zig`; `sqlite_repo.zig` owns persistence and `sqlite.zig` owns the C ABI plus comptime struct row bindings (`stepStruct`, `readStructBorrowed`, `readStruct`, `computeRowDigest`). The server registry uses the same SQLite driver in a separate database.
 
-#### A. Enduring Layer (Content-Addressed Artifact Bag)
-- **Hash Function**: 256-bit **BLAKE3** (`ArtifactId = [32]u8`).
-- **Compression**: Zstandard (`zstd`) + fossil-style byte-level delta encoding against base artifacts.
-- **Immutability Contract**: Rows in `artifacts` and `commits` are strictly append-only. No user command—including `undo`, `rebase`, or `amend`—ever deletes or mutates an existing artifact row.
+Connections use WAL, `synchronous=FULL`, `fullfsync=ON`, a one-second busy timeout, and `BEGIN IMMEDIATE` for writes. SQLite can create `db.vcs-wal` and `db.vcs-shm` beside the main file. Keep that directory writable; use `peer backup` for a consistent portable backup rather than copying a live main file alone. Supported operation is on a local filesystem, with one serving process per repository.
 
-#### B. Mutable View Layer (Transactional Relational / CoW B-Tree Index)
-We support two interchangeable storage backends behind a unified Zig `StorageTx` trait:
-1. **Embedded SQLite WAL Backend (Phase 1 Reference Engine)**:
-   - Uses `PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;`.
-   - Provides immediate ACID transactions, multi-process concurrency across multiple worktrees (`BEGIN IMMEDIATE`), and human-inspectable SQL tables.
-2. **Native Zig Rodeh CoW B-Tree Pager (Phase 2 Zero-Dependency Engine)**:
-   - Implements Ohad Rodeh's top-down Copy-on-Write B-tree ([`rodeh_2007_cow_btrees_shadowing_clones.pdf`](ref/papers/rodeh_2007_cow_btrees_shadowing_clones.pdf)):
-     - **No leaf sibling links**: Modifying a leaf page only shadows the $O(\log_b N)$ spine to the root.
-     - **Single-pass proactive split/merge**: Splits full nodes ($2b-1$ keys) and merges minimal nodes ($b$ keys) on the downward traversal so writes never backtrack or deadlock.
-     - **Lazy hierarchical refcount map**: Cloning an entire tree index for a new worktree, a branch draft, or an `oplog` snapshot is an **$O(1)$ root page copy** that increments refcounts only on the immediate child pages.
+The schema (application ID `0x5a564352`, version 2) stores 64-character lowercase hex BLAKE3 hashes/digests and human-readable columns:
 
-#### C. Complete Database Schema
+| Table / View | Contents |
+| :--- | :--- |
+| `repository` | Singleton database `uuid`, `generation`, and BLAKE3 `manifest` |
+| `blobs` | Immutable ID, `hash`, `delta_base_id`, `raw_size`, `stored_size`, `encoding` (`raw`/`zdl1_delta`), `digest`, and `content` (`TEXT` for clean UTF-8 raw blobs, `BLOB` otherwise) |
+| `trees` | Immutable ID, `hash`, `base_tree_id`, `has_conflicts`, counts, canonical `entries_json` / `deletes_json`, and `digest` |
+| `commits` | Immutable ID, `hash`, `parent1`, `parent2`, `root_tree_id`, `author`, `message`, `timestamp_sec`, `tz_offset_min`, virtual `committed_utc`, and `digest` |
+| `branches`, `worktrees`, `drafts`, `tags`, `remotes`, `configs`, `stat_cache` | Typed mutable view tables with explicit columns and per-row BLAKE3 `digest` |
+| `oplog`, `redo_stack` | Per-transition `command` and canonical `snapshot_json` (`branches`, `worktrees`, `drafts`, `tags`, `remotes`) with `digest` |
+| `v_log`, `v_worktrees`, `v_blobs` | Read-only SQL convenience views over commits, worktrees/branches, and blob storage encodings |
 
-```sql
--- ============================================================================
--- 1. ENDURING APPEND-ONLY ARTIFACT STORE
--- ============================================================================
+Payloads preserve arbitrary path/message/config bytes (via `BLOB` storage or lossless JSON `{"hex":"..."}` encoding when non-UTF-8) and file modes; there is no whole-repository BLOB. SQL triggers reject updates/deletes in the immutable artifact tables (`blobs`, `trees`, `commits`), and foreign keys enforce artifact references alongside application validation of DAG ordering and algebraic invariants.
 
-CREATE TABLE artifacts (
-    artifact_id    INTEGER PRIMARY KEY AUTOINCREMENT,
-    blake3_hash    BLOB NOT NULL UNIQUE CHECK (length(blake3_hash) = 32),
-    kind           INTEGER NOT NULL, -- 1 = blob, 2 = tree_manifest, 3 = commit_manifest
-    uncompressed_size INTEGER NOT NULL,
-    base_id        INTEGER REFERENCES artifacts(artifact_id), -- NULL if full zstd snapshot
-    payload        BLOB NOT NULL     -- zstd-compressed raw bytes or delta instructions
-) STRICT;
+A save appends new artifacts, updates only changed view rows, trims removed view tails, and updates the manifest and generation in one transaction. A database UUID plus generation comparison rejects unrelated replacements and stale writers before any writes. A failed save rolls back artifacts and views together. Existing artifact hashes must agree with the stored rows. Record checksums plus a manifest over ordered IDs detect corruption and missing rows; they are not signatures against a local attacker who can rewrite the database.
 
-CREATE TABLE commits (
-    commit_id      INTEGER PRIMARY KEY AUTOINCREMENT,
-    artifact_id    INTEGER NOT NULL UNIQUE REFERENCES artifacts(artifact_id),
-    root_tree_id   INTEGER NOT NULL REFERENCES trees(tree_id),
-    author         TEXT NOT NULL,
-    timestamp_ms   INTEGER NOT NULL,
-    message        TEXT NOT NULL
-) STRICT;
+ZDL1 byte compression remains application logic. Trees use bounded delta chains with a full keyframe at least every 64 IDs. Undo/redo restores saved metadata and preserves all artifacts. Snapshot copying costs scale with metadata; the implementation does not promise constant-time pointer restoration. Reads currently load artifact records into memory with bounded decoded caches; SQLite query-driven lazy loading is future work.
 
-CREATE TABLE commit_parents (
-    commit_id      INTEGER NOT NULL REFERENCES commits(commit_id),
-    parent_order   INTEGER NOT NULL, -- 0 = first parent, 1 = second parent, ...
-    parent_id      INTEGER NOT NULL REFERENCES commits(commit_id),
-    PRIMARY KEY (commit_id, parent_order),
-    CHECK (parent_id < commit_id)   -- Enforces INV-2 (DAG Acyclicity) at the schema level
-) STRICT;
+`gc` checkpoints WAL and runs SQLite `VACUUM`; it preserves immutable history, drafts, oplog and redo. Portable backups use the single current compact snapshot format, distinct from SQLite pages. There is no old pager or legacy-format fallback. Existing repositories require explicit conversion from a verified backup.
 
--- ============================================================================
--- 2. ALGEBRAIC TREE & FIRST-CLASS CONFLICT STORE (B + C - A)
--- ============================================================================
-
-CREATE TABLE trees (
-    tree_id        INTEGER PRIMARY KEY AUTOINCREMENT,
-    tree_hash      BLOB NOT NULL UNIQUE CHECK (length(tree_hash) = 32),
-    has_conflicts INTEGER NOT NULL DEFAULT 0 CHECK (has_conflicts IN (0, 1))
-) STRICT;
-
--- Each path in a tree maps to a formal sum of artifact hashes: sum(coeff * artifact_id).
--- Clean file: exactly one row with coeff = +1.
--- Conflicted file (e.g. B + C - A): rows for B (+1), C (+1), and A (-1).
-CREATE TABLE tree_terms (
-    tree_id        INTEGER NOT NULL REFERENCES trees(tree_id),
-    path           TEXT NOT NULL,
-    term_order     INTEGER NOT NULL,
-    file_mode      INTEGER NOT NULL, -- POSIX mode (0100644, 0100755, 0120000)
-    artifact_id    INTEGER REFERENCES artifacts(artifact_id), -- NULL represents absent/deleted file
-    coeff          INTEGER NOT NULL CHECK (coeff != 0),
-    PRIMARY KEY (tree_id, path, term_order)
-) STRICT;
-
--- ============================================================================
--- 3. TRANSACTIONAL MVCC VIEW: BRANCHES, WORKTREES, DRAFTS, AND OPLOG
--- ============================================================================
-
-CREATE TABLE branches (
-    branch_id      INTEGER PRIMARY KEY AUTOINCREMENT,
-    name           TEXT NOT NULL UNIQUE,
-    head_commit    INTEGER NOT NULL REFERENCES commits(commit_id)
-) STRICT;
-
-CREATE TABLE worktrees (
-    worktree_id    INTEGER PRIMARY KEY AUTOINCREMENT,
-    name           TEXT NOT NULL UNIQUE,
-    fs_path        TEXT NOT NULL UNIQUE, -- Absolute path to checkout directory on disk
-    branch_id      INTEGER NOT NULL REFERENCES branches(branch_id),
-    working_tree   INTEGER NOT NULL REFERENCES trees(tree_id),
-    is_dirty       INTEGER NOT NULL DEFAULT 0 CHECK (is_dirty IN (0, 1)),
-    is_open        INTEGER NOT NULL DEFAULT 1 CHECK (is_open IN (0, 1))
-) STRICT;
-
--- Per-(Worktree, Branch) uncommitted working-state snapshots (Pillar 1).
--- Preserves dirty state across branch switches AND across worktree close/reopen.
-CREATE TABLE drafts (
-    worktree_id    INTEGER NOT NULL REFERENCES worktrees(worktree_id),
-    branch_id      INTEGER NOT NULL REFERENCES branches(branch_id),
-    draft_tree_id INTEGER NOT NULL REFERENCES trees(tree_id),
-    updated_ms     INTEGER NOT NULL,
-    PRIMARY KEY (worktree_id, branch_id)
-) STRICT;
-
--- Per-worktree filesystem stat cache to avoid hashing unchanged working files.
-CREATE TABLE stat_cache (
-    worktree_id    INTEGER NOT NULL REFERENCES worktrees(worktree_id),
-    path           TEXT NOT NULL,
-    mtime_ns       INTEGER NOT NULL,
-    size_bytes     INTEGER NOT NULL,
-    inode          INTEGER NOT NULL,
-    artifact_id    INTEGER NOT NULL REFERENCES artifacts(artifact_id),
-    PRIMARY KEY (worktree_id, path)
-) STRICT;
-
--- Transactional Operation Log (Pillar 3): every mutating command appends one row.
-CREATE TABLE oplog (
-    op_id          INTEGER PRIMARY KEY AUTOINCREMENT,
-    prev_op_id     INTEGER REFERENCES oplog(op_id),
-    timestamp_ms   INTEGER NOT NULL,
-    command_desc   TEXT NOT NULL,
-    -- Compact binary or JSON snapshot of (branches, worktrees, drafts) prior to transition
-    before_state  BLOB NOT NULL,
-    after_state   BLOB NOT NULL
-) STRICT;
-```
-
----
+Tests exercise failed-save rollback, immutable rows, stale writers, corruption, allocation failures, and abrupt child-process exit before/after WAL commit. The randomized conformance harness saves and reloads the actual SQLite backend and abandons uncommitted writes. These tests do not simulate every hardware power-loss pattern, and Lean models do not prove SQLite or the Zig/C boundary.
 
 ### 4.2 Layer 1: Algebraic Data Model (`FormalTreeSum` $B + C - A$)
 
@@ -266,7 +163,7 @@ flowchart TD
 
 ### 4.3 Layer 2: Transactional State Machine & Oplog Engine
 
-Every user operation executes inside a single database transaction (`BEGIN IMMEDIATE ... COMMIT`) following a strict 4-phase pipeline:
+CLI commands hold the cooperative repository lock while loading and preparing their changes in memory. Persistence uses a single SQLite transaction (`BEGIN IMMEDIATE ... COMMIT`) with a generation check; the disk checkout is a separate filesystem effect. The conceptual pipeline is:
 
 1. **Phase 1 — Auto-Ingest Working Directory (`syncFilesystemToWorktree`)**:
    - Scans the active worktree directory using `stat_cache` (`mtime_ns`, `size_bytes`, `inode`).
@@ -336,7 +233,7 @@ Following De Rosso & Jackson's Concept Design principles ([`derosso_oopsla16_git
 | `vcs merge <branch>` | Merge `<branch>` into current branch using $B + C - A$ | **Never halts mid-merge**; creates commit immediately with structured conflict terms if needed |
 | `vcs rebase <onto>` | Rebase current branch onto `<onto>` | Rebases both clean and conflicted commits algebraically via $(B+C-A)+D-C = B+D-A$ |
 | `vcs resolve [path]` | Interactive or marker-verified conflict resolution | Updates working tree and replaces multi-term sum with $1 \cdot \mathbf{e}_{\text{resolved}}$ |
-| `vcs undo` / `vcs redo` | Step backward or forward in the transactional `oplog` | Atomically restores `(branches, worktrees, drafts)` in $O(1)$ |
+| `vcs undo` / `vcs redo` | Step backward or forward in the transactional `oplog` | Atomically restores saved metadata; work scales with metadata size |
 | `vcs op log` | Inspect full chronological history of repository operations | Shows every `switch`, `commit`, `merge`, `rebase`, and `undo` |
 | `vcs worktree add <path> <branch>` | Attach an isolated concurrent worktree to the same `.vcs` DB | Provably isolated from all other worktrees ([`worktree_isolation`](proofs/VcsProofs/Basic.lean#L261-L284)) |
 
@@ -363,8 +260,9 @@ zig-vcs/
     │   ├── tree_sum.zig            # Multi-path FormalTreeSum normalization & cancellation
     │   └── diff3_anchors.zig       # Anchor-separated text hunk merger & conflict renderer
     ├── storage/                    # [Next] Single-File Transactional Storage Layer
-    │   ├── schema.zig              # Single-DB transactional tables (artifacts, commits, trees, drafts, oplog)
-    │   └── cow_btree.zig           # Rodeh top-down CoW B-tree with lazy refcount shadowing
+    │   ├── repo_db.zig             # VCS state and portable snapshot codec
+    │   ├── sqlite_repo.zig         # Human-readable SQLite schema and atomic persistence
+    │   └── sqlite.zig              # Shared SQLite C ABI & comptime struct row bindings
     └── worktree/                   # [Next] Filesystem Materializer & Stat Cache
         └── materializer.zig        # Atomic checkout, stat_cache diffing, and marker round-trip
 ```

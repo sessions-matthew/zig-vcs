@@ -13,9 +13,8 @@
 //! 3. **Pillar 3 (Single-File Transactional Oplog & Storage)**:
 //!    - Strictly append-only `artifacts`, `trees`, and `commits` tables.
 //!    - Every mutating command records an `OplogEntry` before modifying `(branches, worktrees, drafts)`,
-//!      enabling instant O(1) `undo` and `redo`.
-//!    - Serializes and deserializes atomically to a single binary file (`<repo>.vcs`) with a
-//!      `"ZIGVCS01"` header and full-file BLAKE3 integrity verification.
+//!      enabling single-step `undo` and `redo`.
+//!    - Persists artifact rows and view records atomically in SQLite WAL with BLAKE3 record checksums.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -24,7 +23,6 @@ const Allocator = std.mem.Allocator;
 const tree_sum = @import("../algebra/tree_sum.zig");
 const diff3 = @import("../algebra/diff3_anchors.zig");
 const delta = @import("delta.zig");
-const paged_file = @import("paged_file.zig");
 
 pub const ArtifactHash = tree_sum.ArtifactHash;
 pub const ABSENT_HASH = tree_sum.ABSENT_HASH;
@@ -37,12 +35,13 @@ pub const CommitId = u32;
 pub const BranchId = u32;
 pub const WorktreeId = u32;
 
-pub const MAGIC_HEADER = "ZIGVCS01";
 pub const MAGIC_HEADER_V2 = "ZIGVCS02";
 pub const TREE_DELTA_FLAG: u32 = 0x8000_0000;
 
 pub const ArtifactBlob = struct {
     hash: ArtifactHash,
+    /// Payload resides in the pinned SQLite snapshot or transient import spool.
+    stored: bool = false,
     /// Populated when `delta_base_idx == null` (depth-0 raw keyframe). Empty (`&.{}`) when delta-compressed.
     bytes: []u8 = &.{},
     /// Points to an earlier blob `< idx` with bounded chain depth (`delta_depth < 32`).
@@ -50,40 +49,12 @@ pub const ArtifactBlob = struct {
     delta_bytes: []u8 = &.{},
     delta_depth: u8 = 0,
     is_anchor_base: bool = false,
+    import_settled: bool = false,
     delta_chain_bytes: u32 = 0,
-    is_mmap: bool = false,
 
     pub fn deinit(self: *ArtifactBlob, allocator: Allocator) void {
-        if (self.is_mmap) return;
         if (self.bytes.len > 0) allocator.free(self.bytes);
         if (self.delta_bytes.len > 0) allocator.free(self.delta_bytes);
-    }
-};
-
-pub const MmapBacking = struct {
-    mapped: []align(std.heap.page_size_min) const u8,
-    owns_mapped: bool = false,
-    payload: []const u8,
-    expected_v2_checksum: [32]u8,
-    sb_payload_hash: ArtifactHash,
-    num_blobs: usize,
-    blobs_end_offset: usize,
-    num_trees: usize,
-    /// Length `num_trees + 1`; `tree_offsets[t]..tree_offsets[t + 1]` slices tree `t` inside `payload`.
-    tree_offsets: []u64,
-    tree_depths: []u16,
-    tree_conflicts: []bool,
-    tree_materialized: []bool,
-
-    pub fn deinit(self: *MmapBacking, allocator: Allocator) void {
-        if (self.tree_offsets.len > 0) allocator.free(self.tree_offsets);
-        if (self.tree_depths.len > 0) allocator.free(self.tree_depths);
-        if (self.tree_conflicts.len > 0) allocator.free(self.tree_conflicts);
-        if (self.tree_materialized.len > 0) allocator.free(self.tree_materialized);
-        if (self.owns_mapped and comptime builtin.os.tag != .windows and builtin.os.tag != .wasi) {
-            std.posix.munmap(self.mapped);
-        }
-        allocator.destroy(self);
     }
 };
 
@@ -106,19 +77,40 @@ pub const CompactTreeDelta = struct {
 };
 
 pub const RuntimeCache = struct {
+    blob_backing: ?*@import("sqlite_repo.zig").BlobBacking = null,
+    sqlite_origin: ?@import("sqlite_repo.zig").Origin = null,
+    spool_live_bytes: usize = 0,
+    spool_evict_cursor: u32 = 0,
     blob_anchors: [4096][2]u32 = @splat(@splat(std.math.maxInt(u32))),
     decoded_blobs: [128]struct {
         idx: u32 = std.math.maxInt(u32),
+        stamp: u32 = 0,
         bytes: []u8 = &.{},
     } = @splat(.{}),
     decoded_blob_cursor: usize = 0,
+    decoded_blob_bytes: usize = 0,
+    decoded_blob_tick: u32 = 0,
     decoded_trees: [32]struct {
         tid: TreeId = std.math.maxInt(TreeId),
+        stamp: u32 = 0,
         manifest: TreeManifest = .{},
     } = @splat(.{}),
     decoded_tree_cursor: usize = 0,
+    decoded_tree_tick: u32 = 0,
+    flat_trees: [8]struct {
+        tid: TreeId = std.math.maxInt(TreeId),
+        bytes: []u8 = &.{},
+        offsets: []u32 = &.{},
+    } = @splat(.{}),
+    flat_tree_cursor: usize = 0,
+    blob_index: std.AutoHashMapUnmanaged(ArtifactHash, u32) = .empty,
+    blob_index_populated: usize = 0,
+    tree_index: std.AutoHashMapUnmanaged(ArtifactHash, TreeId) = .empty,
+    tree_index_populated: usize = 0,
+    lazy_tree_hashes: std.ArrayList(ArtifactHash) = .empty,
 
     pub fn deinit(self: *RuntimeCache, allocator: Allocator) void {
+        if (self.blob_backing) |backing| backing.deinit(allocator);
         for (&self.decoded_blobs) |*slot| {
             if (slot.bytes.len > 0) allocator.free(slot.bytes);
         }
@@ -127,6 +119,13 @@ pub const RuntimeCache = struct {
                 slot.manifest.deinit(allocator);
             }
         }
+        for (&self.flat_trees) |*slot| {
+            if (slot.bytes.len > 0) allocator.free(slot.bytes);
+            if (slot.offsets.len > 0) allocator.free(slot.offsets);
+        }
+        self.blob_index.deinit(allocator);
+        self.tree_index.deinit(allocator);
+        self.lazy_tree_hashes.deinit(allocator);
         allocator.destroy(self);
     }
 };
@@ -140,10 +139,8 @@ pub const CommitRecord = struct {
     message: []u8,
     timestamp_sec: i64 = 0,
     tz_offset_min: i16 = 0,
-    is_mmap: bool = false,
 
     pub fn deinit(self: *CommitRecord, allocator: Allocator) void {
-        if (self.is_mmap) return;
         allocator.free(self.author);
         allocator.free(self.message);
     }
@@ -389,10 +386,8 @@ pub const StatCacheEntry = struct {
     /// Racy-stat-cache guard: set to `false` when freshly materialized to disk so the first
     /// subsequent scan verifies BLAKE3 content before trusting `(mtime_ns, size_bytes)`.
     verified_stable: bool = false,
-    is_mmap: bool = false,
 
     pub fn deinit(self: *StatCacheEntry, allocator: Allocator) void {
-        if (self.is_mmap) return;
         allocator.free(self.path);
     }
 };
@@ -419,20 +414,24 @@ pub const OplogEntry = struct {
     }
 };
 
+pub const StoredTreeMeta = struct {
+    stored: bool = false,
+    base_tid: ?TreeId = null,
+    depth: u16 = 0,
+    has_conflicts: bool = false,
+};
+
 pub const RepoDb = struct {
     allocator: Allocator,
 
     /// Enduring Append-Only Tables
     blobs: std.ArrayList(ArtifactBlob) = .empty,
-    blob_index: std.AutoHashMapUnmanaged(ArtifactHash, u32) = .empty,
-    blob_index_populated: usize = 0,
     trees: std.ArrayList(TreeManifest) = .empty,
     tree_deltas: std.ArrayList(?CompactTreeDelta) = .empty,
+    tree_stored: std.ArrayList(StoredTreeMeta) = .empty,
     tree_hashes: std.ArrayList(ArtifactHash) = .empty,
-    tree_index: std.AutoHashMapUnmanaged(ArtifactHash, TreeId) = .empty,
     commits: std.ArrayList(CommitRecord) = .empty,
     runtime_cache: ?*RuntimeCache = null,
-    mmap_backing: ?*MmapBacking = null,
 
     /// Transactional MVCC View Tables
     branches: std.ArrayList(BranchRecord) = .empty,
@@ -446,6 +445,8 @@ pub const RepoDb = struct {
     /// Transactional Oplog & Redo Stack
     oplog: std.ArrayList(OplogEntry) = .empty,
     redo_stack: std.ArrayList(OplogEntry) = .empty,
+
+    pub const MAX_TREE_DELTA_DEPTH: u16 = 512;
 
     /// Initialize a fresh single-file repository with an empty root commit `c0`,
     /// default branch `main` (`br0`), and primary worktree `wt0` at `default_wt_path`.
@@ -498,7 +499,6 @@ pub const RepoDb = struct {
         }
         for (self.blobs.items) |*b| b.deinit(self.allocator);
         self.blobs.deinit(self.allocator);
-        self.blob_index.deinit(self.allocator);
 
         for (self.trees.items) |*t| t.deinit(self.allocator);
         self.trees.deinit(self.allocator);
@@ -506,8 +506,8 @@ pub const RepoDb = struct {
             if (td_opt.*) |*td| td.deinit(self.allocator);
         }
         self.tree_deltas.deinit(self.allocator);
+        self.tree_stored.deinit(self.allocator);
         self.tree_hashes.deinit(self.allocator);
-        self.tree_index.deinit(self.allocator);
 
         for (self.commits.items) |*c| c.deinit(self.allocator);
         self.commits.deinit(self.allocator);
@@ -537,46 +537,71 @@ pub const RepoDb = struct {
 
         for (self.redo_stack.items) |*op| op.deinit(self.allocator);
         self.redo_stack.deinit(self.allocator);
-
-        if (self.mmap_backing) |mm| {
-            mm.deinit(self.allocator);
-            self.mmap_backing = null;
-        }
     }
 
     // ========================================================================
     // 1. Enduring Append-Only Artifact Store Operations
     // ========================================================================
 
-    pub fn ensureBlobIndexPopulated(self: *RepoDb) !void {
-        if (self.blob_index_populated >= self.blobs.items.len) return;
-        const missing = self.blobs.items.len - self.blob_index_populated;
-        try self.blob_index.ensureUnusedCapacity(self.allocator, @intCast(missing));
-        for (self.blob_index_populated..self.blobs.items.len) |idx| {
-            self.blob_index.putAssumeCapacity(self.blobs.items[idx].hash, @intCast(idx));
+    pub fn ensureBlobIndexPopulated(self: *const RepoDb) !*RuntimeCache {
+        const rc = self.runtime_cache orelse return error.CorruptDatabase;
+        if (rc.blob_index_populated < self.blobs.items.len) {
+            const missing = self.blobs.items.len - rc.blob_index_populated;
+            try rc.blob_index.ensureUnusedCapacity(self.allocator, @intCast(missing));
+            for (rc.blob_index_populated..self.blobs.items.len) |idx| {
+                rc.blob_index.putAssumeCapacity(self.blobs.items[idx].hash, @intCast(idx));
+            }
+            rc.blob_index_populated = self.blobs.items.len;
         }
-        self.blob_index_populated = self.blobs.items.len;
+        return rc;
+    }
+
+    pub fn lookupBlobIndex(self: *const RepoDb, hash: ArtifactHash) ?u32 {
+        const rc = self.ensureBlobIndexPopulated() catch return null;
+        return rc.blob_index.get(hash);
     }
 
     /// Store a blob raw without speculative anchor searching (used when caller compresses by path).
     pub fn putBlobRaw(self: *RepoDb, bytes: []const u8) !ArtifactHash {
-        try self.ensureBlobIndexPopulated();
+        return (try self.putBlobRawIndexed(bytes)).hash;
+    }
+
+    pub fn putBlobRawIndexed(self: *RepoDb, bytes: []const u8) !struct { idx: u32, hash: ArtifactHash } {
+        const rc = try self.ensureBlobIndexPopulated();
         const hash = tree_sum.computeBlake3(bytes);
-        if (self.blob_index.contains(hash)) return hash;
+        if (rc.blob_index.get(hash)) |existing_idx| return .{ .idx = existing_idx, .hash = hash };
         try self.blobs.ensureUnusedCapacity(self.allocator, 1);
-        try self.blob_index.ensureUnusedCapacity(self.allocator, 1);
+        try rc.blob_index.ensureUnusedCapacity(self.allocator, 1);
         const idx: u32 = @intCast(self.blobs.items.len);
         const duped = try self.allocator.dupe(u8, bytes);
         self.blobs.appendAssumeCapacity(.{
             .hash = hash,
             .bytes = duped,
         });
-        self.blob_index.putAssumeCapacity(hash, idx);
-        self.blob_index_populated = self.blobs.items.len;
-        return hash;
+        rc.blob_index.putAssumeCapacity(hash, idx);
+        rc.blob_index_populated = self.blobs.items.len;
+        rc.spool_live_bytes += duped.len;
+        return .{ .idx = idx, .hash = hash };
     }
 
-    fn registerBlobAnchor(rc: *RuntimeCache, idx: u32, bytes: []const u8) void {
+    pub fn putBlobWithBaseHint(self: *RepoDb, bytes: []const u8, prev_hash_opt: ?ArtifactHash) !ArtifactHash {
+        const before_len = self.blobs.items.len;
+        const ins = try self.putBlobRawIndexed(bytes);
+        if (self.blobs.items.len > before_len) {
+            if (prev_hash_opt) |ph| {
+                if (!tree_sum.hashEql(ph, ABSENT_HASH) and !tree_sum.hashEql(ph, ins.hash)) {
+                    if (self.lookupBlobIndex(ph)) |prev_idx| {
+                        try self.tryDeltaCompressBlobByIndex(ins.idx, prev_idx);
+                        return ins.hash;
+                    }
+                }
+            }
+            try self.tryDeltaCompressBlobViaCacheIndex(ins.idx);
+        }
+        return ins.hash;
+    }
+
+    pub fn registerBlobAnchor(rc: *RuntimeCache, idx: u32, bytes: []const u8) void {
         if (bytes.len < 128 or bytes.len > 32 * 1024 * 1024) return;
         const q1 = bytes.len / 4;
         const q3 = (bytes.len * 3) / 4 - 16;
@@ -590,9 +615,18 @@ pub const RepoDb = struct {
         }
     }
 
+    const MAX_DECODED_BLOB_CACHE_BYTES: usize = 16 * 1024 * 1024;
+
+    pub fn peekCachedBlob(self: *const RepoDb, target_idx: u32) ?[]const u8 {
+        const rc = self.runtime_cache orelse return null;
+        return findCachedBlob(rc, target_idx);
+    }
+
     fn findCachedBlob(rc: *RuntimeCache, target_idx: u32) ?[]const u8 {
-        for (rc.decoded_blobs, 0..) |slot, slot_i| {
+        for (&rc.decoded_blobs, 0..) |*slot, slot_i| {
             if (slot.idx == target_idx) {
+                rc.decoded_blob_tick +%= 1;
+                slot.stamp = rc.decoded_blob_tick;
                 if (slot_i == rc.decoded_blob_cursor) {
                     rc.decoded_blob_cursor = (rc.decoded_blob_cursor + 1) % rc.decoded_blobs.len;
                 }
@@ -603,19 +637,83 @@ pub const RepoDb = struct {
     }
 
     fn cacheDecodedBlobOwned(allocator: Allocator, rc: *RuntimeCache, target_idx: u32, raw_owned: []u8) void {
-        for (&rc.decoded_blobs) |*slot| {
+        rc.decoded_blob_tick +%= 1;
+        const stamp = rc.decoded_blob_tick;
+        var kept_slot: usize = 0;
+        var found_existing = false;
+        for (&rc.decoded_blobs, 0..) |*slot, i| {
             if (slot.idx == target_idx) {
+                rc.decoded_blob_bytes -|= slot.bytes.len;
                 if (slot.bytes.len > 0) allocator.free(slot.bytes);
                 slot.bytes = raw_owned;
-                return;
+                slot.stamp = stamp;
+                rc.decoded_blob_bytes += raw_owned.len;
+                kept_slot = i;
+                found_existing = true;
+                break;
             }
         }
-        const slot_idx = rc.decoded_blob_cursor;
-        rc.decoded_blob_cursor = (rc.decoded_blob_cursor + 1) % rc.decoded_blobs.len;
-        if (rc.decoded_blobs[slot_idx].bytes.len > 0) {
-            allocator.free(rc.decoded_blobs[slot_idx].bytes);
+        if (!found_existing) {
+            var slot_idx = rc.decoded_blob_cursor;
+            var probe: usize = 0;
+            while (probe < rc.decoded_blobs.len) : (probe += 1) {
+                const cand = (rc.decoded_blob_cursor + probe) % rc.decoded_blobs.len;
+                const cand_slot = rc.decoded_blobs[cand];
+                if (cand_slot.idx == std.math.maxInt(u32) or (stamp -% cand_slot.stamp) >= 8) {
+                    slot_idx = cand;
+                    break;
+                }
+            }
+            rc.decoded_blob_cursor = (slot_idx + 1) % rc.decoded_blobs.len;
+            rc.decoded_blob_bytes -|= rc.decoded_blobs[slot_idx].bytes.len;
+            if (rc.decoded_blobs[slot_idx].bytes.len > 0) {
+                allocator.free(rc.decoded_blobs[slot_idx].bytes);
+            }
+            rc.decoded_blobs[slot_idx] = .{ .idx = target_idx, .stamp = stamp, .bytes = raw_owned };
+            rc.decoded_blob_bytes += raw_owned.len;
+            kept_slot = slot_idx;
         }
-        rc.decoded_blobs[slot_idx] = .{ .idx = target_idx, .bytes = raw_owned };
+        if (rc.decoded_blob_bytes > MAX_DECODED_BLOB_CACHE_BYTES) {
+            var scanned: usize = 0;
+            while (scanned < rc.decoded_blobs.len and rc.decoded_blob_bytes > MAX_DECODED_BLOB_CACHE_BYTES) : (scanned += 1) {
+                const idx = (rc.decoded_blob_cursor + scanned) % rc.decoded_blobs.len;
+                if (idx == kept_slot) continue;
+                const slot = &rc.decoded_blobs[idx];
+                if (slot.idx != std.math.maxInt(u32) and (stamp -% slot.stamp) >= 8) {
+                    rc.decoded_blob_bytes -|= slot.bytes.len;
+                    if (slot.bytes.len > 0) allocator.free(slot.bytes);
+                    slot.* = .{};
+                }
+            }
+        }
+    }
+
+    pub fn hasSampledOverlap(base: []const u8, target: []const u8) bool {
+        if (@min(base.len, target.len) < 64 * 1024) return true;
+        if (std.mem.eql(u8, base[0..32], target[0..32])) return true;
+        if (std.mem.eql(u8, base[base.len - 32 ..], target[target.len - 32 ..])) return true;
+
+        var table: [256]u32 = @splat(std.math.maxInt(u32));
+        const base_span = base.len - 16;
+        for (0..256) |i| {
+            const off = base_span * i / 256;
+            const bucket = @as(u8, @truncate(std.hash.Wyhash.hash(0, base[off..][0..16])));
+            table[bucket] = @intCast(off);
+        }
+
+        const target_span = target.len - 80;
+        for (0..16) |r| {
+            const region = target_span * r / 16;
+            for (0..64) |s| {
+                const toff = region + s;
+                const bucket = @as(u8, @truncate(std.hash.Wyhash.hash(0, target[toff..][0..16])));
+                const boff = table[bucket];
+                if (boff != std.math.maxInt(u32) and std.mem.eql(u8, base[boff..][0..16], target[toff..][0..16])) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     /// Compress an existing unreferenced raw blob `target_hash` into a bounded-depth `ZDL1` delta
@@ -627,14 +725,24 @@ pub const RepoDb = struct {
         {
             return;
         }
-        try self.ensureBlobIndexPopulated();
-        const target_idx = self.blob_index.get(target_hash) orelse return;
-        const prev_idx = self.blob_index.get(prev_hash) orelse return;
-        if (target_idx <= prev_idx) return;
+        const rc = try self.ensureBlobIndexPopulated();
+        const target_idx = rc.blob_index.get(target_hash) orelse return;
+        const prev_idx = rc.blob_index.get(prev_hash) orelse return;
+        return self.tryDeltaCompressBlobAgainstIndex(target_idx, prev_idx);
+    }
+
+    pub fn tryDeltaCompressBlobByIndex(self: *RepoDb, target_idx: u32, prev_idx_opt: ?u32) !void {
+        if (prev_idx_opt) |prev_idx| {
+            return self.tryDeltaCompressBlobAgainstIndex(target_idx, prev_idx);
+        }
+        return self.tryDeltaCompressBlobViaCacheIndex(target_idx);
+    }
+
+    fn tryDeltaCompressBlobAgainstIndex(self: *RepoDb, target_idx: u32, prev_idx: u32) !void {
+        if (target_idx <= prev_idx or target_idx >= self.blobs.items.len) return;
 
         const target_blob = self.blobs.items[target_idx];
-        if (target_blob.is_mmap or
-            target_blob.delta_base_idx != null or
+        if (target_blob.delta_base_idx != null or
             target_blob.is_anchor_base or
             target_blob.bytes.len < 64 or
             target_blob.bytes.len > 32 * 1024 * 1024)
@@ -642,54 +750,103 @@ pub const RepoDb = struct {
             return;
         }
 
-        const prev_blob = self.blobs.items[prev_idx];
-        if (prev_blob.delta_depth + 1 >= 32) {
-            if (self.runtime_cache) |rc| registerBlobAnchor(rc, target_idx, target_blob.bytes);
-            return;
+        var cands: [3]u32 = undefined;
+        var cand_len: usize = 0;
+        const prev_depth = self.blobs.items[prev_idx].delta_depth;
+        if (prev_depth + 1 < 32) {
+            cands[cand_len] = prev_idx;
+            cand_len += 1;
+        }
+        if (prev_depth >= 16) {
+            var mid = prev_idx;
+            var guard: usize = 0;
+            while (guard < 32 and self.blobs.items[mid].delta_depth > 15) : (guard += 1) {
+                mid = self.blobs.items[mid].delta_base_idx orelse break;
+            }
+            if (mid < target_idx and self.blobs.items[mid].delta_depth + 1 < 32) {
+                var dup = false;
+                for (cands[0..cand_len]) |c| if (c == mid) {
+                    dup = true;
+                    break;
+                };
+                if (!dup) {
+                    cands[cand_len] = mid;
+                    cand_len += 1;
+                }
+            }
+        }
+        {
+            var root = prev_idx;
+            var guard: usize = 0;
+            while (guard < 32) : (guard += 1) {
+                root = self.blobs.items[root].delta_base_idx orelse break;
+            }
+            if (root < target_idx and self.blobs.items[root].delta_depth + 1 < 32) {
+                var dup = false;
+                for (cands[0..cand_len]) |c| if (c == root) {
+                    dup = true;
+                    break;
+                };
+                if (!dup) {
+                    cands[cand_len] = root;
+                    cand_len += 1;
+                }
+            }
         }
 
-        const prev_bytes = self.getBlobByIndex(prev_idx) orelse return;
-        if (prev_bytes.len < 16) return;
-        if (@max(prev_bytes.len, target_blob.bytes.len) > @min(prev_bytes.len, target_blob.bytes.len) * 4) {
-            if (self.runtime_cache) |rc| registerBlobAnchor(rc, target_idx, target_blob.bytes);
-            return;
-        }
-
-        const d = try delta.encodeDelta(self.allocator, prev_bytes, target_blob.bytes);
         const step_limit = @min((target_blob.bytes.len * 3) / 5, target_blob.bytes.len -| 24);
-        const chain_ok = @as(u64, prev_blob.delta_chain_bytes) + d.len <= @max(@as(u64, target_blob.bytes.len) * 2, 4096);
-        if (d.len < step_limit and chain_ok) {
-            const raw_owned = self.blobs.items[target_idx].bytes;
-            if (self.runtime_cache) |rc| {
-                if (raw_owned.len <= 512 * 1024) {
-                    cacheDecodedBlobOwned(self.allocator, rc, target_idx, raw_owned);
+        for (cands[0..cand_len]) |cand_idx| {
+            const cand_blob = self.blobs.items[cand_idx];
+            if (cand_blob.delta_depth + 1 >= 32) continue;
+            const cand_bytes = self.getBlobByIndex(cand_idx) orelse continue;
+            if (cand_bytes.len < 16) continue;
+            if (@max(cand_bytes.len, target_blob.bytes.len) > @min(cand_bytes.len, target_blob.bytes.len) * 4) continue;
+            // Avoid constructing a rolling-hash table for unrelated large binaries.
+            // This only chooses compression; raw bytes remain the exact same artifact.
+            if (!hasSampledOverlap(cand_bytes, target_blob.bytes)) continue;
+
+            const d = try delta.encodeDeltaWithHash(self.allocator, cand_bytes, target_blob.bytes, target_blob.hash);
+            const chain_ok = @as(u64, cand_blob.delta_chain_bytes) + d.len <= @max(@as(u64, target_blob.bytes.len) * 2, 4096);
+            if (d.len < step_limit and chain_ok) {
+                const raw_owned = self.blobs.items[target_idx].bytes;
+                if (self.runtime_cache) |rc| {
+                    if (cand_blob.delta_depth + 1 < 28) registerBlobAnchor(rc, target_idx, raw_owned);
+                    rc.spool_live_bytes = (rc.spool_live_bytes -| raw_owned.len) + d.len;
+                    if (raw_owned.len <= 4 * 1024 * 1024) {
+                        cacheDecodedBlobOwned(self.allocator, rc, target_idx, raw_owned);
+                    } else {
+                        self.allocator.free(raw_owned);
+                    }
                 } else {
                     self.allocator.free(raw_owned);
                 }
-            } else {
-                self.allocator.free(raw_owned);
+                self.blobs.items[target_idx].bytes = &.{};
+                self.blobs.items[target_idx].delta_base_idx = cand_idx;
+                self.blobs.items[target_idx].delta_bytes = d;
+                self.blobs.items[target_idx].delta_depth = cand_blob.delta_depth + 1;
+                self.blobs.items[target_idx].delta_chain_bytes = cand_blob.delta_chain_bytes + @as(u32, @intCast(d.len));
+                self.blobs.items[cand_idx].is_anchor_base = true;
+                return;
             }
-            self.blobs.items[target_idx].bytes = &.{};
-            self.blobs.items[target_idx].delta_base_idx = prev_idx;
-            self.blobs.items[target_idx].delta_bytes = d;
-            self.blobs.items[target_idx].delta_depth = prev_blob.delta_depth + 1;
-            self.blobs.items[target_idx].delta_chain_bytes = prev_blob.delta_chain_bytes + @as(u32, @intCast(d.len));
-            self.blobs.items[prev_idx].is_anchor_base = true;
-        } else {
             self.allocator.free(d);
-            if (self.runtime_cache) |rc| registerBlobAnchor(rc, target_idx, target_blob.bytes);
         }
+
+        return self.tryDeltaCompressBlobViaCacheIndex(target_idx);
     }
 
     /// Fallback compression for newly added or renamed files (`prev_hash == null`) using quartile anchors.
     pub fn tryDeltaCompressBlobViaCache(self: *RepoDb, target_hash: ArtifactHash) !void {
-        const rc = self.runtime_cache orelse return;
         if (tree_sum.hashEql(target_hash, ABSENT_HASH)) return;
-        try self.ensureBlobIndexPopulated();
-        const target_idx = self.blob_index.get(target_hash) orelse return;
+        const rc = try self.ensureBlobIndexPopulated();
+        const target_idx = rc.blob_index.get(target_hash) orelse return;
+        return self.tryDeltaCompressBlobViaCacheIndex(target_idx);
+    }
+
+    fn tryDeltaCompressBlobViaCacheIndex(self: *RepoDb, target_idx: u32) !void {
+        const rc = self.runtime_cache orelse return;
+        if (target_idx >= self.blobs.items.len) return;
         const target_blob = self.blobs.items[target_idx];
-        if (target_blob.is_mmap or
-            target_blob.delta_base_idx != null or
+        if (target_blob.delta_base_idx != null or
             target_blob.is_anchor_base or
             target_blob.bytes.len < 128 or
             target_blob.bytes.len > 32 * 1024 * 1024)
@@ -728,7 +885,7 @@ pub const RepoDb = struct {
             if (anchor.len < 16) continue;
             if (@max(anchor.len, target_blob.bytes.len) > @min(anchor.len, target_blob.bytes.len) * 4) continue;
 
-            const d = try delta.encodeDelta(self.allocator, anchor, target_blob.bytes);
+            const d = try delta.encodeDeltaWithHash(self.allocator, anchor, target_blob.bytes, target_blob.hash);
             const limit = if (best_delta) |bd| bd.len else @min(target_blob.bytes.len / 3, target_blob.bytes.len -| 24);
             const chain_ok = @as(u64, cand_blob.delta_chain_bytes) + d.len <= @max(@as(u64, target_blob.bytes.len) * 2, 4096);
             if (d.len < limit and chain_ok) {
@@ -743,12 +900,14 @@ pub const RepoDb = struct {
 
         if (best_delta) |bd| {
             const raw_owned = self.blobs.items[target_idx].bytes;
-            if (raw_owned.len <= 512 * 1024) {
+            const base_blob = self.blobs.items[best_base_idx];
+            if (base_blob.delta_depth + 1 < 28) registerBlobAnchor(rc, target_idx, raw_owned);
+            rc.spool_live_bytes = (rc.spool_live_bytes -| raw_owned.len) + bd.len;
+            if (raw_owned.len <= 256 * 1024) {
                 cacheDecodedBlobOwned(self.allocator, rc, target_idx, raw_owned);
             } else {
                 self.allocator.free(raw_owned);
             }
-            const base_blob = self.blobs.items[best_base_idx];
             self.blobs.items[target_idx].bytes = &.{};
             self.blobs.items[target_idx].delta_base_idx = best_base_idx;
             self.blobs.items[target_idx].delta_bytes = bd;
@@ -762,11 +921,11 @@ pub const RepoDb = struct {
     }
 
     pub fn putBlob(self: *RepoDb, bytes: []const u8) !ArtifactHash {
-        try self.ensureBlobIndexPopulated();
+        const rc_idx = try self.ensureBlobIndexPopulated();
         const hash = tree_sum.computeBlake3(bytes);
-        if (self.blob_index.contains(hash)) return hash;
+        if (rc_idx.blob_index.contains(hash)) return hash;
         try self.blobs.ensureUnusedCapacity(self.allocator, 1);
-        try self.blob_index.ensureUnusedCapacity(self.allocator, 1);
+        try rc_idx.blob_index.ensureUnusedCapacity(self.allocator, 1);
         const idx: u32 = @intCast(self.blobs.items.len);
 
         if (self.runtime_cache) |rc| {
@@ -802,7 +961,7 @@ pub const RepoDb = struct {
                     if (anchor.len == 0) continue;
                     if (@max(anchor.len, bytes.len) > @min(anchor.len, bytes.len) * 4) continue;
 
-                    const d = try delta.encodeDelta(self.allocator, anchor, bytes);
+                    const d = try delta.encodeDeltaWithHash(self.allocator, anchor, bytes, hash);
                     const limit = if (best_delta) |bd| bd.len else @min(bytes.len / 3, bytes.len -| 24);
                     const chain_ok = @as(u64, anchor_blob.delta_chain_bytes) + d.len <= @max(@as(u64, bytes.len) * 2, 4096);
                     if (d.len < limit and chain_ok) {
@@ -825,8 +984,8 @@ pub const RepoDb = struct {
                         .delta_chain_bytes = base_blob.delta_chain_bytes + @as(u32, @intCast(bd.len)),
                     });
                     self.blobs.items[best_anchor_idx].is_anchor_base = true;
-                    self.blob_index.putAssumeCapacity(hash, idx);
-                    self.blob_index_populated = self.blobs.items.len;
+                    rc_idx.blob_index.putAssumeCapacity(hash, idx);
+                    rc_idx.blob_index_populated = self.blobs.items.len;
                     return hash;
                 }
 
@@ -835,8 +994,8 @@ pub const RepoDb = struct {
                     .hash = hash,
                     .bytes = duped,
                 });
-                self.blob_index.putAssumeCapacity(hash, idx);
-                self.blob_index_populated = self.blobs.items.len;
+                rc_idx.blob_index.putAssumeCapacity(hash, idx);
+                rc_idx.blob_index_populated = self.blobs.items.len;
                 registerBlobAnchor(rc, idx, duped);
                 return hash;
             }
@@ -847,16 +1006,29 @@ pub const RepoDb = struct {
             .hash = hash,
             .bytes = duped,
         });
-        self.blob_index.putAssumeCapacity(hash, idx);
-        self.blob_index_populated = self.blobs.items.len;
+        rc_idx.blob_index.putAssumeCapacity(hash, idx);
+        rc_idx.blob_index_populated = self.blobs.items.len;
         return hash;
     }
 
     pub fn getBlobByIndex(self: *const RepoDb, idx: usize) ?[]const u8 {
-        if (idx >= self.blobs.items.len) return null;
+        return self.getBlobByIndexChecked(idx) catch null;
+    }
+
+    pub fn getBlobByIndexChecked(self: *const RepoDb, idx: usize) anyerror![]const u8 {
+        if (idx >= self.blobs.items.len) return error.MissingArtifactBlob;
         const b = self.blobs.items[idx];
+        if (b.stored) {
+            const rc = self.runtime_cache orelse return error.MissingArtifactBlob;
+            if (findCachedBlob(rc, @intCast(idx))) |cached| return cached;
+            const backing = rc.blob_backing orelse return error.MissingArtifactBlob;
+            const raw = try backing.readCached(self, @intCast(idx));
+            if (b.delta_depth < 28) registerBlobAnchor(rc, @intCast(idx), raw);
+            cacheDecodedBlobOwned(self.allocator, rc, @intCast(idx), raw);
+            return raw;
+        }
         if (b.delta_base_idx == null) return b.bytes;
-        const rc = self.runtime_cache orelse return null;
+        const rc = self.runtime_cache orelse return error.MissingArtifactBlob;
 
         const target_idx: u32 = @intCast(idx);
         if (findCachedBlob(rc, target_idx)) |cached| return cached;
@@ -873,10 +1045,14 @@ pub const RepoDb = struct {
                     break;
                 }
             }
-            if (curr >= self.blobs.items.len) return null;
+            if (curr >= self.blobs.items.len) return error.MissingArtifactBlob;
             const cb = self.blobs.items[curr];
+            if (cb.stored) {
+                base_slice = try self.getBlobByIndexChecked(curr);
+                break;
+            }
             if (cb.delta_base_idx) |next_base| {
-                if (next_base >= curr or chain_len >= chain.len) return null;
+                if (next_base >= curr or chain_len >= chain.len) return error.MissingArtifactBlob;
                 chain[chain_len] = curr;
                 chain_len += 1;
                 curr = next_base;
@@ -894,43 +1070,53 @@ pub const RepoDb = struct {
         while (step_i > 0) {
             step_i -= 1;
             const step_idx = chain[step_i];
-            const next_raw = delta.applyDelta(
+            const res = delta.applyDeltaUnchecked(
                 self.allocator,
                 cur_base,
                 self.blobs.items[step_idx].delta_bytes,
-            ) catch {
+            ) catch |err| {
                 if (current_owned) |co| self.allocator.free(co);
-                return null;
+                return err;
             };
             if (current_owned) |co| self.allocator.free(co);
-            current_owned = next_raw;
-            cur_base = next_raw;
+            current_owned = res.raw;
+            cur_base = res.raw;
+            if (step_i == 0) {
+                const actual_hash = tree_sum.computeBlake3(res.raw);
+                if (!tree_sum.hashEql(res.expected_hash, actual_hash)) {
+                    self.allocator.free(res.raw);
+                    return error.DeltaHashMismatch;
+                }
+                if (!tree_sum.hashEql(self.blobs.items[target_idx].hash, actual_hash)) {
+                    self.allocator.free(res.raw);
+                    return error.CorruptBlobHash;
+                }
+            }
         }
 
         const final_raw = current_owned.?;
+        if (self.blobs.items[target_idx].delta_depth < 28) registerBlobAnchor(rc, target_idx, final_raw);
         cacheDecodedBlobOwned(self.allocator, rc, target_idx, final_raw);
         return final_raw;
     }
 
     pub fn getBlob(self: *const RepoDb, hash: ArtifactHash) ?[]const u8 {
+        return self.getBlobChecked(hash) catch null;
+    }
+
+    /// Disk read, corruption and allocation failures must reach checkout callers.
+    pub fn getBlobChecked(self: *const RepoDb, hash: ArtifactHash) anyerror![]const u8 {
         if (tree_sum.hashEql(hash, ABSENT_HASH)) return "";
-        if (self.blob_index_populated < self.blobs.items.len) {
-            @constCast(self).ensureBlobIndexPopulated() catch {};
-        }
-        if (self.blob_index.get(hash)) |idx| {
-            if (idx < self.blobs.items.len and tree_sum.hashEql(self.blobs.items[idx].hash, hash)) {
-                return self.getBlobByIndex(idx);
-            }
-        }
-        for (self.blobs.items, 0..) |b, idx| {
-            if (tree_sum.hashEql(b.hash, hash)) return self.getBlobByIndex(idx);
-        }
-        return null;
+        const rc = try self.ensureBlobIndexPopulated();
+        const idx = rc.blob_index.get(hash) orelse return error.MissingArtifactBlob;
+        return self.getBlobByIndexChecked(idx);
     }
 
     fn findCachedTree(rc: *RuntimeCache, tid: TreeId) ?*const TreeManifest {
         for (&rc.decoded_trees, 0..) |*slot, slot_i| {
             if (slot.tid == tid) {
+                rc.decoded_tree_tick +%= 1;
+                slot.stamp = rc.decoded_tree_tick;
                 if (slot_i == rc.decoded_tree_cursor) {
                     rc.decoded_tree_cursor = (rc.decoded_tree_cursor + 1) % rc.decoded_trees.len;
                 }
@@ -940,17 +1126,20 @@ pub const RepoDb = struct {
         return null;
     }
 
-    pub fn isTreeMmapLazy(self: *const RepoDb, tid: TreeId) bool {
-        if (self.mmap_backing) |mm| {
-            if (tid < mm.num_trees and !mm.tree_materialized[tid]) return true;
+    pub fn getTreeDepth(self: *const RepoDb, tid: TreeId) u16 {
+        if (tid < self.tree_stored.items.len and self.tree_stored.items[tid].stored) {
+            return self.tree_stored.items[tid].depth;
         }
-        return false;
+        if (tid < self.tree_deltas.items.len) {
+            if (self.tree_deltas.items[tid]) |td| return td.depth;
+        }
+        return 0;
     }
 
     pub fn treeHasConflicts(self: *const RepoDb, tid: TreeId) bool {
         if (tid >= self.trees.items.len) return false;
-        if (self.mmap_backing) |mm| {
-            if (tid < mm.num_trees) return mm.tree_conflicts[tid];
+        if (tid < self.tree_stored.items.len and self.tree_stored.items[tid].stored) {
+            return self.tree_stored.items[tid].has_conflicts;
         }
         if (tid < self.tree_deltas.items.len) {
             if (self.tree_deltas.items[tid]) |td| return td.has_conflicts;
@@ -960,89 +1149,61 @@ pub const RepoDb = struct {
 
     pub fn getTree(self: *const RepoDb, tid: TreeId) !*const TreeManifest {
         if (tid >= self.trees.items.len) return error.InvalidTreeId;
-        if (!self.isTreeMmapLazy(tid) and
-            (tid >= self.tree_deltas.items.len or self.tree_deltas.items[tid] == null))
-        {
-            return &self.trees.items[tid];
+        if (tid < self.tree_stored.items.len and self.tree_stored.items[tid].stored) {
+            const rc = self.runtime_cache orelse return error.InvalidTreeId;
+            if (findCachedTree(rc, tid)) |cached| return cached;
+            const backing = rc.blob_backing orelse return error.InvalidTreeId;
+            try backing.hydrateTreeChain(self, tid);
         }
+        if (tid >= self.tree_deltas.items.len or self.tree_deltas.items[tid] == null) return &self.trees.items[tid];
         const rc = self.runtime_cache orelse return error.InvalidTreeId;
         if (findCachedTree(rc, tid)) |cached| return cached;
-
-        var chain: [132]TreeId = undefined;
-        var chain_len: usize = 0;
+        var chain: [520]TreeId = undefined;
+        var length: usize = 0;
         var curr = tid;
-        var base_manifest_opt: ?*const TreeManifest = null;
-        var mmap_full_base_tid: ?TreeId = null;
-        while (true) {
-            if (findCachedTree(rc, curr)) |cached| {
-                base_manifest_opt = cached;
+        var acc: TreeManifest = blk_acc: {
+            while (self.tree_deltas.items[curr]) |td| {
+                if (curr != tid) {
+                    if (findCachedTree(rc, curr)) |cached_anc| {
+                        break :blk_acc try cached_anc.clone(self.allocator);
+                    }
+                }
+                if (td.base_tid >= curr or length == chain.len) return error.CorruptDatabase;
+                chain[length] = curr;
+                length += 1;
+                curr = td.base_tid;
+            }
+            break :blk_acc try self.trees.items[curr].clone(self.allocator);
+        };
+        errdefer acc.deinit(self.allocator);
+        while (length > 0) {
+            length -= 1;
+            try applyCompactTreeDelta(self.allocator, &acc, self.tree_deltas.items[chain[length]].?);
+        }
+        rc.decoded_tree_tick +%= 1;
+        const now_stamp = rc.decoded_tree_tick;
+        var slot = rc.decoded_tree_cursor;
+        for (0..rc.decoded_trees.len) |probe| {
+            const cand_idx = (rc.decoded_tree_cursor + probe) % rc.decoded_trees.len;
+            const cand = &rc.decoded_trees[cand_idx];
+            if (cand.tid == std.math.maxInt(TreeId) or (now_stamp -% cand.stamp) >= 8) {
+                slot = cand_idx;
                 break;
             }
-            if (curr < self.tree_deltas.items.len) {
-                if (self.tree_deltas.items[curr]) |td| {
-                    if (chain_len >= chain.len) return error.CorruptDatabase;
-                    chain[chain_len] = curr;
-                    chain_len += 1;
-                    curr = td.base_tid;
-                    continue;
-                }
-            }
-            if (self.isTreeMmapLazy(curr)) {
-                const mm = self.mmap_backing.?;
-                const start_off: usize = @intCast(mm.tree_offsets[curr]);
-                const end_off: usize = @intCast(mm.tree_offsets[curr + 1]);
-                if (end_off - start_off < 4) return error.CorruptDatabase;
-                const header_word = std.mem.readInt(u32, mm.payload[start_off..][0..4], .little);
-                if ((header_word & TREE_DELTA_FLAG) != 0) {
-                    const base_tid = header_word & (~TREE_DELTA_FLAG);
-                    if (base_tid >= curr or chain_len >= chain.len) return error.CorruptDatabase;
-                    chain[chain_len] = curr;
-                    chain_len += 1;
-                    curr = base_tid;
-                    continue;
-                } else {
-                    mmap_full_base_tid = curr;
-                    break;
-                }
-            }
-            base_manifest_opt = &self.trees.items[curr];
-            break;
         }
-
-        var acc: TreeManifest = if (mmap_full_base_tid) |base_tid| blk: {
-            const mm = self.mmap_backing.?;
-            const rec_bytes = mm.payload[@intCast(mm.tree_offsets[base_tid])..@intCast(mm.tree_offsets[base_tid + 1])];
-            break :blk try decodeMmapFullTree(self.allocator, rec_bytes);
-        } else try base_manifest_opt.?.clone(self.allocator);
-        errdefer acc.deinit(self.allocator);
-
-        var i = chain_len;
-        while (i > 0) {
-            i -= 1;
-            const step_tid = chain[i];
-            if (step_tid < self.tree_deltas.items.len and self.tree_deltas.items[step_tid] != null) {
-                try applyCompactTreeDelta(self.allocator, &acc, self.tree_deltas.items[step_tid].?);
-            } else {
-                const mm = self.mmap_backing orelse return error.CorruptDatabase;
-                const rec_bytes = mm.payload[@intCast(mm.tree_offsets[step_tid])..@intCast(mm.tree_offsets[step_tid + 1])];
-                try applyMmapTreeDelta(self.allocator, &acc, rec_bytes);
-            }
-        }
-
-        const slot_idx = rc.decoded_tree_cursor;
-        rc.decoded_tree_cursor = (rc.decoded_tree_cursor + 1) % rc.decoded_trees.len;
-        if (rc.decoded_trees[slot_idx].tid != std.math.maxInt(TreeId)) {
-            rc.decoded_trees[slot_idx].manifest.deinit(self.allocator);
-        }
-        rc.decoded_trees[slot_idx] = .{ .tid = tid, .manifest = acc };
-        return &rc.decoded_trees[slot_idx].manifest;
+        rc.decoded_tree_cursor = (slot + 1) % rc.decoded_trees.len;
+        if (rc.decoded_trees[slot].tid != std.math.maxInt(TreeId)) rc.decoded_trees[slot].manifest.deinit(self.allocator);
+        rc.decoded_trees[slot] = .{ .tid = tid, .stamp = now_stamp, .manifest = acc };
+        return &rc.decoded_trees[slot].manifest;
     }
 
     fn materializeTreeSlot(self: *RepoDb, tid: TreeId) !void {
         if (tid >= self.trees.items.len) return;
-        const is_mmap_lazy = self.isTreeMmapLazy(tid);
+        if (tid < self.tree_stored.items.len and self.tree_stored.items[tid].stored) {
+            _ = try self.getTree(tid);
+        }
         const has_mem_delta = (tid < self.tree_deltas.items.len and self.tree_deltas.items[tid] != null);
-        if (!is_mmap_lazy and !has_mem_delta) return;
+        if (!has_mem_delta) return;
 
         const mat_ptr = try self.getTree(tid);
         const cloned = try mat_ptr.clone(self.allocator);
@@ -1053,11 +1214,7 @@ pub const RepoDb = struct {
                 self.tree_deltas.items[tid] = null;
             }
         }
-        if (self.mmap_backing) |mm| {
-            if (tid < mm.num_trees) {
-                mm.tree_materialized[tid] = true;
-            }
-        }
+
         self.trees.items[tid].deinit(self.allocator);
         self.trees.items[tid] = cloned;
     }
@@ -1087,18 +1244,646 @@ pub const RepoDb = struct {
         }
     }
 
-    fn ensureTreeIndexPopulated(self: *RepoDb) !void {
-        if (self.tree_hashes.items.len >= self.trees.items.len) return;
-        const start = self.tree_hashes.items.len;
-        const needed = self.trees.items.len - start;
-        try self.tree_hashes.ensureUnusedCapacity(self.allocator, needed);
-        try self.tree_index.ensureUnusedCapacity(self.allocator, @intCast(needed));
-        for (start..self.trees.items.len) |idx| {
-            const tree_ptr = try self.getTree(@intCast(idx));
-            const h = tree_ptr.computeTreeHash();
-            self.tree_hashes.appendAssumeCapacity(h);
-            self.tree_index.putAssumeCapacity(h, @intCast(idx));
+    pub fn getTreeHash(self: *const RepoDb, tid: TreeId) !ArtifactHash {
+        if (tid < self.tree_hashes.items.len) return self.tree_hashes.items[tid];
+        if (tid >= self.trees.items.len) return error.InvalidTreeId;
+        const rc = self.runtime_cache orelse return (try self.getTree(tid)).computeTreeHash();
+        if (rc.lazy_tree_hashes.items.len < self.trees.items.len) {
+            const start = rc.lazy_tree_hashes.items.len;
+            try rc.lazy_tree_hashes.ensureUnusedCapacity(self.allocator, self.trees.items.len - start);
+            for (start..self.trees.items.len) |idx| {
+                const h = if (idx < self.tree_hashes.items.len)
+                    self.tree_hashes.items[idx]
+                else
+                    (try self.getTree(@intCast(idx))).computeTreeHash();
+                rc.lazy_tree_hashes.appendAssumeCapacity(h);
+            }
         }
+        return rc.lazy_tree_hashes.items[tid];
+    }
+
+    fn ensureTreeIndexPopulated(self: *RepoDb) !*RuntimeCache {
+        const rc = self.runtime_cache orelse return error.CorruptDatabase;
+        if (self.tree_hashes.items.len < self.trees.items.len) {
+            const start = self.tree_hashes.items.len;
+            const needed = self.trees.items.len - start;
+            try self.tree_hashes.ensureUnusedCapacity(self.allocator, needed);
+            for (start..self.trees.items.len) |idx| {
+                const h = if (idx < rc.lazy_tree_hashes.items.len)
+                    rc.lazy_tree_hashes.items[idx]
+                else
+                    (try self.getTree(@intCast(idx))).computeTreeHash();
+                self.tree_hashes.appendAssumeCapacity(h);
+            }
+        }
+        if (rc.tree_index_populated < self.tree_hashes.items.len) {
+            const needed_idx = self.tree_hashes.items.len - rc.tree_index_populated;
+            try rc.tree_index.ensureUnusedCapacity(self.allocator, @intCast(needed_idx));
+            for (rc.tree_index_populated..self.tree_hashes.items.len) |idx| {
+                rc.tree_index.putAssumeCapacity(self.tree_hashes.items[idx], @intCast(idx));
+            }
+            rc.tree_index_populated = self.tree_hashes.items.len;
+        }
+        return rc;
+    }
+
+    pub const StagedOpKind = enum { clean, conflict, delete };
+    pub const StagedTreeOp = struct {
+        path: []const u8,
+        kind: StagedOpKind,
+        mode: FileMode = .regular,
+        clean_hash: ArtifactHash = ABSENT_HASH,
+        conflict_terms: []const tree_sum.Term = &.{},
+    };
+
+    fn pathInSortedSlice(slice: []const []const u8, target: []const u8) bool {
+        var lo: usize = 0;
+        var hi: usize = slice.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            switch (std.mem.order(u8, slice[mid], target)) {
+                .lt => lo = mid + 1,
+                .gt => hi = mid,
+                .eq => return true,
+            }
+        }
+        return false;
+    }
+
+    fn findPathInSortedEntries(entries: []const tree_sum.PathEntry, target: []const u8) bool {
+        var lo: usize = 0;
+        var hi: usize = entries.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            switch (std.mem.order(u8, entries[mid].path, target)) {
+                .lt => lo = mid + 1,
+                .gt => hi = mid,
+                .eq => return true,
+            }
+        }
+        return false;
+    }
+
+    fn hasDescendantInSortedEntries(entries: []const tree_sum.PathEntry, prefix: []const u8) bool {
+        var lo: usize = 0;
+        var hi: usize = entries.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            const cand = entries[mid].path;
+            const min_p = @min(cand.len, prefix.len);
+            const cmp = std.mem.order(u8, cand[0..min_p], prefix[0..min_p]);
+            const ord: std.math.Order = if (cmp != .eq)
+                cmp
+            else if (cand.len <= prefix.len)
+                .lt
+            else
+                std.math.order(cand[prefix.len], '/');
+            switch (ord) {
+                .lt => lo = mid + 1,
+                .gt, .eq => hi = mid,
+            }
+        }
+        return lo < entries.len and
+            entries[lo].path.len > prefix.len and
+            std.mem.startsWith(u8, entries[lo].path, prefix) and
+            entries[lo].path[prefix.len] == '/';
+    }
+
+    fn baseTreeHasActiveDescendant(
+        base_entries: []const tree_sum.PathEntry,
+        deletes: []const []const u8,
+        prefix: []const u8,
+    ) bool {
+        var lo: usize = 0;
+        var hi: usize = base_entries.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            const cand = base_entries[mid].path;
+            const min_p = @min(cand.len, prefix.len);
+            const cmp = std.mem.order(u8, cand[0..min_p], prefix[0..min_p]);
+            const ord: std.math.Order = if (cmp != .eq)
+                cmp
+            else if (cand.len <= prefix.len)
+                .lt
+            else
+                std.math.order(cand[prefix.len], '/');
+            switch (ord) {
+                .lt => lo = mid + 1,
+                .gt, .eq => hi = mid,
+            }
+        }
+        while (lo < base_entries.len) : (lo += 1) {
+            const cand = base_entries[lo].path;
+            if (cand.len <= prefix.len or !std.mem.startsWith(u8, cand, prefix) or cand[prefix.len] != '/') break;
+            if (!pathInSortedSlice(deletes, cand)) return true;
+        }
+        return false;
+    }
+
+    fn termsSliceEql(a: []const tree_sum.Term, b: []const tree_sum.Term) bool {
+        if (a.len != b.len) return false;
+        for (a, b) |ta, tb| {
+            if (!ta.eql(tb)) return false;
+        }
+        return true;
+    }
+
+    fn appendSerializedTreeEntry(
+        allocator: Allocator,
+        out: *std.ArrayList(u8),
+        path: []const u8,
+        mode: FileMode,
+        terms: []const tree_sum.Term,
+    ) !void {
+        const extra: usize = 1 + (if (mode != .regular) @as(usize, 4) else 0) + 4 + terms.len * 36;
+        try out.ensureUnusedCapacity(allocator, path.len + extra);
+        out.appendSliceAssumeCapacity(path);
+        out.appendAssumeCapacity(0);
+        var buf: [4]u8 = undefined;
+        if (mode != .regular) {
+            std.mem.writeInt(u32, &buf, @intFromEnum(mode), .little);
+            out.appendSliceAssumeCapacity(&buf);
+        }
+        std.mem.writeInt(u32, &buf, @intCast(terms.len), .little);
+        out.appendSliceAssumeCapacity(&buf);
+        for (terms) |t| {
+            std.mem.writeInt(i32, &buf, t.coeff, .little);
+            out.appendSliceAssumeCapacity(&buf);
+            out.appendSliceAssumeCapacity(&t.hash);
+        }
+    }
+
+    fn installFlatTreeOwned(
+        allocator: Allocator,
+        rc: *RuntimeCache,
+        tid: TreeId,
+        bytes: []u8,
+        offsets: []u32,
+    ) void {
+        for (&rc.flat_trees) |*slot| {
+            if (slot.tid == tid) {
+                if (slot.bytes.len > 0) allocator.free(slot.bytes);
+                if (slot.offsets.len > 0) allocator.free(slot.offsets);
+                slot.bytes = bytes;
+                slot.offsets = offsets;
+                return;
+            }
+        }
+        const idx = rc.flat_tree_cursor;
+        rc.flat_tree_cursor = (idx + 1) % rc.flat_trees.len;
+        if (rc.flat_trees[idx].bytes.len > 0) allocator.free(rc.flat_trees[idx].bytes);
+        if (rc.flat_trees[idx].offsets.len > 0) allocator.free(rc.flat_trees[idx].offsets);
+        rc.flat_trees[idx] = .{ .tid = tid, .bytes = bytes, .offsets = offsets };
+    }
+
+    fn getOrBuildFlatTree(
+        allocator: Allocator,
+        rc: *RuntimeCache,
+        tid: TreeId,
+        tree: *const TreeManifest,
+    ) !usize {
+        for (&rc.flat_trees, 0..) |*slot, i| {
+            if (slot.tid == tid) return i;
+        }
+        var bytes: std.ArrayList(u8) = .empty;
+        errdefer bytes.deinit(allocator);
+        try bytes.ensureTotalCapacity(allocator, tree.entries.items.len * 72 + 64);
+
+        var offsets: std.ArrayList(u32) = .empty;
+        errdefer offsets.deinit(allocator);
+        try offsets.ensureTotalCapacityPrecise(allocator, tree.entries.items.len + 1);
+        offsets.appendAssumeCapacity(0);
+
+        for (tree.entries.items) |e| {
+            try appendSerializedTreeEntry(allocator, &bytes, e.path, e.mode, e.sum.terms.items);
+            const end_u32 = std.math.cast(u32, bytes.items.len) orelse return error.OutOfMemory;
+            offsets.appendAssumeCapacity(end_u32);
+        }
+
+        const owned_bytes = try bytes.toOwnedSlice(allocator);
+        errdefer allocator.free(owned_bytes);
+        const owned_offsets = try offsets.toOwnedSlice(allocator);
+
+        const idx = rc.flat_tree_cursor;
+        rc.flat_tree_cursor = (idx + 1) % rc.flat_trees.len;
+        if (rc.flat_trees[idx].bytes.len > 0) allocator.free(rc.flat_trees[idx].bytes);
+        if (rc.flat_trees[idx].offsets.len > 0) allocator.free(rc.flat_trees[idx].offsets);
+        rc.flat_trees[idx] = .{ .tid = tid, .bytes = owned_bytes, .offsets = owned_offsets };
+        return idx;
+    }
+
+    /// Intern a new tree by applying sorted `sorted_ops` on top of `base_tid` in O(F + k)
+    /// without cloning the entire parent `TreeManifest` on incremental commits.
+    pub fn internTreeApplyingOps(
+        self: *RepoDb,
+        base_tid: TreeId,
+        sorted_ops: []const StagedTreeOp,
+    ) !TreeId {
+        if (sorted_ops.len == 0) return base_tid;
+        for (sorted_ops, 0..) |op, i| {
+            if (!tree_sum.isValidNormalizedPath(op.path)) return error.InvalidRepoPath;
+            if (i > 0 and std.mem.order(u8, sorted_ops[i - 1].path, op.path) != .lt) {
+                return error.InvalidRepoPath;
+            }
+        }
+
+        if (self.treeHasConflicts(base_tid)) {
+            var cloned = try (try self.getTree(base_tid)).clone(self.allocator);
+            var owned = true;
+            errdefer if (owned) cloned.deinit(self.allocator);
+            for (sorted_ops) |op| {
+                switch (op.kind) {
+                    .delete => cloned.removePath(self.allocator, op.path),
+                    .clean => try cloned.setCleanFileWithMode(self.allocator, op.path, op.clean_hash, op.mode),
+                    .conflict => {
+                        var sum: PathSum = .{};
+                        errdefer sum.deinit(self.allocator);
+                        for (op.conflict_terms) |t| try sum.addTermRaw(self.allocator, t.hash, t.coeff);
+                        try cloned.setPathSumWithModeOwned(self.allocator, op.path, sum, op.mode);
+                    },
+                }
+            }
+            owned = false;
+            return self.internTreeWithBaseHint(cloned, base_tid);
+        }
+
+        const rc_idx = try self.ensureTreeIndexPopulated();
+        const base_tree = try self.getTree(base_tid);
+        const b_items = base_tree.entries.items;
+
+        var upserts: std.ArrayList(tree_sum.PathEntry) = .empty;
+        errdefer {
+            for (upserts.items) |*u| {
+                self.allocator.free(u.path);
+                u.sum.deinit(self.allocator);
+            }
+            upserts.deinit(self.allocator);
+        }
+        var deletes: std.ArrayList([]u8) = .empty;
+        errdefer {
+            for (deletes.items) |d| self.allocator.free(d);
+            deletes.deinit(self.allocator);
+        }
+
+        var hasher = std.crypto.hash.Blake3.init(.{});
+        hasher.update("ZIGVCS_TREE_V1\x00");
+        var result_len: usize = 0;
+        var any_term_conflict = false;
+
+        var new_flat_bytes: std.ArrayList(u8) = .empty;
+        errdefer new_flat_bytes.deinit(self.allocator);
+        var new_flat_offsets: std.ArrayList(u32) = .empty;
+        errdefer new_flat_offsets.deinit(self.allocator);
+        var built_flat = false;
+
+        if (self.runtime_cache != null and b_items.len >= 256 and sorted_ops.len <= 64 and b_items.len <= 10_000_000) {
+            const rc = self.runtime_cache.?;
+            const slot_idx = try getOrBuildFlatTree(self.allocator, rc, base_tid, base_tree);
+            const flat = rc.flat_trees[slot_idx];
+            if (flat.bytes.len <= std.math.maxInt(u32) / 2) {
+                built_flat = true;
+                try new_flat_bytes.ensureTotalCapacity(self.allocator, flat.bytes.len + sorted_ops.len * 96 + 64);
+                try new_flat_offsets.ensureTotalCapacityPrecise(self.allocator, b_items.len + sorted_ops.len + 1);
+                new_flat_offsets.appendAssumeCapacity(0);
+
+                var ib: usize = 0;
+                for (sorted_ops) |op| {
+                    var lo: usize = ib;
+                    var hi: usize = b_items.len;
+                    while (lo < hi) {
+                        const mid = lo + (hi - lo) / 2;
+                        switch (std.mem.order(u8, b_items[mid].path, op.path)) {
+                            .lt => lo = mid + 1,
+                            .gt => hi = mid,
+                            .eq => {
+                                lo = mid;
+                                break;
+                            },
+                        }
+                    }
+
+                    const span_count = lo - ib;
+                    if (span_count > 0) {
+                        const base_in_off = flat.offsets[ib];
+                        const base_out_off: u32 = @intCast(new_flat_bytes.items.len);
+                        const span_bytes = flat.bytes[base_in_off..flat.offsets[lo]];
+                        hasher.update(span_bytes);
+                        try new_flat_bytes.appendSlice(self.allocator, span_bytes);
+                        for (flat.offsets[ib + 1 .. lo + 1]) |foff| {
+                            new_flat_offsets.appendAssumeCapacity(base_out_off + (foff - base_in_off));
+                        }
+                        result_len += span_count;
+                    }
+
+                    const eq_match = lo < b_items.len and std.mem.eql(u8, b_items[lo].path, op.path);
+                    const is_del = op.kind == .delete or (op.kind == .clean and tree_sum.hashEql(op.clean_hash, ABSENT_HASH));
+                    if (eq_match) {
+                        const be = b_items[lo];
+                        if (is_del) {
+                            const d_dup = try self.allocator.dupe(u8, be.path);
+                            errdefer self.allocator.free(d_dup);
+                            try deletes.append(self.allocator, d_dup);
+                        } else {
+                            var single_term: [1]tree_sum.Term = undefined;
+                            const terms: []const tree_sum.Term = switch (op.kind) {
+                                .clean => blk_t: {
+                                    single_term[0] = .{ .hash = op.clean_hash, .coeff = 1 };
+                                    break :blk_t &single_term;
+                                },
+                                .conflict => op.conflict_terms,
+                                .delete => unreachable,
+                            };
+                            if (terms.len == 0) return error.EmptyPathSum;
+                            if (terms.len > 1 or terms[0].coeff != 1) any_term_conflict = true;
+                            const entry_start = new_flat_bytes.items.len;
+                            try appendSerializedTreeEntry(self.allocator, &new_flat_bytes, op.path, op.mode, terms);
+                            const end_u32 = std.math.cast(u32, new_flat_bytes.items.len) orelse return error.OutOfMemory;
+                            new_flat_offsets.appendAssumeCapacity(end_u32);
+                            hasher.update(new_flat_bytes.items[entry_start..]);
+                            if (be.mode != op.mode or !termsSliceEql(be.sum.terms.items, terms)) {
+                                const p_dup = try self.allocator.dupe(u8, op.path);
+                                errdefer self.allocator.free(p_dup);
+                                var sum: PathSum = .{};
+                                errdefer sum.deinit(self.allocator);
+                                try sum.terms.ensureTotalCapacityPrecise(self.allocator, terms.len);
+                                sum.terms.appendSliceAssumeCapacity(terms);
+                                try upserts.append(self.allocator, .{ .path = p_dup, .sum = sum, .mode = op.mode });
+                            }
+                            result_len += 1;
+                        }
+                        ib = lo + 1;
+                    } else {
+                        if (!is_del) {
+                            var single_term: [1]tree_sum.Term = undefined;
+                            const terms: []const tree_sum.Term = switch (op.kind) {
+                                .clean => blk_t: {
+                                    single_term[0] = .{ .hash = op.clean_hash, .coeff = 1 };
+                                    break :blk_t &single_term;
+                                },
+                                .conflict => op.conflict_terms,
+                                .delete => unreachable,
+                            };
+                            if (terms.len == 0) return error.EmptyPathSum;
+                            if (terms.len > 1 or terms[0].coeff != 1) any_term_conflict = true;
+                            const entry_start = new_flat_bytes.items.len;
+                            try appendSerializedTreeEntry(self.allocator, &new_flat_bytes, op.path, op.mode, terms);
+                            const end_u32 = std.math.cast(u32, new_flat_bytes.items.len) orelse return error.OutOfMemory;
+                            new_flat_offsets.appendAssumeCapacity(end_u32);
+                            hasher.update(new_flat_bytes.items[entry_start..]);
+                            const p_dup = try self.allocator.dupe(u8, op.path);
+                            errdefer self.allocator.free(p_dup);
+                            var sum: PathSum = .{};
+                            errdefer sum.deinit(self.allocator);
+                            try sum.terms.ensureTotalCapacityPrecise(self.allocator, terms.len);
+                            sum.terms.appendSliceAssumeCapacity(terms);
+                            try upserts.append(self.allocator, .{ .path = p_dup, .sum = sum, .mode = op.mode });
+                            result_len += 1;
+                        }
+                        ib = lo;
+                    }
+                }
+
+                if (ib < b_items.len) {
+                    const rem_count = b_items.len - ib;
+                    const base_in_off = flat.offsets[ib];
+                    const base_out_off: u32 = @intCast(new_flat_bytes.items.len);
+                    const tail_bytes = flat.bytes[base_in_off..flat.offsets[b_items.len]];
+                    hasher.update(tail_bytes);
+                    try new_flat_bytes.appendSlice(self.allocator, tail_bytes);
+                    for (flat.offsets[ib + 1 .. b_items.len + 1]) |foff| {
+                        new_flat_offsets.appendAssumeCapacity(base_out_off + (foff - base_in_off));
+                    }
+                    result_len += rem_count;
+                }
+            }
+        }
+
+        if (!built_flat) {
+            var ib: usize = 0;
+            var io_idx: usize = 0;
+            while (ib < b_items.len or io_idx < sorted_ops.len) {
+                const ord: std.math.Order = if (ib < b_items.len and io_idx < sorted_ops.len)
+                    std.mem.order(u8, b_items[ib].path, sorted_ops[io_idx].path)
+                else if (ib < b_items.len)
+                    .lt
+                else
+                    .gt;
+
+                switch (ord) {
+                    .lt => {
+                        const be = b_items[ib];
+                        tree_sum.feedTreeEntryHash(&hasher, be.path, be.mode, be.sum.terms.items);
+                        result_len += 1;
+                        ib += 1;
+                    },
+                    .gt => {
+                        const op = sorted_ops[io_idx];
+                        const is_del = op.kind == .delete or (op.kind == .clean and tree_sum.hashEql(op.clean_hash, ABSENT_HASH));
+                        if (!is_del) {
+                            var single_term: [1]tree_sum.Term = undefined;
+                            const terms: []const tree_sum.Term = switch (op.kind) {
+                                .clean => blk_t: {
+                                    single_term[0] = .{ .hash = op.clean_hash, .coeff = 1 };
+                                    break :blk_t &single_term;
+                                },
+                                .conflict => op.conflict_terms,
+                                .delete => unreachable,
+                            };
+                            if (terms.len == 0) return error.EmptyPathSum;
+                            if (terms.len > 1 or terms[0].coeff != 1) any_term_conflict = true;
+                            tree_sum.feedTreeEntryHash(&hasher, op.path, op.mode, terms);
+                            const p_dup = try self.allocator.dupe(u8, op.path);
+                            errdefer self.allocator.free(p_dup);
+                            var sum: PathSum = .{};
+                            errdefer sum.deinit(self.allocator);
+                            try sum.terms.ensureTotalCapacityPrecise(self.allocator, terms.len);
+                            sum.terms.appendSliceAssumeCapacity(terms);
+                            try upserts.append(self.allocator, .{ .path = p_dup, .sum = sum, .mode = op.mode });
+                            result_len += 1;
+                        }
+                        io_idx += 1;
+                    },
+                    .eq => {
+                        const be = b_items[ib];
+                        const op = sorted_ops[io_idx];
+                        const is_del = op.kind == .delete or (op.kind == .clean and tree_sum.hashEql(op.clean_hash, ABSENT_HASH));
+                        if (is_del) {
+                            const d_dup = try self.allocator.dupe(u8, be.path);
+                            errdefer self.allocator.free(d_dup);
+                            try deletes.append(self.allocator, d_dup);
+                        } else {
+                            var single_term: [1]tree_sum.Term = undefined;
+                            const terms: []const tree_sum.Term = switch (op.kind) {
+                                .clean => blk_t: {
+                                    single_term[0] = .{ .hash = op.clean_hash, .coeff = 1 };
+                                    break :blk_t &single_term;
+                                },
+                                .conflict => op.conflict_terms,
+                                .delete => unreachable,
+                            };
+                            if (terms.len == 0) return error.EmptyPathSum;
+                            if (terms.len > 1 or terms[0].coeff != 1) any_term_conflict = true;
+                            tree_sum.feedTreeEntryHash(&hasher, op.path, op.mode, terms);
+                            if (be.mode != op.mode or !termsSliceEql(be.sum.terms.items, terms)) {
+                                const p_dup = try self.allocator.dupe(u8, op.path);
+                                errdefer self.allocator.free(p_dup);
+                                var sum: PathSum = .{};
+                                errdefer sum.deinit(self.allocator);
+                                try sum.terms.ensureTotalCapacityPrecise(self.allocator, terms.len);
+                                sum.terms.appendSliceAssumeCapacity(terms);
+                                try upserts.append(self.allocator, .{ .path = p_dup, .sum = sum, .mode = op.mode });
+                            }
+                            result_len += 1;
+                        }
+                        ib += 1;
+                        io_idx += 1;
+                    },
+                }
+            }
+        }
+
+        var target_hash: ArtifactHash = undefined;
+        hasher.final(&target_hash);
+        if (rc_idx.tree_index.get(target_hash)) |existing_tid| {
+            new_flat_bytes.deinit(self.allocator);
+            new_flat_offsets.deinit(self.allocator);
+            for (upserts.items) |*u| {
+                self.allocator.free(u.path);
+                u.sum.deinit(self.allocator);
+            }
+            upserts.deinit(self.allocator);
+            for (deletes.items) |d| self.allocator.free(d);
+            deletes.deinit(self.allocator);
+            return existing_tid;
+        }
+
+        var has_conflicts = any_term_conflict;
+        if (!has_conflicts) {
+            const del_slices: []const []const u8 = @ptrCast(deletes.items);
+            for (upserts.items) |u| {
+                if (hasDescendantInSortedEntries(upserts.items, u.path) or
+                    baseTreeHasActiveDescendant(b_items, del_slices, u.path))
+                {
+                    has_conflicts = true;
+                    break;
+                }
+                var slash_pos: usize = 0;
+                while (std.mem.indexOfScalarPos(u8, u.path, slash_pos, '/')) |s_idx| {
+                    const anc = u.path[0..s_idx];
+                    if (findPathInSortedEntries(upserts.items, anc) or
+                        (base_tree.findEntryIndex(anc).found and !pathInSortedSlice(del_slices, anc)))
+                    {
+                        has_conflicts = true;
+                        break;
+                    }
+                    slash_pos = s_idx + 1;
+                }
+                if (has_conflicts) break;
+            }
+        }
+
+        try self.trees.ensureUnusedCapacity(self.allocator, 1);
+        try self.tree_deltas.ensureUnusedCapacity(self.allocator, 1);
+        try self.tree_hashes.ensureUnusedCapacity(self.allocator, 1);
+        try rc_idx.tree_index.ensureUnusedCapacity(self.allocator, 1);
+        const tid: TreeId = @intCast(self.trees.items.len);
+
+        const base_depth: u16 = self.getTreeDepth(base_tid);
+
+        if (self.trees.items.len > 0 and
+            base_depth + 1 < MAX_TREE_DELTA_DEPTH and
+            (upserts.items.len + deletes.items.len) * 2 < result_len)
+        {
+            const owned_upserts = try upserts.toOwnedSlice(self.allocator);
+            errdefer {
+                for (owned_upserts) |*u| {
+                    self.allocator.free(u.path);
+                    u.sum.deinit(self.allocator);
+                }
+                self.allocator.free(owned_upserts);
+            }
+            const owned_deletes = try deletes.toOwnedSlice(self.allocator);
+            errdefer {
+                for (owned_deletes) |d| self.allocator.free(d);
+                self.allocator.free(owned_deletes);
+            }
+            const flat_b: ?[]u8 = if (built_flat) try new_flat_bytes.toOwnedSlice(self.allocator) else null;
+            errdefer if (flat_b) |fb| self.allocator.free(fb);
+            const flat_o: ?[]u32 = if (built_flat) try new_flat_offsets.toOwnedSlice(self.allocator) else null;
+
+            const td: CompactTreeDelta = .{
+                .base_tid = base_tid,
+                .depth = base_depth + 1,
+                .has_conflicts = has_conflicts,
+                .upserts = owned_upserts,
+                .deletes = owned_deletes,
+            };
+            self.trees.appendAssumeCapacity(.{});
+            self.tree_deltas.appendAssumeCapacity(td);
+            self.tree_hashes.appendAssumeCapacity(target_hash);
+            rc_idx.tree_index.putAssumeCapacity(target_hash, tid);
+            rc_idx.tree_index_populated = self.tree_hashes.items.len;
+
+            if (self.runtime_cache) |rc| {
+                if (flat_b != null and flat_o != null) {
+                    installFlatTreeOwned(self.allocator, rc, tid, flat_b.?, flat_o.?);
+                }
+                if (td.upserts.len + td.deletes.len <= 64) {
+                    for (&rc.decoded_trees) |*slot| {
+                        if (slot.tid == base_tid) {
+                            if (applyCompactTreeDelta(self.allocator, &slot.manifest, td)) |_| {
+                                rc.decoded_tree_tick +%= 1;
+                                slot.tid = tid;
+                                slot.stamp = rc.decoded_tree_tick;
+                            } else |_| {
+                                slot.manifest.deinit(self.allocator);
+                                slot.* = .{};
+                            }
+                            break;
+                        }
+                    }
+                }
+            } else {
+                if (flat_b) |fb| self.allocator.free(fb);
+                if (flat_o) |fo| self.allocator.free(fo);
+            }
+            return tid;
+        }
+
+        var mat = try base_tree.clone(self.allocator);
+        errdefer mat.deinit(self.allocator);
+        const tmp_upserts = try upserts.toOwnedSlice(self.allocator);
+        const tmp_deletes = try deletes.toOwnedSlice(self.allocator);
+        var td_tmp: CompactTreeDelta = .{
+            .base_tid = base_tid,
+            .depth = base_depth + 1,
+            .has_conflicts = has_conflicts,
+            .upserts = tmp_upserts,
+            .deletes = tmp_deletes,
+        };
+        defer td_tmp.deinit(self.allocator);
+        try applyCompactTreeDelta(self.allocator, &mat, td_tmp);
+
+        const flat_b: ?[]u8 = if (built_flat) try new_flat_bytes.toOwnedSlice(self.allocator) else null;
+        errdefer if (flat_b) |fb| self.allocator.free(fb);
+        const flat_o: ?[]u32 = if (built_flat) try new_flat_offsets.toOwnedSlice(self.allocator) else null;
+        errdefer if (flat_o) |fo| self.allocator.free(fo);
+
+        if (self.runtime_cache) |rc| {
+            if (flat_b != null and flat_o != null) {
+                installFlatTreeOwned(self.allocator, rc, tid, flat_b.?, flat_o.?);
+            }
+        } else {
+            if (flat_b) |fb| self.allocator.free(fb);
+            if (flat_o) |fo| self.allocator.free(fo);
+        }
+
+        self.trees.appendAssumeCapacity(mat);
+        self.tree_deltas.appendAssumeCapacity(null);
+        self.tree_hashes.appendAssumeCapacity(target_hash);
+        rc_idx.tree_index.putAssumeCapacity(target_hash, tid);
+        rc_idx.tree_index_populated = self.tree_hashes.items.len;
+        return tid;
     }
 
     pub fn internTreeOwned(self: *RepoDb, manifest_in: TreeManifest) !TreeId {
@@ -1112,30 +1897,25 @@ pub const RepoDb = struct {
     ) !TreeId {
         var manifest = manifest_in;
         errdefer manifest.deinit(self.allocator);
-        try self.ensureTreeIndexPopulated();
+        const rc_idx = try self.ensureTreeIndexPopulated();
         manifest.sortEntries();
         const target_hash = manifest.computeTreeHash();
-        if (self.tree_index.get(target_hash)) |existing_tid| {
+        if (rc_idx.tree_index.get(target_hash)) |existing_tid| {
             manifest.deinit(self.allocator);
             return existing_tid;
         }
         try self.trees.ensureUnusedCapacity(self.allocator, 1);
         try self.tree_deltas.ensureUnusedCapacity(self.allocator, 1);
         try self.tree_hashes.ensureUnusedCapacity(self.allocator, 1);
-        try self.tree_index.ensureUnusedCapacity(self.allocator, 1);
+        try rc_idx.tree_index.ensureUnusedCapacity(self.allocator, 1);
         const tid: TreeId = @intCast(self.trees.items.len);
 
-        if (self.trees.items.len > 256) {
+        if (self.trees.items.len > 0) {
             if (self.runtime_cache) |rc| {
                 if (base_tid_opt) |base_tid| {
                     if (base_tid < self.trees.items.len) {
-                        const base_depth: u16 = if (base_tid < self.tree_deltas.items.len and self.tree_deltas.items[base_tid] != null)
-                            self.tree_deltas.items[base_tid].?.depth
-                        else if (self.mmap_backing != null and base_tid < self.mmap_backing.?.num_trees)
-                            self.mmap_backing.?.tree_depths[base_tid]
-                        else
-                            0;
-                        if (base_depth + 1 < 128) {
+                        const base_depth = self.getTreeDepth(base_tid);
+                        if (base_depth + 1 < MAX_TREE_DELTA_DEPTH) {
                             const base_tree = try self.getTree(base_tid);
                             const counts = countTreeDeltaOps(base_tree.*, manifest);
                             if ((counts.upserts + counts.deletes) * 2 < manifest.entries.items.len) {
@@ -1150,7 +1930,8 @@ pub const RepoDb = struct {
                                 self.trees.appendAssumeCapacity(.{});
                                 self.tree_deltas.appendAssumeCapacity(td);
                                 self.tree_hashes.appendAssumeCapacity(target_hash);
-                                self.tree_index.putAssumeCapacity(target_hash, tid);
+                                rc_idx.tree_index.putAssumeCapacity(target_hash, tid);
+                                rc_idx.tree_index_populated = self.tree_hashes.items.len;
 
                                 // Cache `manifest` directly in `decoded_trees` so the next commit hits O(1)
                                 const slot_idx = rc.decoded_tree_cursor;
@@ -1170,7 +1951,8 @@ pub const RepoDb = struct {
         self.trees.appendAssumeCapacity(manifest);
         self.tree_deltas.appendAssumeCapacity(null);
         self.tree_hashes.appendAssumeCapacity(target_hash);
-        self.tree_index.putAssumeCapacity(target_hash, tid);
+        rc_idx.tree_index.putAssumeCapacity(target_hash, tid);
+        rc_idx.tree_index_populated = self.tree_hashes.items.len;
         return tid;
     }
 
@@ -1255,6 +2037,12 @@ pub const RepoDb = struct {
         else
             (self.getTree(c.root_tree_id) catch return ABSENT_HASH).computeTreeHash();
 
+        return computeCommitContentHash(p1_hash, p2_hash, tree_hash, c.author, c.message);
+    }
+
+    /// Canonical commit identity from already-validated parent and tree hashes.
+    /// Allows bounded, topological import without recursively traversing shared ancestry.
+    pub fn computeCommitContentHash(p1_hash: ArtifactHash, p2_hash: ArtifactHash, tree_hash: ArtifactHash, author: []const u8, message: []const u8) ArtifactHash {
         var hasher = std.crypto.hash.Blake3.init(.{});
         hasher.update("ZIGVCS_COMMIT_V1\n");
         hasher.update(&p1_hash);
@@ -1262,13 +2050,13 @@ pub const RepoDb = struct {
         hasher.update(&tree_hash);
 
         var len_buf: [4]u8 = undefined;
-        std.mem.writeInt(u32, &len_buf, @intCast(c.author.len), .little);
+        std.mem.writeInt(u32, &len_buf, @intCast(author.len), .little);
         hasher.update(&len_buf);
-        hasher.update(c.author);
+        hasher.update(author);
 
-        std.mem.writeInt(u32, &len_buf, @intCast(c.message.len), .little);
+        std.mem.writeInt(u32, &len_buf, @intCast(message.len), .little);
         hasher.update(&len_buf);
-        hasher.update(c.message);
+        hasher.update(message);
 
         var out: ArtifactHash = undefined;
         hasher.final(&out);
@@ -1397,7 +2185,7 @@ pub const RepoDb = struct {
         self.remotes = new_remotes;
     }
 
-    /// Atomic O(1) Undo: restores `(branches, worktrees, drafts)` from the top of `oplog`
+    /// Atomic Undo: restores `(branches, worktrees, drafts)` from the top of `oplog`
     /// while keeping all `blobs`, `trees`, and `commits` strictly monotonic!
     pub fn undo(self: *RepoDb) !bool {
         if (self.oplog.items.len == 0) return false;
@@ -1423,7 +2211,7 @@ pub const RepoDb = struct {
         return true;
     }
 
-    /// Atomic O(1) Redo: re-applies the most recently undone state transition.
+    /// Atomic Redo: re-applies the most recently undone state transition.
     pub fn redo(self: *RepoDb) !bool {
         if (self.redo_stack.items.len == 0) return false;
         const top_idx = self.redo_stack.items.len - 1;
@@ -1459,7 +2247,30 @@ pub const RepoDb = struct {
         return null;
     }
 
+    /// Atomically publish an existing commit with optimistic concurrency control.
+    /// `null` expects a missing branch. Leaves working copies and drafts untouched;
+    /// callers must serialize transactions and persist before acknowledging success.
+    pub fn compareAndSwapBranchHead(self: *RepoDb, name: []const u8, expected: ?CommitId, next: CommitId) !bool {
+        if (next >= self.commits.items.len or name.len == 0) return error.InvalidRevision;
+        if (self.findBranchByName(name)) |bid| {
+            if (expected == null or self.branches.items[bid].head_commit != expected.?) return false;
+            try self.recordOplog("publish-head");
+            self.clearRedoStack();
+            self.branches.items[bid].head_commit = next;
+        } else {
+            if (expected != null) return false;
+            const owned_name = try self.allocator.dupe(u8, name);
+            errdefer self.allocator.free(owned_name);
+            try self.branches.ensureUnusedCapacity(self.allocator, 1);
+            try self.recordOplog("publish-head-new-branch");
+            self.clearRedoStack();
+            self.branches.appendAssumeCapacity(.{ .id = @intCast(self.branches.items.len), .name = owned_name, .head_commit = next });
+        }
+        return true;
+    }
+
     pub fn getOrCreateBranch(self: *RepoDb, name: []const u8, default_head: CommitId) !BranchId {
+        if (name.len == 0 or default_head >= self.commits.items.len) return error.InvalidBranchName;
         if (self.findBranchByName(name)) |bid| return bid;
         const bid: BranchId = @intCast(self.branches.items.len);
         const name_dup = try self.allocator.dupe(u8, name);
@@ -1608,47 +2419,47 @@ pub const RepoDb = struct {
         content: []const u8,
         mode: FileMode,
     ) !void {
+        const norm_path = try tree_sum.validateAndNormalizePath(self.allocator, path);
+        defer self.allocator.free(norm_path);
         const cur_tid = self.worktrees.items[wt_id].working_tree_id;
         const cur_tree = try self.getTree(cur_tid);
-        const prev_hash_opt = if (cur_tree.getPathSum(path)) |ps| ps.getCleanHash() else null;
-        const hash = if (prev_hash_opt != null)
-            try self.putBlobRaw(content)
-        else
-            try self.putBlob(content);
-        if (prev_hash_opt) |ph| {
-            try self.tryDeltaCompressBlobAgainst(hash, ph);
-        }
+        const prev_hash_opt = if (cur_tree.getPathSum(norm_path)) |ps| ps.getCleanHash() else null;
+        const hash = try self.putBlobWithBaseHint(content, prev_hash_opt);
         var manifest = try (try self.getTree(cur_tid)).clone(self.allocator);
         var manifest_owned = true;
         errdefer if (manifest_owned) manifest.deinit(self.allocator);
 
-        try manifest.setCleanFileWithMode(self.allocator, path, hash, mode);
+        try manifest.setCleanFileWithMode(self.allocator, norm_path, hash, mode);
         manifest_owned = false;
-        const new_tid = try self.internTreeOwned(manifest);
+        const new_tid = try self.internTreeWithBaseHint(manifest, cur_tid);
 
         try self.recordOplog("edit");
         self.clearRedoStack();
         const wt = &self.worktrees.items[wt_id];
+        const head_tid = self.commits.items[self.branches.items[wt.branch_id].head_commit].root_tree_id;
         wt.working_tree_id = new_tid;
-        wt.is_dirty = true;
+        wt.is_dirty = (new_tid != head_tid);
     }
 
     /// Delete a file at `path` inside worktree `wt_id`.
     pub fn deleteFile(self: *RepoDb, wt_id: WorktreeId, path: []const u8) !void {
+        const norm_path = try tree_sum.validateAndNormalizePath(self.allocator, path);
+        defer self.allocator.free(norm_path);
         const cur_tid = self.worktrees.items[wt_id].working_tree_id;
         var manifest = try (try self.getTree(cur_tid)).clone(self.allocator);
         var manifest_owned = true;
         errdefer if (manifest_owned) manifest.deinit(self.allocator);
 
-        manifest.removePath(self.allocator, path);
+        manifest.removePath(self.allocator, norm_path);
         manifest_owned = false;
-        const new_tid = try self.internTreeOwned(manifest);
+        const new_tid = try self.internTreeWithBaseHint(manifest, cur_tid);
 
         try self.recordOplog("delete");
         self.clearRedoStack();
         const wt = &self.worktrees.items[wt_id];
+        const head_tid = self.commits.items[self.branches.items[wt.branch_id].head_commit].root_tree_id;
         wt.working_tree_id = new_tid;
-        wt.is_dirty = true;
+        wt.is_dirty = (new_tid != head_tid);
     }
 
     /// Commit a new `new_head_tid` from `wt_id` onto `br_id` while automatically updating or
@@ -1733,6 +2544,7 @@ pub const RepoDb = struct {
             for (self.worktrees.items, 0..) |*wt, idx| {
                 if (wt.id != wt_id and wt.branch_id == br_id) {
                     wt.working_tree_id = wt_slice[idx];
+                    wt.is_dirty = (wt.working_tree_id != new_head_tid);
                 }
             }
         }
@@ -1810,114 +2622,83 @@ pub const RepoDb = struct {
         return target_br;
     }
 
-    /// Find Lowest Common Ancestor (LCA) commit in the commit DAG.
+    /// Find Lowest Common Ancestor (LCA) commit in the commit DAG in O(C) topological sweep (`INV-2`: `parent < cid`).
     pub fn findLowestCommonAncestor(self: *const RepoDb, c1: CommitId, c2: CommitId) CommitId {
         if (c1 == c2) return c1;
-        var anc1 = std.AutoHashMap(CommitId, void).init(self.allocator);
-        defer anc1.deinit();
+        if (c1 >= self.commits.items.len or c2 >= self.commits.items.len) return 0;
 
-        var queue: std.ArrayList(CommitId) = .empty;
-        defer queue.deinit(self.allocator);
+        const max_cid = @max(c1, c2);
+        const flags = self.allocator.alloc(u8, max_cid + 1) catch return 0;
+        defer self.allocator.free(flags);
+        @memset(flags, 0);
 
-        queue.append(self.allocator, c1) catch return 0;
-        while (queue.items.len > 0) {
-            const curr = queue.pop().?;
-            if (anc1.contains(curr)) continue;
-            anc1.put(curr, {}) catch return 0;
-            const rec = self.commits.items[curr];
-            if (rec.parent1) |p1| queue.append(self.allocator, p1) catch return 0;
-            if (rec.parent2) |p2| queue.append(self.allocator, p2) catch return 0;
+        flags[c1] |= 1;
+        flags[c2] |= 2;
+
+        var idx: usize = max_cid + 1;
+        while (idx > 0) {
+            idx -= 1;
+            const f = flags[idx];
+            if (f == 0) continue;
+            if ((f & 3) == 3) return @intCast(idx);
+            const rec = self.commits.items[idx];
+            if (rec.parent1) |p1| flags[p1] |= f;
+            if (rec.parent2) |p2| flags[p2] |= f;
         }
-
-        // Walk down from max commit ID to 0 to find highest-ID common ancestor
-        var anc2 = std.AutoHashMap(CommitId, void).init(self.allocator);
-        defer anc2.deinit();
-        queue.clearRetainingCapacity();
-        queue.append(self.allocator, c2) catch return 0;
-
-        var best_lca: CommitId = 0;
-        while (queue.items.len > 0) {
-            const curr = queue.pop().?;
-            if (anc2.contains(curr)) continue;
-            anc2.put(curr, {}) catch return 0;
-            if (anc1.contains(curr)) {
-                if (curr > best_lca) best_lca = curr;
-            }
-            const rec = self.commits.items[curr];
-            if (rec.parent1) |p1| queue.append(self.allocator, p1) catch return 0;
-            if (rec.parent2) |p2| queue.append(self.allocator, p2) catch return 0;
-        }
-        return best_lca;
+        return 0;
     }
 
     /// Find all Minimal Common Ancestors (MCAs / lowest common ancestors) of `c1` and `c2`:
     /// common ancestors `a` such that no other common ancestor `a'` has `a` as a strict ancestor.
-    /// In a crisscross merge DAG, there can be 2 or more incomparable MCAs.
+    /// Exploits `INV-2` (`parent < cid`) to compute exact crisscross MCAs in a single O(C) downward pass!
     pub fn findMinimalCommonAncestors(
         self: *const RepoDb,
         allocator: Allocator,
         c1: CommitId,
         c2: CommitId,
     ) ![]CommitId {
+        if (c1 >= self.commits.items.len or c2 >= self.commits.items.len) {
+            const out = try allocator.alloc(CommitId, 1);
+            out[0] = 0;
+            return out;
+        }
         if (c1 == c2) {
             const out = try allocator.alloc(CommitId, 1);
             out[0] = c1;
             return out;
         }
 
-        var anc1 = std.AutoHashMap(CommitId, void).init(allocator);
-        defer anc1.deinit();
-        var queue: std.ArrayList(CommitId) = .empty;
-        defer queue.deinit(allocator);
+        const max_cid = @max(c1, c2);
+        const flags = try allocator.alloc(u8, max_cid + 1);
+        defer allocator.free(flags);
+        @memset(flags, 0);
 
-        try queue.append(allocator, c1);
-        while (queue.items.len > 0) {
-            const curr = queue.pop().?;
-            if (anc1.contains(curr)) continue;
-            try anc1.put(curr, {});
-            const rec = self.commits.items[curr];
-            if (rec.parent1) |p1| try queue.append(allocator, p1);
-            if (rec.parent2) |p2| try queue.append(allocator, p2);
-        }
+        flags[c1] |= 1;
+        flags[c2] |= 2;
 
-        var anc2 = std.AutoHashMap(CommitId, void).init(allocator);
-        defer anc2.deinit();
-        var common: std.ArrayList(CommitId) = .empty;
-        defer common.deinit(allocator);
-
-        queue.clearRetainingCapacity();
-        try queue.append(allocator, c2);
-        while (queue.items.len > 0) {
-            const curr = queue.pop().?;
-            if (anc2.contains(curr)) continue;
-            try anc2.put(curr, {});
-            if (anc1.contains(curr)) {
-                try common.append(allocator, curr);
-            }
-            const rec = self.commits.items[curr];
-            if (rec.parent1) |p1| try queue.append(allocator, p1);
-            if (rec.parent2) |p2| try queue.append(allocator, p2);
-        }
-
-        // Filter `common` down to minimal common ancestors (no strict descendant in `common`)
         var mcas: std.ArrayList(CommitId) = .empty;
         errdefer mcas.deinit(allocator);
-        for (common.items) |cand| {
-            var dominated = false;
-            for (common.items) |other| {
-                if (other != cand and self.isCommitAncestor(cand, other)) {
-                    dominated = true;
-                    break;
+
+        var idx: usize = max_cid + 1;
+        while (idx > 0) {
+            idx -= 1;
+            var f = flags[idx];
+            if (f == 0) continue;
+            if ((f & 3) == 3) {
+                if ((f & 4) == 0) {
+                    try mcas.append(allocator, @intCast(idx));
                 }
+                f |= 4;
             }
-            if (!dominated) {
-                try mcas.append(allocator, cand);
-            }
+            const rec = self.commits.items[idx];
+            if (rec.parent1) |p1| flags[p1] |= f;
+            if (rec.parent2) |p2| flags[p2] |= f;
         }
+
         if (mcas.items.len == 0) {
             try mcas.append(allocator, 0);
         }
-        std.mem.sort(CommitId, mcas.items, {}, std.sort.asc(CommitId));
+        std.mem.reverse(CommitId, mcas.items);
         return mcas.toOwnedSlice(allocator);
     }
 
@@ -2060,12 +2841,17 @@ pub const RepoDb = struct {
             }
         }
 
+        const used_ours = try self.allocator.alloc(bool, added_in_ours.items.len);
+        defer self.allocator.free(used_ours);
+        @memset(used_ours, false);
+
         // Case 1: `ours` deleted `old_path` and added a similar `new_path`; `theirs` edited `old_path`
         for (del_in_ours.items) |dm| {
             const bytes_a_slice = self.getBlob(dm.hash_a) orelse continue;
             const bytes_a = try self.allocator.dupe(u8, bytes_a_slice);
             defer self.allocator.free(bytes_a);
-            for (added_in_ours.items) |ours_cand| {
+            for (added_in_ours.items, 0..) |ours_cand, o_idx| {
+                if (used_ours[o_idx]) continue;
                 const hash_b = ours_cand.sum.getCleanHash() orelse continue;
                 const bytes_b = self.getBlob(hash_b) orelse continue;
 
@@ -2088,17 +2874,23 @@ pub const RepoDb = struct {
                     const renamed_sum = try PathSum.threeWayMerge(self.allocator, sum_a, sum_b, sum_c);
                     try merged.setPathSumWithModeOwned(self.allocator, ours_cand.path, renamed_sum, ours_cand.mode);
                     merged.removePath(self.allocator, dm.old_path);
+                    used_ours[o_idx] = true;
                     break;
                 }
             }
         }
+
+        const used_theirs = try self.allocator.alloc(bool, added_in_theirs.items.len);
+        defer self.allocator.free(used_theirs);
+        @memset(used_theirs, false);
 
         // Case 2: `theirs` deleted `old_path` and added a similar `new_path`; `ours` edited `old_path`
         for (del_in_theirs.items) |dm| {
             const bytes_a_slice = self.getBlob(dm.hash_a) orelse continue;
             const bytes_a = try self.allocator.dupe(u8, bytes_a_slice);
             defer self.allocator.free(bytes_a);
-            for (added_in_theirs.items) |theirs_cand| {
+            for (added_in_theirs.items, 0..) |theirs_cand, t_idx| {
+                if (used_theirs[t_idx]) continue;
                 const hash_c = theirs_cand.sum.getCleanHash() orelse continue;
                 const bytes_c = self.getBlob(hash_c) orelse continue;
 
@@ -2121,6 +2913,7 @@ pub const RepoDb = struct {
                     const renamed_sum = try PathSum.threeWayMerge(self.allocator, sum_a, sum_b, sum_c);
                     try merged.setPathSumWithModeOwned(self.allocator, theirs_cand.path, renamed_sum, theirs_cand.mode);
                     merged.removePath(self.allocator, dm.old_path);
+                    used_theirs[t_idx] = true;
                     break;
                 }
             }
@@ -2319,6 +3112,9 @@ pub const RepoDb = struct {
         self.branches.items[br_id].head_commit = new_head_cid;
         for (self.worktrees.items, 0..) |*wt, idx| {
             wt.working_tree_id = new_wt_trees[idx];
+            if (wt.branch_id == br_id) {
+                wt.is_dirty = (wt.working_tree_id != new_head_tid);
+            }
         }
         for (self.drafts.items, 0..) |*d, idx| {
             d.tree_id = new_draft_trees[idx];
@@ -2425,21 +3221,32 @@ pub const RepoDb = struct {
         path: []const u8,
         resolved_bytes: []const u8,
     ) !void {
-        const clean_hash = try self.putBlob(resolved_bytes);
+        const norm_path = try tree_sum.validateAndNormalizePath(self.allocator, path);
+        defer self.allocator.free(norm_path);
         const cur_tid = self.worktrees.items[wt_id].working_tree_id;
+        const cur_tree = try self.getTree(cur_tid);
+        const old_mode = cur_tree.getPathMode(norm_path) orelse .regular;
+        const prev_hash_opt: ?ArtifactHash = if (cur_tree.getPathSum(norm_path)) |ps| blk_ph: {
+            for (ps.terms.items) |t| {
+                if (!tree_sum.hashEql(t.hash, ABSENT_HASH)) break :blk_ph t.hash;
+            }
+            break :blk_ph null;
+        } else null;
+        const clean_hash = try self.putBlobWithBaseHint(resolved_bytes, prev_hash_opt);
         var manifest = try (try self.getTree(cur_tid)).clone(self.allocator);
         var manifest_owned = true;
         errdefer if (manifest_owned) manifest.deinit(self.allocator);
 
-        try manifest.setCleanFile(self.allocator, path, clean_hash);
+        try manifest.setCleanFileWithMode(self.allocator, norm_path, clean_hash, old_mode);
         manifest_owned = false;
-        const new_tid = try self.internTreeOwned(manifest);
+        const new_tid = try self.internTreeWithBaseHint(manifest, cur_tid);
 
         try self.recordOplog("resolve");
         self.clearRedoStack();
         const wt = &self.worktrees.items[wt_id];
+        const head_tid = self.commits.items[self.branches.items[wt.branch_id].head_commit].root_tree_id;
         wt.working_tree_id = new_tid;
-        wt.is_dirty = true;
+        wt.is_dirty = (new_tid != head_tid);
     }
 
     /// Attach a new isolated worktree to the single-file repository database.
@@ -2482,24 +3289,29 @@ pub const RepoDb = struct {
     pub fn closeWorktree(self: *RepoDb, wt_id: WorktreeId) !void {
         try self.drafts.ensureUnusedCapacity(self.allocator, 1);
         try self.recordOplog("worktree-close");
-        self.clearRedoStack();
+        errdefer self.abortLastOplog();
         const wt = self.worktrees.items[wt_id];
         if (wt.is_dirty) {
             try self.setDraft(wt_id, wt.branch_id, wt.working_tree_id);
+        } else {
+            try self.setDraft(wt_id, wt.branch_id, null);
         }
         self.worktrees.items[wt_id].is_open = false;
+        self.clearRedoStack();
     }
 
     /// Reopen a previously closed worktree, automatically restoring its saved draft if any.
     pub fn reopenWorktree(self: *RepoDb, wt_id: WorktreeId) !void {
         try self.recordOplog("worktree-reopen");
-        self.clearRedoStack();
+        errdefer self.abortLastOplog();
         var wt = &self.worktrees.items[wt_id];
         wt.is_open = true;
         if (self.getDraft(wt_id, wt.branch_id)) |draft_tid| {
             wt.working_tree_id = draft_tid;
             wt.is_dirty = true;
         }
+        try self.ensureActiveViewTreesMaterialized();
+        self.clearRedoStack();
     }
 
     /// Find a worktree by its logical name (e.g. `"main-wt"`, `"wt1"`).
@@ -2880,6 +3692,32 @@ pub const RepoDb = struct {
         return null;
     }
 
+    /// Create or update a named tag without recording an oplog snapshot (used during bulk import).
+    pub fn putTagNoOplog(self: *RepoDb, name: []const u8, target_cid: CommitId) !void {
+        if (name.len == 0) return error.InvalidTagName;
+        if (target_cid >= self.commits.items.len) return error.InvalidCommitId;
+
+        for (self.tags.items) |*t| {
+            if (std.mem.eql(u8, t.name, name)) {
+                t.target_commit = target_cid;
+                return;
+            }
+        }
+
+        try self.tags.ensureUnusedCapacity(self.allocator, 1);
+        const name_dup = try self.allocator.dupe(u8, name);
+        self.tags.appendAssumeCapacity(.{
+            .name = name_dup,
+            .target_commit = target_cid,
+        });
+    }
+
+    /// Record a single atomic oplog checkpoint prior to a bulk import.
+    pub fn recordImportOplog(self: *RepoDb) !void {
+        try self.recordOplog("git-import");
+        self.clearRedoStack();
+    }
+
     /// Create or update a named tag pointing to `target_cid` (with atomic oplog undo/redo).
     pub fn createTag(self: *RepoDb, name: []const u8, target_cid: CommitId) !void {
         if (name.len == 0) return error.InvalidTagName;
@@ -3060,9 +3898,89 @@ pub const RepoDb = struct {
         return false;
     }
 
+    const SinglePathState = union(enum) {
+        absent,
+        conflicted,
+        clean: ArtifactHash,
+    };
+
+    fn lookupPathStateInTree(self: *const RepoDb, tid: TreeId, norm_path: []const u8) !SinglePathState {
+        if (self.runtime_cache) |rc| {
+            if (rc.blob_backing) |backing| {
+                if (!backing.is_spool) {
+                    const res = try backing.lookupPathInTree(self, tid, norm_path);
+                    return switch (res) {
+                        .absent => .absent,
+                        .conflicted => .conflicted,
+                        .clean => |h| .{ .clean = h },
+                    };
+                }
+            }
+        }
+        const tree = (try self.getTree(tid)).*;
+        const sum = tree.getPathSum(norm_path) orelse return .absent;
+        if (sum.getCleanHash()) |ch| return .{ .clean = ch };
+        if (sum.isAbsentClean()) return .absent;
+        return .conflicted;
+    }
+
+    fn treeDeltaMayTouchExactPath(self: *const RepoDb, old_tid: TreeId, new_tid: TreeId, norm_path: []const u8) bool {
+        if (old_tid == new_tid) return false;
+        if (new_tid < self.tree_deltas.items.len) {
+            if (self.tree_deltas.items[new_tid]) |td| {
+                if (td.base_tid == old_tid) {
+                    // Binary search `td.upserts`
+                    var lo: usize = 0;
+                    var hi: usize = td.upserts.len;
+                    while (lo < hi) {
+                        const mid = lo + (hi - lo) / 2;
+                        switch (std.mem.order(u8, td.upserts[mid].path, norm_path)) {
+                            .lt => lo = mid + 1,
+                            .gt => hi = mid,
+                            .eq => return true,
+                        }
+                    }
+                    lo = 0;
+                    hi = td.deletes.len;
+                    while (lo < hi) {
+                        const mid = lo + (hi - lo) / 2;
+                        switch (std.mem.order(u8, td.deletes[mid], norm_path)) {
+                            .lt => lo = mid + 1,
+                            .gt => hi = mid,
+                            .eq => return true,
+                        }
+                    }
+                    return false;
+                }
+            }
+        }
+        if (new_tid < self.tree_stored.items.len and self.tree_stored.items[new_tid].stored) {
+            if (self.tree_stored.items[new_tid].base_tid) |base| {
+                if (base == old_tid) {
+                    if (self.runtime_cache) |rc| {
+                        if (rc.blob_backing) |backing| {
+                            if (!backing.is_spool) {
+                                return backing.storedDeltaTouchesPathFilter(
+                                    self.allocator,
+                                    new_tid,
+                                    self.tree_hashes.items[new_tid],
+                                    old_tid,
+                                    norm_path,
+                                ) catch true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return true;
+    }
+
     /// Instant Pickaxe History Search (`zig-vcs search <needle>`):
     /// Scans all commits in topological order and reports every commit `(c<id>, author, message, path)`
     /// that newly introduced a line containing `needle`.
+    /// Uses 1-step delta-forest DFS blob pre-filtering + per-commit delta inspection so unchanged
+    /// blobs and unchanged tree entries are never decoded.
     pub fn searchHistory(
         self: *const RepoDb,
         allocator: Allocator,
@@ -3071,34 +3989,160 @@ pub const RepoDb = struct {
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(allocator);
 
-        for (self.commits.items, 0..) |c, cid| {
-            if (cid == 0) continue;
-            const cur_tree = (try self.getTree(c.root_tree_id)).*;
-            const parent_cid = c.parent1 orelse 0;
-            const parent_tree = (try self.getTree(self.commits.items[parent_cid].root_tree_id)).*;
+        if (self.commits.items.len <= 1) return out.toOwnedSlice(allocator);
 
-            for (cur_tree.entries.items) |entry| {
-                const cur_hash = entry.sum.getCleanHash() orelse continue;
-                const parent_hash = if (parent_tree.getPathSum(entry.path)) |ps| ps.getCleanHash() else null;
-                if (parent_hash != null and tree_sum.hashEql(cur_hash, parent_hash.?)) continue;
+        if (needle.len == 0 or self.blobs.items.len == 0) {
+            for (self.commits.items, 0..) |c, cid| {
+                if (cid == 0) continue;
+                const cur_tree = (try self.getTree(c.root_tree_id)).*;
+                const parent_cid = c.parent1 orelse 0;
+                const parent_tree = (try self.getTree(self.commits.items[parent_cid].root_tree_id)).*;
 
-                const cur_bytes = self.getBlob(cur_hash) orelse continue;
-                const parent_bytes = if (parent_hash) |ph| (self.getBlob(ph) orelse "") else "";
+                for (cur_tree.entries.items) |entry| {
+                    const cur_hash = entry.sum.getCleanHash() orelse continue;
+                    const parent_hash = if (parent_tree.getPathSum(entry.path)) |ps| ps.getCleanHash() else null;
+                    if (parent_hash != null and tree_sum.hashEql(cur_hash, parent_hash.?)) continue;
 
-                if (std.mem.indexOf(u8, cur_bytes, needle) != null and
-                    std.mem.indexOf(u8, parent_bytes, needle) == null)
+                    const cur_bytes = self.getBlob(cur_hash) orelse continue;
+                    const parent_bytes = if (parent_hash) |ph| (self.getBlob(ph) orelse "") else "";
+
+                    if (std.mem.indexOf(u8, cur_bytes, needle) != null and
+                        std.mem.indexOf(u8, parent_bytes, needle) == null)
+                    {
+                        var it = std.mem.splitScalar(u8, std.mem.trimEnd(u8, cur_bytes, "\n"), '\n');
+                        while (it.next()) |line| {
+                            if (std.mem.indexOf(u8, line, needle) != null and !containsExactLine(parent_bytes, line)) {
+                                try out.print(
+                                    allocator,
+                                    "c{d} ({s}: \"{s}\") {s}: {s}\n",
+                                    .{ c.id, c.author, c.message, entry.path, line },
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            return out.toOwnedSlice(allocator);
+        }
+
+        const sqlite_repo = @import("sqlite_repo.zig");
+        const rc = try self.ensureBlobIndexPopulated();
+
+        var blob_has_needle = try std.DynamicBitSetUnmanaged.initEmpty(allocator, self.blobs.items.len);
+        defer blob_has_needle.deinit(allocator);
+
+        const SearchBlobCtx = struct {
+            needle: []const u8,
+            bits: *std.DynamicBitSetUnmanaged,
+            any_match: bool = false,
+
+            fn visit(ctx: *@This(), b_idx: u32, bytes: []const u8) !void {
+                if (std.mem.indexOf(u8, bytes, ctx.needle) != null) {
+                    ctx.bits.set(b_idx);
+                    ctx.any_match = true;
+                }
+            }
+        };
+        var sctx = SearchBlobCtx{ .needle = needle, .bits = &blob_has_needle };
+        try sqlite_repo.scanBlobsDfs(self, allocator, false, &sctx, SearchBlobCtx.visit);
+        if (!sctx.any_match) return out.toOwnedSlice(allocator);
+
+        const backing_opt: ?*sqlite_repo.BlobBacking = if (rc.blob_backing) |b| (if (!b.is_spool) b else null) else null;
+        var scratch = std.heap.ArenaAllocator.init(allocator);
+        defer scratch.deinit();
+
+        const emitCandidate = struct {
+            fn check(
+                db: *const RepoDb,
+                alloc: Allocator,
+                cache: *RuntimeCache,
+                bits: *const std.DynamicBitSetUnmanaged,
+                c: CommitRecord,
+                parent_tid: TreeId,
+                path: []const u8,
+                cur_hash: ArtifactHash,
+                needle_str: []const u8,
+                out_buf: *std.ArrayList(u8),
+            ) !void {
+                const cur_bidx = cache.blob_index.get(cur_hash) orelse return;
+                if (!bits.isSet(cur_bidx)) return;
+
+                const parent_state = try db.lookupPathStateInTree(parent_tid, path);
+                const parent_hash: ?ArtifactHash = switch (parent_state) {
+                    .clean => |ph| ph,
+                    else => null,
+                };
+                if (parent_hash) |ph| {
+                    if (tree_sum.hashEql(cur_hash, ph)) return;
+                    if (cache.blob_index.get(ph)) |par_bidx| {
+                        if (bits.isSet(par_bidx)) return;
+                    }
+                }
+
+                const cur_bytes = db.getBlobByIndex(cur_bidx) orelse return;
+                const parent_bytes = if (parent_hash) |ph| (db.getBlob(ph) orelse "") else "";
+
+                if (std.mem.indexOf(u8, cur_bytes, needle_str) != null and
+                    std.mem.indexOf(u8, parent_bytes, needle_str) == null)
                 {
                     var it = std.mem.splitScalar(u8, std.mem.trimEnd(u8, cur_bytes, "\n"), '\n');
                     while (it.next()) |line| {
-                        if (std.mem.indexOf(u8, line, needle) != null and !containsExactLine(parent_bytes, line)) {
-                            try out.print(
-                                allocator,
+                        if (std.mem.indexOf(u8, line, needle_str) != null and !containsExactLine(parent_bytes, line)) {
+                            try out_buf.print(
+                                alloc,
                                 "c{d} ({s}: \"{s}\") {s}: {s}\n",
-                                .{ c.id, c.author, c.message, entry.path, line },
+                                .{ c.id, c.author, c.message, path, line },
                             );
                         }
                     }
                 }
+            }
+        }.check;
+
+        for (self.commits.items, 0..) |c, cid| {
+            if (cid == 0) continue;
+            const parent_cid = c.parent1 orelse 0;
+            const parent_tid = self.commits.items[parent_cid].root_tree_id;
+            const cur_tid = c.root_tree_id;
+            if (cur_tid == parent_tid) continue;
+
+            if (cur_tid < self.tree_deltas.items.len) {
+                if (self.tree_deltas.items[cur_tid]) |td| {
+                    if (td.base_tid == parent_tid) {
+                        for (td.upserts) |u| {
+                            const ch = u.sum.getCleanHash() orelse continue;
+                            try emitCandidate(self, allocator, rc, &blob_has_needle, c, parent_tid, u.path, ch, needle, &out);
+                        }
+                        continue;
+                    }
+                }
+            }
+
+            if (backing_opt) |backing| {
+                if (cur_tid < self.tree_stored.items.len and self.tree_stored.items[cur_tid].stored) {
+                    if (self.tree_stored.items[cur_tid].base_tid) |base| {
+                        if (base == parent_tid) {
+                            defer _ = scratch.reset(.{ .retain_with_limit = 64 * 1024 });
+                            const upserts = try backing.readStoredDeltaUpserts(
+                                scratch.allocator(),
+                                cur_tid,
+                                self.tree_hashes.items[cur_tid],
+                                parent_tid,
+                            );
+                            for (upserts) |u| {
+                                const ch = u.clean_hash orelse continue;
+                                try emitCandidate(self, allocator, rc, &blob_has_needle, c, parent_tid, u.path, ch, needle, &out);
+                            }
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            const cur_tree = (try self.getTree(cur_tid)).*;
+            for (cur_tree.entries.items) |entry| {
+                const ch = entry.sum.getCleanHash() orelse continue;
+                try emitCandidate(self, allocator, rc, &blob_has_needle, c, parent_tid, entry.path, ch, needle, &out);
             }
         }
 
@@ -3253,7 +4297,8 @@ pub const RepoDb = struct {
         defer allocator.free(norm_path);
 
         const target_tree = (try self.getTree(self.commits.items[commit_id].root_tree_id)).*;
-        const sum = target_tree.getPathSum(norm_path) orelse return error.FileNotFound;
+        var sum = try (target_tree.getPathSum(norm_path) orelse return error.FileNotFound).clone(allocator);
+        defer sum.deinit(allocator);
 
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(allocator);
@@ -3272,7 +4317,8 @@ pub const RepoDb = struct {
                 );
                 const blob_bytes = self.getBlob(term.hash) orelse "";
                 if (blob_bytes.len > 0) {
-                    var it = std.mem.splitScalar(u8, std.mem.trimEnd(u8, blob_bytes, "\n"), '\n');
+                    const trimmed_blob = if (blob_bytes[blob_bytes.len - 1] == '\n') blob_bytes[0 .. blob_bytes.len - 1] else blob_bytes;
+                    var it = std.mem.splitScalar(u8, trimmed_blob, '\n');
                     while (it.next()) |line| {
                         try out.print(allocator, "c{d} ({s}): {s}\n", .{ origin_cid, origin_rec.author, line });
                     }
@@ -3296,48 +4342,101 @@ pub const RepoDb = struct {
         }
         std.mem.reverse(CommitId, chain.items);
 
-        // Split current file into lines
+        // Split current file into lines (strip at most one trailing newline so blank lines at EOF are preserved)
         var cur_lines: std.ArrayList([]const u8) = .empty;
         defer cur_lines.deinit(allocator);
-        var it_cur = std.mem.splitScalar(u8, std.mem.trimEnd(u8, current_bytes, "\n"), '\n');
+        const trimmed_cur = if (current_bytes[current_bytes.len - 1] == '\n') current_bytes[0 .. current_bytes.len - 1] else current_bytes;
+        var it_cur = std.mem.splitScalar(u8, trimmed_cur, '\n');
         while (it_cur.next()) |line| {
             try cur_lines.append(allocator, line);
         }
 
-        // Pre-resolve distinct ancestor blob snapshots along `chain` once (owned copies survive cache eviction)
+        // Pre-resolve distinct `(cid, clean_hash)` transitions along `chain` without hydrating untouched trees!
         const AncSnapshot = struct {
             cid: CommitId,
-            bytes: []u8,
+            hash: ArtifactHash,
         };
-        var anc_snaps: std.ArrayList(AncSnapshot) = .empty;
-        defer {
-            for (anc_snaps.items) |snap| allocator.free(snap.bytes);
-            anc_snaps.deinit(allocator);
+        const chain_states = try allocator.alloc(SinglePathState, chain.items.len);
+        defer allocator.free(chain_states);
+
+        if (chain.items.len > 0) {
+            var k: usize = chain.items.len - 1;
+            var cur_state: SinglePathState = .{ .clean = clean_hash };
+            chain_states[k] = cur_state;
+            while (k > 0) {
+                const child_cid = chain.items[k];
+                const par_cid = chain.items[k - 1];
+                const child_tid = self.commits.items[child_cid].root_tree_id;
+                const par_tid = self.commits.items[par_cid].root_tree_id;
+                if (self.treeDeltaMayTouchExactPath(par_tid, child_tid, norm_path)) {
+                    cur_state = try self.lookupPathStateInTree(par_tid, norm_path);
+                }
+                k -= 1;
+                chain_states[k] = cur_state;
+            }
         }
+
+        var anc_snaps: std.ArrayList(AncSnapshot) = .empty;
+        defer anc_snaps.deinit(allocator);
+
         var prev_hash: ?ArtifactHash = null;
-        for (chain.items) |anc_cid| {
+        for (chain.items, chain_states) |anc_cid, st| {
             if (anc_cid == 0) continue;
-            const anc_tree = (try self.getTree(self.commits.items[anc_cid].root_tree_id)).*;
-            if (anc_tree.getPathSum(norm_path)) |anc_sum| {
-                if (anc_sum.getCleanHash()) |anc_hash| {
+            switch (st) {
+                .clean => |anc_hash| {
                     if (prev_hash != null and tree_sum.hashEql(prev_hash.?, anc_hash)) continue;
                     prev_hash = anc_hash;
-                    const anc_bytes = try allocator.dupe(u8, self.getBlob(anc_hash) orelse "");
-                    errdefer allocator.free(anc_bytes);
-                    try anc_snaps.append(allocator, .{ .cid = anc_cid, .bytes = anc_bytes });
+                    try anc_snaps.append(allocator, .{ .cid = anc_cid, .hash = anc_hash });
+                },
+                else => {},
+            }
+        }
+
+        // Index all unique lines of `cur_lines` into an intrusive linked list and stream `anc_snaps`
+        // oldest-to-newest once, removing matched lines immediately and stopping when all lines are attributed!
+        const attributed = try allocator.alloc(CommitId, cur_lines.items.len);
+        defer allocator.free(attributed);
+        @memset(attributed, commit_id);
+
+        const none_line = std.math.maxInt(u32);
+        const next_same_line = try allocator.alloc(u32, cur_lines.items.len);
+        defer allocator.free(next_same_line);
+        @memset(next_same_line, none_line);
+
+        var unattributed_map: std.StringHashMapUnmanaged(u32) = .empty;
+        defer unattributed_map.deinit(allocator);
+        try unattributed_map.ensureTotalCapacity(allocator, @intCast(cur_lines.items.len));
+
+        for (cur_lines.items, 0..) |line, line_idx| {
+            const gop = unattributed_map.getOrPutAssumeCapacity(line);
+            if (gop.found_existing) {
+                next_same_line[line_idx] = gop.value_ptr.*;
+                gop.value_ptr.* = @intCast(line_idx);
+            } else {
+                gop.value_ptr.* = @intCast(line_idx);
+            }
+        }
+
+        for (anc_snaps.items) |snap| {
+            if (unattributed_map.count() == 0) break;
+            const snap_bytes = self.getBlob(snap.hash) orelse continue;
+            if (snap_bytes.len == 0) continue;
+            const trimmed_snap = if (snap_bytes[snap_bytes.len - 1] == '\n') snap_bytes[0 .. snap_bytes.len - 1] else snap_bytes;
+            var it = std.mem.splitScalar(u8, trimmed_snap, '\n');
+            while (it.next()) |l| {
+                if (unattributed_map.fetchRemove(l)) |kv| {
+                    var idx = kv.value;
+                    while (idx != none_line) {
+                        attributed[idx] = snap.cid;
+                        idx = next_same_line[idx];
+                    }
+                    if (unattributed_map.count() == 0) break;
                 }
             }
         }
 
-        // For each line in `cur_lines`, find the earliest commit in `anc_snaps` that contains that exact line
         for (cur_lines.items, 0..) |line, line_idx| {
-            var attributed_cid: CommitId = commit_id;
-            for (anc_snaps.items) |snap| {
-                if (containsExactLine(snap.bytes, line)) {
-                    attributed_cid = snap.cid;
-                    break;
-                }
-            }
+            const attributed_cid = attributed[line_idx];
             const rec = self.commits.items[attributed_cid];
             try out.print(allocator, "c{d} ({s}) L{d}: {s}\n", .{
                 attributed_cid,
@@ -3432,7 +4531,7 @@ pub const RepoDb = struct {
 
             try out.print(allocator, "--- a/{s}\n+++ b/{s}\n", .{ path, path });
             if (old_mode != new_mode and old_sum != null and new_sum != null) {
-                try out.print(allocator, "old mode {o}\nnew mode {o}\n", .{ @intFromEnum(old_mode), @intFromEnum(new_mode) });
+                try out.print(allocator, "old mode {o}\nnew mode {o}\n", .{ @backingInt(old_mode), @backingInt(new_mode) });
             }
 
             if (new_sum != null and new_sum.?.isConflicted()) {
@@ -3522,7 +4621,7 @@ pub const RepoDb = struct {
     // 4b. Distributed Sync (`fetch`, `pull`, `push`), Branch Ops, & `mv`/`show`
     // ========================================================================
 
-    fn computeAllCommitStructuralHashes(self: *const RepoDb, allocator: Allocator) ![]ArtifactHash {
+    pub fn computeAllCommitStructuralHashes(self: *const RepoDb, allocator: Allocator) ![]ArtifactHash {
         const hashes = try allocator.alloc(ArtifactHash, self.commits.items.len);
         errdefer allocator.free(hashes);
         if (self.commits.items.len == 0) return hashes;
@@ -3536,22 +4635,7 @@ pub const RepoDb = struct {
             else
                 (try self.getTree(c.root_tree_id)).computeTreeHash();
 
-            var hasher = std.crypto.hash.Blake3.init(.{});
-            hasher.update("ZIGVCS_COMMIT_V1\n");
-            hasher.update(&p1_hash);
-            hasher.update(&p2_hash);
-            hasher.update(&tree_hash);
-
-            var len_buf: [4]u8 = undefined;
-            std.mem.writeInt(u32, &len_buf, @intCast(c.author.len), .little);
-            hasher.update(&len_buf);
-            hasher.update(c.author);
-
-            std.mem.writeInt(u32, &len_buf, @intCast(c.message.len), .little);
-            hasher.update(&len_buf);
-            hasher.update(c.message);
-
-            hasher.final(&hashes[cid]);
+            hashes[cid] = computeCommitContentHash(p1_hash, p2_hash, tree_hash, c.author, c.message);
         }
         return hashes;
     }
@@ -3569,9 +4653,9 @@ pub const RepoDb = struct {
         const remote_head_cid = remote.branches.items[remote_br_id].head_commit;
 
         // 1. Import all missing blobs (content-addressed by BLAKE3; skip already-present blobs without decoding!)
-        try self.ensureBlobIndexPopulated();
+        const blob_cache = try self.ensureBlobIndexPopulated();
         for (remote.blobs.items, 0..) |b, b_idx| {
-            if (!self.blob_index.contains(b.hash)) {
+            if (!blob_cache.blob_index.contains(b.hash)) {
                 const raw = remote.getBlobByIndex(b_idx) orelse return error.MissingArtifactBlob;
                 _ = try self.putBlob(raw);
             }
@@ -3611,14 +4695,6 @@ pub const RepoDb = struct {
         for (1..remote.commits.items.len) |rc_idx| {
             const rc_hash = remote_hashes[rc_idx];
             if (local_hash_map.get(rc_hash)) |existing_cid| {
-                if (remote.commits.items[rc_idx].timestamp_sec >= 1700010000) {
-                    if (self.commits.items[existing_cid].timestamp_sec != remote.commits.items[rc_idx].timestamp_sec) {
-                        self.commits.items[existing_cid].timestamp_sec = remote.commits.items[rc_idx].timestamp_sec;
-                    }
-                    if (self.commits.items[existing_cid].tz_offset_min != remote.commits.items[rc_idx].tz_offset_min) {
-                        self.commits.items[existing_cid].tz_offset_min = remote.commits.items[rc_idx].tz_offset_min;
-                    }
-                }
                 remote_to_local_commit[rc_idx] = existing_cid;
             } else {
                 const rc = remote.commits.items[rc_idx];
@@ -4023,11 +5099,19 @@ pub const RepoDb = struct {
             var ours_hash = two_sided.ours;
             var theirs_hash = two_sided.theirs;
 
-            const ref_cid: CommitId = if (head_rec.parent2 != null and head_rec.parent1 != null)
+            var ref_cid: CommitId = if (head_rec.parent2 != null and head_rec.parent1 != null)
                 head_rec.parent1.?
             else
                 head_cid;
-            const ref_tree = (try self.getTree(self.commits.items[ref_cid].root_tree_id)).*;
+            var ref_tree = (try self.getTree(self.commits.items[ref_cid].root_tree_id)).*;
+            if (ref_cid == head_cid and head_rec.parent1 != null) {
+                if (ref_tree.getPathSum(norm_path)) |hs| {
+                    if (hs.isConflicted()) {
+                        ref_cid = head_rec.parent1.?;
+                        ref_tree = (try self.getTree(self.commits.items[ref_cid].root_tree_id)).*;
+                    }
+                }
+            }
             const ref_hash: ArtifactHash = if (ref_tree.getPathSum(norm_path)) |s|
                 (s.getCleanHash() orelse ABSENT_HASH)
             else
@@ -4169,25 +5253,6 @@ pub const RepoDb = struct {
         try out.print(allocator, " {s} | +{d} -{d}\n", .{ path, file_added, file_deleted });
     }
 
-    fn mmapUpsertMatchesEntry(rec: []const u8, uv: UpsertView, old_entry: tree_sum.PathEntry) bool {
-        if (uv.mode != old_entry.mode or uv.num_terms != old_entry.sum.terms.items.len) return false;
-        var pos = uv.terms_pos;
-        for (old_entry.sum.terms.items) |ot| {
-            const h = readHash(rec, &pos) catch return false;
-            const c = readI32(rec, &pos) catch return false;
-            if (c != ot.coeff or !tree_sum.hashEql(h, ot.hash)) return false;
-        }
-        return true;
-    }
-
-    fn mmapUpsertCleanHash(rec: []const u8, uv: UpsertView) ?ArtifactHash {
-        if (uv.num_terms != 1) return null;
-        var pos = uv.terms_pos;
-        const h = readHash(rec, &pos) catch return null;
-        const c = readI32(rec, &pos) catch return null;
-        return if (c == 1) h else null;
-    }
-
     /// Generate a per-file and total diffstat summary (`+insertions -deletions`) between `old_tid` and `new_tid`
     /// using an $O(|\Delta|)$ delta fast path when `new_tid` is a delta over `old_tid` and $O(F)$ sorted cursor otherwise.
     pub fn formatDiffStat(
@@ -4247,110 +5312,6 @@ pub const RepoDb = struct {
                             },
                             .gt => {
                                 const dpath = td.deletes[id];
-                                id += 1;
-                                const loc = old_tree.findEntryIndex(dpath);
-                                const old_e_opt = if (loc.found) old_tree.entries.items[loc.index] else null;
-                                if (old_e_opt) |oe| {
-                                    try self.appendDiffStatFileLine(
-                                        allocator,
-                                        &out,
-                                        dpath,
-                                        oe.sum.getCleanHash(),
-                                        oe.sum.isConflicted(),
-                                        null,
-                                        false,
-                                        &files_changed,
-                                        &total_added,
-                                        &total_deleted,
-                                    );
-                                }
-                            },
-                            .eq => {
-                                iu += 1;
-                                id += 1;
-                            },
-                        }
-                    }
-                    try out.print(
-                        allocator,
-                        " {d} file(s) changed, {d} insertion(s)(+), {d} deletion(s)(-)\n",
-                        .{ files_changed, total_added, total_deleted },
-                    );
-                    return out.toOwnedSlice(allocator);
-                }
-            }
-        }
-
-        // Fast Path B: `mmap`-lazy `TREE_DELTA_FLAG` record directly on `old_tid`
-        if (self.isTreeMmapLazy(new_tid)) {
-            const mm = self.mmap_backing.?;
-            const rec = mm.payload[@intCast(mm.tree_offsets[new_tid])..@intCast(mm.tree_offsets[new_tid + 1])];
-            if (rec.len >= 12) {
-                const hw = std.mem.readInt(u32, rec[0..4], .little);
-                if ((hw & TREE_DELTA_FLAG) != 0 and (hw & (~TREE_DELTA_FLAG)) == old_tid) {
-                    var rpos: usize = 4;
-                    const num_upserts = try readU32(rec, &rpos);
-                    const num_deletes = try readU32(rec, &rpos);
-
-                    var upserts: std.ArrayList(UpsertView) = .empty;
-                    defer upserts.deinit(allocator);
-                    try upserts.ensureUnusedCapacity(allocator, num_upserts);
-                    for (0..num_upserts) |_| {
-                        const up_path = try readSliceView(rec, &rpos);
-                        const up_mode = FileMode.fromGitOctal(try readU32(rec, &rpos));
-                        const num_terms = try readU32(rec, &rpos);
-                        if (num_terms == 0 or @as(u64, num_terms) * 36 > rec.len - rpos) return error.CorruptDatabase;
-                        upserts.appendAssumeCapacity(.{
-                            .path = up_path,
-                            .mode = up_mode,
-                            .num_terms = num_terms,
-                            .terms_pos = rpos,
-                        });
-                        rpos += @as(usize, num_terms) * 36;
-                    }
-
-                    var deletes: std.ArrayList([]const u8) = .empty;
-                    defer deletes.deinit(allocator);
-                    try deletes.ensureUnusedCapacity(allocator, num_deletes);
-                    for (0..num_deletes) |_| {
-                        deletes.appendAssumeCapacity(try readSliceView(rec, &rpos));
-                    }
-
-                    const old_tree = (try self.getTree(old_tid)).*;
-                    var iu: usize = 0;
-                    var id: usize = 0;
-                    while (iu < upserts.items.len or id < deletes.items.len) {
-                        const ord: std.math.Order = if (iu < upserts.items.len and id < deletes.items.len)
-                            std.mem.order(u8, upserts.items[iu].path, deletes.items[id])
-                        else if (iu < upserts.items.len)
-                            .lt
-                        else
-                            .gt;
-
-                        switch (ord) {
-                            .lt => {
-                                const uv = upserts.items[iu];
-                                iu += 1;
-                                const loc = old_tree.findEntryIndex(uv.path);
-                                const old_e_opt = if (loc.found) old_tree.entries.items[loc.index] else null;
-                                if (old_e_opt) |oe| {
-                                    if (mmapUpsertMatchesEntry(rec, uv, oe)) continue;
-                                }
-                                try self.appendDiffStatFileLine(
-                                    allocator,
-                                    &out,
-                                    uv.path,
-                                    if (old_e_opt) |oe| oe.sum.getCleanHash() else null,
-                                    if (old_e_opt) |oe| oe.sum.isConflicted() else false,
-                                    mmapUpsertCleanHash(rec, uv),
-                                    uv.num_terms != 1,
-                                    &files_changed,
-                                    &total_added,
-                                    &total_deleted,
-                                );
-                            },
-                            .gt => {
-                                const dpath = deletes.items[id];
                                 id += 1;
                                 const loc = old_tree.findEntryIndex(dpath);
                                 const old_e_opt = if (loc.found) old_tree.entries.items[loc.index] else null;
@@ -4477,29 +5438,24 @@ pub const RepoDb = struct {
             }
         }
 
-        if (self.isTreeMmapLazy(new_tid)) {
-            const mm = self.mmap_backing.?;
-            const rec = mm.payload[@intCast(mm.tree_offsets[new_tid])..@intCast(mm.tree_offsets[new_tid + 1])];
-            if (rec.len >= 12) {
-                const hw = std.mem.readInt(u32, rec[0..4], .little);
-                if ((hw & TREE_DELTA_FLAG) != 0 and (hw & (~TREE_DELTA_FLAG)) == old_tid) {
-                    var rpos: usize = 4;
-                    const num_upserts = readU32(rec, &rpos) catch return false;
-                    const num_deletes = readU32(rec, &rpos) catch return false;
-                    for (0..num_upserts) |_| {
-                        const up_path = readSliceView(rec, &rpos) catch return false;
-                        if (pathMatchesFilter(up_path, path_filter)) return true;
-                        _ = readU32(rec, &rpos) catch return false;
-                        const num_terms = readU32(rec, &rpos) catch return false;
-                        const skip_bytes = @as(u64, num_terms) * 36;
-                        if (skip_bytes > rec.len - rpos) return false;
-                        rpos += @intCast(skip_bytes);
+        if (new_tid < self.tree_stored.items.len and self.tree_stored.items[new_tid].stored) {
+            if (self.tree_stored.items[new_tid].base_tid) |base| {
+                if (base == old_tid) {
+                    if (self.runtime_cache) |rc| {
+                        if (rc.blob_backing) |backing| {
+                            if (!backing.is_spool) {
+                                if (backing.storedDeltaTouchesPathFilter(
+                                    self.allocator,
+                                    new_tid,
+                                    self.tree_hashes.items[new_tid],
+                                    old_tid,
+                                    path_filter,
+                                )) |touched| {
+                                    return touched;
+                                } else |_| {}
+                            }
+                        }
                     }
-                    for (0..num_deletes) |_| {
-                        const del_path = readSliceView(rec, &rpos) catch return false;
-                        if (pathMatchesFilter(del_path, path_filter)) return true;
-                    }
-                    return false;
                 }
             }
         }
@@ -4619,6 +5575,7 @@ pub const RepoDb = struct {
         const br = self.branches.items[wt.branch_id];
         const work_tree = (try self.getTree(wt.working_tree_id)).*;
         const head_tree = (try self.getTree(self.commits.items[br.head_commit].root_tree_id)).*;
+        try out.ensureTotalCapacity(allocator, work_tree.entries.items.len * 80 + 256);
 
         try out.print(
             allocator,
@@ -4645,14 +5602,24 @@ pub const RepoDb = struct {
             },
         );
 
+        const head_items = head_tree.entries.items;
+        var ih: usize = 0;
         var first_f = true;
         for (work_tree.entries.items) |e| {
             if (!first_f) try out.append(allocator, ',');
             first_f = false;
 
+            while (ih < head_items.len and std.mem.order(u8, head_items[ih].path, e.path) == .lt) {
+                ih += 1;
+            }
+            const head_sum_opt: ?PathSum = if (ih < head_items.len and std.mem.eql(u8, head_items[ih].path, e.path))
+                head_items[ih].sum
+            else
+                null;
+
             const status_str: []const u8 = if (e.sum.isConflicted())
                 "conflicted"
-            else if (head_tree.getPathSum(e.path)) |hs|
+            else if (head_sum_opt) |hs|
                 (if (hs.eql(e.sum)) "clean" else "modified")
             else
                 "added";
@@ -4662,7 +5629,7 @@ pub const RepoDb = struct {
             try out.print(
                 allocator,
                 ",\"status\":\"{s}\",\"mode\":{d},\"terms\":{d}}}",
-                .{ status_str, @intFromEnum(e.mode), e.sum.terms.items.len },
+                .{ status_str, @backingInt(e.mode), e.sum.terms.items.len },
             );
         }
         try out.appendSlice(allocator, "]}}\n");
@@ -5235,6 +6202,17 @@ pub const RepoDb = struct {
         return self.diffTreesUnifiedFiltered(allocator, head_tid, draft_tid, null);
     }
 
+    pub fn createBranch(self: *RepoDb, name: []const u8, head_commit: CommitId) !BranchId {
+        if (name.len == 0) return error.InvalidBranchName;
+        if (self.findBranchByName(name) != null) return error.BranchAlreadyExists;
+        if (head_commit >= self.commits.items.len) return error.InvalidCommitId;
+        try self.recordOplog("branch-create");
+        errdefer self.abortLastOplog();
+        const bid = try self.getOrCreateBranch(name, head_commit);
+        self.clearRedoStack();
+        return bid;
+    }
+
     /// Algebraically apply a shelved draft from `src_branch_name` onto `wt_id`'s active working tree
     /// (`T_active + T_draft(b) - T_head(b)` in `Z[A_bot]`, Lean 4 Theorem 11a `draft_apply_identity_and_inverse`).
     pub fn applyBranchDraft(
@@ -5244,7 +6222,6 @@ pub const RepoDb = struct {
     ) !TreeId {
         if (wt_id >= self.worktrees.items.len) return error.InvalidWorktreeId;
         const src_br_id = self.findBranchByName(src_branch_name) orelse return error.BranchNotFound;
-
         const draft_tid = self.getDraft(wt_id, src_br_id) orelse blk: {
             for (self.drafts.items) |d| {
                 if (d.branch_id == src_br_id) break :blk d.tree_id;
@@ -5253,6 +6230,7 @@ pub const RepoDb = struct {
         };
 
         try self.recordOplog("draft-apply");
+        errdefer self.abortLastOplog();
 
         const src_head_cid = self.branches.items[src_br_id].head_commit;
         const src_head_tid = self.commits.items[src_head_cid].root_tree_id;
@@ -5264,6 +6242,7 @@ pub const RepoDb = struct {
 
         self.worktrees.items[wt_id].working_tree_id = merged_tid;
         self.worktrees.items[wt_id].is_dirty = (merged_tid != cur_head_tid);
+        self.clearRedoStack();
         return merged_tid;
     }
 
@@ -5286,7 +6265,9 @@ pub const RepoDb = struct {
         }
         const target_wt = found_wt orelse return false;
         try self.recordOplog("draft-drop");
+        errdefer self.abortLastOplog();
         try self.setDraft(target_wt, br_id, null);
+        self.clearRedoStack();
         return true;
     }
 
@@ -5341,31 +6322,98 @@ pub const RepoDb = struct {
     /// Exports any commit, branch, or tag tree directly from `.vcs/db.vcs` into a standard
     /// 512-byte blocked POSIX `ustar` archive, preserving `FileMode` (`0644`, `0755`, `0120000`
     /// symlinks) and commit timestamp deterministically.
-    pub fn exportRevisionTarBytes(
+    fn appendPaxRecord(allocator: Allocator, buf: *std.ArrayList(u8), key: []const u8, val: []const u8) !void {
+        const rest_len = 1 + key.len + 1 + val.len + 1;
+        var digits: usize = 1;
+        var threshold: usize = 10;
+        while (digits + rest_len >= threshold) {
+            digits += 1;
+            threshold *= 10;
+        }
+        const total_len = digits + rest_len;
+        try buf.print(allocator, "{d} {s}={s}\n", .{ total_len, key, val });
+    }
+
+    fn splitUstarPath(tar_path: []const u8) ?struct { prefix: []const u8, name: []const u8 } {
+        if (tar_path.len <= 99) return .{ .prefix = "", .name = tar_path };
+        if (tar_path.len > 256) return null;
+        // Find a `/` split with `1 <= prefix.len <= 155` and `1 <= name.len <= 100`
+        const min_sep = if (tar_path.len > 101) tar_path.len - 101 else 1;
+        const max_sep = @min(@as(usize, 155), tar_path.len - 2);
+        if (min_sep > max_sep) return null;
+        var sep: usize = max_sep + 1;
+        while (sep > min_sep) {
+            sep -= 1;
+            if (tar_path[sep] == '/') {
+                const p = tar_path[0..sep];
+                const n = tar_path[sep + 1 ..];
+                if (p.len >= 1 and p.len <= 155 and n.len >= 1 and n.len <= 100) {
+                    return .{ .prefix = p, .name = n };
+                }
+            }
+        }
+        return null;
+    }
+
+    fn finalizeUstarHeaderChecksum(hdr: *[512]u8, typeflag: u8, mode_octal: u32, payload_size: usize, mtime: u64) void {
+        const ustar_max: u64 = 0o77777777777;
+        const clamped_size: u64 = @min(@as(u64, payload_size), ustar_max);
+        const clamped_mtime: u64 = @min(mtime, ustar_max);
+        _ = std.fmt.bufPrint(hdr[100..107], "{o:0>7}", .{mode_octal & 0o7777777}) catch unreachable;
+        _ = std.fmt.bufPrint(hdr[108..115], "{o:0>7}", .{@as(u32, 0)}) catch unreachable;
+        _ = std.fmt.bufPrint(hdr[116..123], "{o:0>7}", .{@as(u32, 0)}) catch unreachable;
+        _ = std.fmt.bufPrint(hdr[124..135], "{o:0>11}", .{clamped_size}) catch unreachable;
+        _ = std.fmt.bufPrint(hdr[136..147], "{o:0>11}", .{clamped_mtime}) catch unreachable;
+        @memset(hdr[148..156], ' ');
+        hdr[156] = typeflag;
+        @memcpy(hdr[257..263], "ustar\x00");
+        @memcpy(hdr[263..265], "00");
+
+        var chksum: u32 = 0;
+        for (hdr.*) |b| chksum += b;
+        _ = std.fmt.bufPrint(hdr[148..154], "{o:0>6}", .{chksum}) catch unreachable;
+        hdr[154] = 0;
+        hdr[155] = ' ';
+    }
+
+    /// Stream revision `cid` directly to `writer` as a deterministic 512-byte blocked POSIX `ustar`
+    /// archive (with `prefix[155]` + PAX `'x'` extended headers for paths > 99 bytes), returning
+    /// the total byte count written without buffering the entire archive in RAM.
+    pub fn exportRevisionTarToWriter(
         self: *const RepoDb,
         allocator: Allocator,
         cid: CommitId,
         prefix_raw: []const u8,
-    ) ![]u8 {
+        writer: *std.Io.Writer,
+    ) !u64 {
         if (cid >= self.commits.items.len) return error.InvalidCommitId;
         const c = self.commits.items[cid];
         const tree = (try self.getTree(c.root_tree_id)).*;
         const mtime: u64 = if (c.timestamp_sec > 0) @intCast(c.timestamp_sec) else 1700000000;
-        const prefix = std.mem.trim(u8, prefix_raw, "/");
+        const trimmed_prefix = std.mem.trim(u8, prefix_raw, "/");
+        var norm_prefix_owned: ?[]u8 = null;
+        defer if (norm_prefix_owned) |np| allocator.free(np);
+        const prefix: []const u8 = if (trimmed_prefix.len > 0) blk_p: {
+            const np = try tree_sum.validateAndNormalizePath(allocator, trimmed_prefix);
+            norm_prefix_owned = np;
+            break :blk_p np;
+        } else "";
 
-        var out: std.ArrayList(u8) = .empty;
-        errdefer out.deinit(allocator);
+        var total_written: u64 = 0;
+        const zero_block: [512]u8 = @splat(0);
+        var full_path_buf: std.ArrayList(u8) = .empty;
+        defer full_path_buf.deinit(allocator);
+        var pax_buf: std.ArrayList(u8) = .empty;
+        defer pax_buf.deinit(allocator);
 
         for (tree.entries.items) |e| {
-            var full_path_buf: std.ArrayList(u8) = .empty;
-            defer full_path_buf.deinit(allocator);
+            full_path_buf.clearRetainingCapacity();
             if (prefix.len > 0) {
                 try full_path_buf.print(allocator, "{s}/{s}", .{ prefix, e.path });
             } else {
                 try full_path_buf.appendSlice(allocator, e.path);
             }
             const tar_path = full_path_buf.items;
-            if (tar_path.len > 99) return error.TarPathTooLong;
 
             var rendered_owned: ?[]u8 = null;
             defer if (rendered_owned) |ro| allocator.free(ro);
@@ -5381,52 +6429,87 @@ pub const RepoDb = struct {
                 break :blk r;
             };
 
-            var hdr: [512]u8 = @splat(0);
-            @memcpy(hdr[0..tar_path.len], tar_path);
+            const is_symlink = (e.mode == .symlink and e.sum.getCleanHash() != null);
+            const ustar_split = splitUstarPath(tar_path);
+            const need_pax_path = (ustar_split == null);
+            const need_pax_link = (is_symlink and content.len > 99);
 
-            const is_symlink = (e.mode == .symlink and tar_path.len <= 99 and content.len <= 99);
+            if (need_pax_path or need_pax_link) {
+                pax_buf.clearRetainingCapacity();
+                if (need_pax_path) try appendPaxRecord(allocator, &pax_buf, "path", tar_path);
+                if (need_pax_link) try appendPaxRecord(allocator, &pax_buf, "linkpath", content);
+
+                var pax_hdr: [512]u8 = @splat(0);
+                const pax_name = "PaxHeader/entry";
+                @memcpy(pax_hdr[0..pax_name.len], pax_name);
+                finalizeUstarHeaderChecksum(&pax_hdr, 'x', 0o644, pax_buf.items.len, mtime);
+                try writer.writeAll(&pax_hdr);
+                total_written += 512;
+
+                try writer.writeAll(pax_buf.items);
+                total_written += pax_buf.items.len;
+                const pax_rem = pax_buf.items.len % 512;
+                if (pax_rem != 0) {
+                    const pad = 512 - pax_rem;
+                    try writer.writeAll(zero_block[0..pad]);
+                    total_written += pad;
+                }
+            }
+
+            var hdr: [512]u8 = @splat(0);
+            if (ustar_split) |sp| {
+                @memcpy(hdr[0..sp.name.len], sp.name);
+                if (sp.prefix.len > 0) {
+                    @memcpy(hdr[345 .. 345 + sp.prefix.len], sp.prefix);
+                }
+            } else {
+                const trunc_len = @min(@as(usize, 99), tar_path.len);
+                @memcpy(hdr[0..trunc_len], tar_path[0..trunc_len]);
+            }
+
             const mode_octal: u32 = switch (e.mode) {
                 .executable => 0o755,
                 .symlink => 0o777,
                 .regular => 0o644,
             };
-            _ = std.fmt.bufPrint(hdr[100..107], "{o:0>7}", .{mode_octal}) catch unreachable;
-            _ = std.fmt.bufPrint(hdr[108..115], "{o:0>7}", .{@as(u32, 0)}) catch unreachable;
-            _ = std.fmt.bufPrint(hdr[116..123], "{o:0>7}", .{@as(u32, 0)}) catch unreachable;
-
             const payload_size: usize = if (is_symlink) 0 else content.len;
-            _ = std.fmt.bufPrint(hdr[124..135], "{o:0>11}", .{payload_size}) catch unreachable;
-            _ = std.fmt.bufPrint(hdr[136..147], "{o:0>11}", .{mtime}) catch unreachable;
-
-            // Fill checksum field `[148..156]` with spaces before summing
-            @memset(hdr[148..156], ' ');
-            hdr[156] = if (is_symlink) '2' else '0';
             if (is_symlink) {
-                @memcpy(hdr[157 .. 157 + content.len], content);
+                const link_inline_len: usize = @min(99, content.len);
+                @memcpy(hdr[157..][0..link_inline_len], content[0..link_inline_len]);
             }
-            @memcpy(hdr[257..263], "ustar\x00");
-            @memcpy(hdr[263..265], "00");
+            finalizeUstarHeaderChecksum(&hdr, if (is_symlink) '2' else '0', mode_octal, payload_size, mtime);
 
-            var chksum: u32 = 0;
-            for (hdr) |b| chksum += b;
-            _ = std.fmt.bufPrint(hdr[148..154], "{o:0>6}", .{chksum}) catch unreachable;
-            hdr[154] = 0;
-            hdr[155] = ' ';
-
-            try out.appendSlice(allocator, &hdr);
+            try writer.writeAll(&hdr);
+            total_written += 512;
             if (payload_size > 0) {
-                try out.appendSlice(allocator, content);
+                try writer.writeAll(content);
+                total_written += payload_size;
                 const rem = payload_size % 512;
                 if (rem != 0) {
                     const pad = 512 - rem;
-                    try out.appendNTimes(allocator, 0, pad);
+                    try writer.writeAll(zero_block[0..pad]);
+                    total_written += pad;
                 }
             }
         }
 
         // Standard 2x512-byte zero EOF blocks
-        try out.appendNTimes(allocator, 0, 1024);
-        return out.toOwnedSlice(allocator);
+        try writer.writeAll(&zero_block);
+        try writer.writeAll(&zero_block);
+        total_written += 1024;
+        return total_written;
+    }
+
+    pub fn exportRevisionTarBytes(
+        self: *const RepoDb,
+        allocator: Allocator,
+        cid: CommitId,
+        prefix_raw: []const u8,
+    ) ![]u8 {
+        var aw: std.Io.Writer.Allocating = .init(allocator);
+        errdefer aw.deinit();
+        _ = try self.exportRevisionTarToWriter(allocator, cid, prefix_raw, &aw.writer);
+        return aw.toOwnedSlice();
     }
 
     fn pathMatchesFilter(path: []const u8, filter_raw: []const u8) bool {
@@ -5677,36 +6760,53 @@ pub const RepoDb = struct {
     /// 3. Every commit's `root_tree_id` is in bounds and `parent1, parent2 < cid` (`INV-2` DAG acyclicity).
     /// 4. Every branch, tag, worktree, draft, and `oplog`/`redo_stack` snapshot references valid IDs (`INV-2`, `INV-6`).
     pub fn verifyIntegrity(self: *const RepoDb) !FsckReport {
-        try @constCast(self).ensureBlobIndexPopulated();
+        const rc = try self.ensureBlobIndexPopulated();
 
-        if (self.mmap_backing) |mm| {
-            const actual_v2 = tree_sum.computeBlake3(mm.payload);
-            if (!tree_sum.hashEql(mm.expected_v2_checksum, actual_v2)) return error.ChecksumMismatch;
-            var sb_h = std.crypto.hash.Blake3.init(.{});
-            sb_h.update(mm.payload);
-            sb_h.update(&mm.expected_v2_checksum);
-            var actual_sb: ArtifactHash = undefined;
-            sb_h.final(&actual_sb);
-            if (!tree_sum.hashEql(mm.sb_payload_hash, actual_sb)) return error.PayloadHashMismatch;
-        }
-
-        // 1. Verify blobs (BLAKE3 hash + storage purity INV-5)
-        for (self.blobs.items, 0..) |blob, b_idx| {
-            const bytes = if (blob.delta_base_idx == null)
-                blob.bytes
-            else
-                (self.getBlobByIndex(b_idx) orelse return error.CorruptBlobHash);
-            const computed = tree_sum.computeBlake3(bytes);
-            if (!tree_sum.hashEql(computed, blob.hash)) return error.CorruptBlobHash;
-            if (diff3.hasInternalVcsConflictMarkers(bytes)) return error.ConflictMarkersInBlobStore;
-        }
+        // 1. Verify blobs via 1-step delta-forest DFS (BLAKE3 hash + storage purity INV-5)
+        const FsckBlobVisitor = struct {
+            fn visit(_: void, _: u32, bytes: []const u8) !void {
+                if (diff3.hasInternalVcsConflictMarkers(bytes)) return error.ConflictMarkersInBlobStore;
+            }
+        };
+        try @import("sqlite_repo.zig").scanBlobsDfs(self, self.allocator, true, {}, FsckBlobVisitor.visit);
 
         // 2. Verify trees (`Z[A_bot]` coefficient conservation + blob referential integrity)
-        for (self.trees.items, 0..) |tree, t_idx| {
+        const can_evict_trees = (rc.blob_backing != null and !rc.blob_backing.?.is_spool and
+            self.tree_stored.items.len == self.trees.items.len);
+        var was_stored = if (can_evict_trees)
+            try std.DynamicBitSetUnmanaged.initEmpty(self.allocator, self.trees.items.len)
+        else
+            std.DynamicBitSetUnmanaged{};
+        defer if (can_evict_trees) was_stored.deinit(self.allocator);
+        if (can_evict_trees) {
+            for (self.tree_stored.items, 0..) |ts, idx| {
+                if (ts.stored) was_stored.set(idx);
+            }
+        }
+
+        for (0..self.trees.items.len) |t_idx| {
+            defer if (can_evict_trees and t_idx >= 128) {
+                const evict_tid = t_idx - 128;
+                if (was_stored.isSet(evict_tid) and !self.tree_stored.items[evict_tid].stored) {
+                    self.trees.items[evict_tid].deinit(self.allocator);
+                    self.trees.items[evict_tid] = .{};
+                    if (self.tree_deltas.items[evict_tid]) |*td| {
+                        td.deinit(self.allocator);
+                        self.tree_deltas.items[evict_tid] = null;
+                    }
+                    self.tree_stored.items[evict_tid].stored = true;
+                }
+            };
+            if (t_idx < self.tree_stored.items.len and self.tree_stored.items[t_idx].stored) {
+                const backing = rc.blob_backing orelse return error.CorruptDatabase;
+                try backing.hydrateTreeChain(self, @intCast(t_idx));
+            }
+            const tree = self.trees.items[t_idx];
             if (t_idx < self.tree_deltas.items.len) {
                 if (self.tree_deltas.items[t_idx]) |td| {
                     if (td.base_tid >= t_idx) return error.CorruptDatabase;
                     for (td.upserts, 0..) |entry, e_idx| {
+                        if (!tree_sum.isValidNormalizedPath(entry.path)) return error.InvalidRepoPath;
                         if (e_idx > 0) {
                             if (std.mem.order(u8, td.upserts[e_idx - 1].path, entry.path) != .lt) {
                                 return error.UnsortedTreeEntries;
@@ -5716,28 +6816,32 @@ pub const RepoDb = struct {
                         for (entry.sum.terms.items) |term| {
                             if (term.coeff == 0) return error.ZeroCoefficientInPathSum;
                             if (!tree_sum.hashEql(term.hash, ABSENT_HASH)) {
-                                if (!self.blob_index.contains(term.hash)) return error.DanglingBlobHashInTree;
+                                if (!rc.blob_index.contains(term.hash)) return error.DanglingBlobHashInTree;
                             }
                         }
                         if (entry.sum.sumCoefficients() != 1) return error.InvalidPathSumCoefficientConservation;
                     }
                     for (td.deletes, 0..) |del_path, d_idx| {
+                        if (!tree_sum.isValidNormalizedPath(del_path)) return error.InvalidRepoPath;
                         if (d_idx > 0) {
                             if (std.mem.order(u8, td.deletes[d_idx - 1], del_path) != .lt) {
                                 return error.UnsortedTreeEntries;
                             }
                         }
                     }
+                    if (t_idx < self.tree_hashes.items.len) {
+                        const full_tree = try self.getTree(@intCast(t_idx));
+                        if (!tree_sum.hashEql(full_tree.computeTreeHash(), self.tree_hashes.items[t_idx])) {
+                            return error.CorruptDatabase;
+                        }
+                        if (full_tree.hasConflicts() != td.has_conflicts) return error.CorruptDatabase;
+                    }
                     continue;
                 }
             }
-            if (self.isTreeMmapLazy(@intCast(t_idx))) {
-                const mm = self.mmap_backing.?;
-                const rec = mm.payload[@intCast(mm.tree_offsets[t_idx])..@intCast(mm.tree_offsets[t_idx + 1])];
-                try self.verifySerializedTreeRecord(rec, t_idx);
-                continue;
-            }
+
             for (tree.entries.items, 0..) |entry, e_idx| {
+                if (!tree_sum.isValidNormalizedPath(entry.path)) return error.InvalidRepoPath;
                 if (e_idx > 0) {
                     const prev_path = tree.entries.items[e_idx - 1].path;
                     if (std.mem.order(u8, prev_path, entry.path) != .lt) {
@@ -5748,10 +6852,14 @@ pub const RepoDb = struct {
                 for (entry.sum.terms.items) |term| {
                     if (term.coeff == 0) return error.ZeroCoefficientInPathSum;
                     if (!tree_sum.hashEql(term.hash, ABSENT_HASH)) {
-                        if (!self.blob_index.contains(term.hash)) return error.DanglingBlobHashInTree;
+                        if (!rc.blob_index.contains(term.hash)) return error.DanglingBlobHashInTree;
                     }
                 }
                 if (entry.sum.sumCoefficients() != 1) return error.InvalidPathSumCoefficientConservation;
+            }
+            if (t_idx < self.tree_hashes.items.len) {
+                const computed_th = tree.computeTreeHash();
+                if (!tree_sum.hashEql(computed_th, self.tree_hashes.items[t_idx])) return error.CorruptDatabase;
             }
         }
 
@@ -5794,21 +6902,25 @@ pub const RepoDb = struct {
             if (d.tree_id >= self.trees.items.len) return error.DanglingTreeInDraft;
         }
 
-        for (self.oplog.items) |op| {
-            for (op.branches.items) |b| {
-                if (b.head_commit >= self.commits.items.len) return error.DanglingCommitInOplog;
-            }
-            for (op.worktrees.items) |wt| {
-                if (wt.branch_id >= op.branches.items.len) return error.DanglingBranchInOplog;
-                if (wt.working_tree_id >= self.trees.items.len) return error.DanglingTreeInOplog;
-            }
-            for (op.drafts.items) |d| {
-                if (d.worktree_id >= op.worktrees.items.len) return error.DanglingWorktreeInOplog;
-                if (d.branch_id >= op.branches.items.len) return error.DanglingBranchInOplog;
-                if (d.tree_id >= self.trees.items.len) return error.DanglingTreeInOplog;
-            }
-            for (op.tags.items) |t| {
-                if (t.target_commit >= self.commits.items.len) return error.DanglingCommitInOplog;
+        for ([_][]const OplogEntry{ self.oplog.items, self.redo_stack.items }) |log_slice| {
+            for (log_slice) |op| {
+                if (op.branches.items.len == 0) return error.EmptyBranchTable;
+                for (op.branches.items, 0..) |b, b_idx| {
+                    if (b.id != b_idx or b.head_commit >= self.commits.items.len) return error.DanglingCommitInOplog;
+                }
+                for (op.worktrees.items, 0..) |wt, w_idx| {
+                    if (wt.id != w_idx) return error.CorruptWorktreeId;
+                    if (wt.branch_id >= op.branches.items.len) return error.DanglingBranchInOplog;
+                    if (wt.working_tree_id >= self.trees.items.len) return error.DanglingTreeInOplog;
+                }
+                for (op.drafts.items) |d| {
+                    if (d.worktree_id >= op.worktrees.items.len) return error.DanglingWorktreeInOplog;
+                    if (d.branch_id >= op.branches.items.len) return error.DanglingBranchInOplog;
+                    if (d.tree_id >= self.trees.items.len) return error.DanglingTreeInOplog;
+                }
+                for (op.tags.items) |t| {
+                    if (t.target_commit >= self.commits.items.len) return error.DanglingCommitInOplog;
+                }
             }
         }
 
@@ -5822,168 +6934,13 @@ pub const RepoDb = struct {
         };
     }
 
-    fn verifySerializedTreeEntry(self: *const RepoDb, rec: []const u8, pos: *usize, prev_path: *?[]const u8) !void {
-        const path = try readSliceView(rec, pos);
-        if (!tree_sum.isValidNormalizedPath(path)) return error.CorruptDatabase;
-        if (prev_path.*) |pp| {
-            if (std.mem.order(u8, pp, path) != .lt) return error.UnsortedTreeEntries;
-        }
-        prev_path.* = path;
-        _ = FileMode.fromGitOctal(try readU32(rec, pos));
-        const num_terms = try readU32(rec, pos);
-        if (num_terms == 0) return error.EmptyPathSum;
-        if (@as(u64, num_terms) * 36 > rec.len - pos.*) return error.CorruptDatabase;
-        var coeff_sum: i64 = 0;
-        for (0..num_terms) |_| {
-            const thash = try readHash(rec, pos);
-            const coeff = try readI32(rec, pos);
-            if (coeff == 0) return error.ZeroCoefficientInPathSum;
-            if (@abs(coeff) > 1000) return error.CorruptDatabase;
-            coeff_sum += coeff;
-            if (!tree_sum.hashEql(thash, ABSENT_HASH)) {
-                if (!self.blob_index.contains(thash)) return error.DanglingBlobHashInTree;
-            }
-        }
-        if (coeff_sum != 1) return error.InvalidPathSumCoefficientConservation;
-    }
-
-    fn verifySerializedTreeRecord(self: *const RepoDb, rec: []const u8, t_idx: usize) !void {
-        var rpos: usize = 0;
-        const hw = try readU32(rec, &rpos);
-        if ((hw & TREE_DELTA_FLAG) != 0) {
-            const base_tid = hw & (~TREE_DELTA_FLAG);
-            if (base_tid >= t_idx) return error.CorruptDatabase;
-            const num_upserts = try readU32(rec, &rpos);
-            const num_deletes = try readU32(rec, &rpos);
-            var prev_up: ?[]const u8 = null;
-            for (0..num_upserts) |_| {
-                try self.verifySerializedTreeEntry(rec, &rpos, &prev_up);
-            }
-            var prev_del: ?[]const u8 = null;
-            for (0..num_deletes) |_| {
-                const del_path = try readSliceView(rec, &rpos);
-                if (!tree_sum.isValidNormalizedPath(del_path)) return error.CorruptDatabase;
-                if (prev_del) |pd| {
-                    if (std.mem.order(u8, pd, del_path) != .lt) return error.UnsortedTreeEntries;
-                }
-                prev_del = del_path;
-            }
-        } else {
-            var prev_path: ?[]const u8 = null;
-            for (0..hw) |_| {
-                try self.verifySerializedTreeEntry(rec, &rpos, &prev_path);
-            }
-        }
-        if (rpos != rec.len) return error.CorruptDatabase;
-    }
-
     // ========================================================================
-    // 5. Single-File Binary Serialization (`ZIGVCS01`/`ZIGVCS02` + `PagedFile`)
+    // 5. Portable snapshot serialization (ZIGVCS02; distinct from SQLite pages)
     // ========================================================================
 
+    /// Portable current-format snapshot used for backups and transaction candidates.
     pub fn serializeToBytes(self: *const RepoDb, allocator: Allocator) ![]u8 {
-        var out: std.ArrayList(u8) = .empty;
-        errdefer out.deinit(allocator);
-
-        // 1. Magic Header
-        try out.appendSlice(allocator, MAGIC_HEADER);
-
-        // 2. Blobs
-        try writeU32(allocator, &out, @intCast(self.blobs.items.len));
-        for (self.blobs.items, 0..) |b, b_idx| {
-            try out.appendSlice(allocator, &b.hash);
-            const blob_bytes = self.getBlobByIndex(b_idx) orelse return error.CorruptDatabase;
-            try writeSlice(allocator, &out, blob_bytes);
-        }
-
-        // 3. Trees
-        try writeU32(allocator, &out, @intCast(self.trees.items.len));
-        for (0..self.trees.items.len) |t_idx| {
-            const t = try self.getTree(@intCast(t_idx));
-            try writeU32(allocator, &out, @intCast(t.entries.items.len));
-            for (t.entries.items) |e| {
-                try writeSlice(allocator, &out, e.path);
-                try writeU32(allocator, &out, @intCast(e.sum.terms.items.len));
-                for (e.sum.terms.items) |term| {
-                    try out.appendSlice(allocator, &term.hash);
-                    try writeI32(allocator, &out, term.coeff);
-                }
-            }
-        }
-
-        // 4. Commits
-        try writeU32(allocator, &out, @intCast(self.commits.items.len));
-        for (self.commits.items) |c| {
-            try writeU32(allocator, &out, c.id);
-            try writeOptU32(allocator, &out, c.parent1);
-            try writeOptU32(allocator, &out, c.parent2);
-            try writeU32(allocator, &out, c.root_tree_id);
-            try writeSlice(allocator, &out, c.author);
-            try writeSlice(allocator, &out, c.message);
-        }
-
-        // 5. Current Mutable View (`branches`, `worktrees`, `drafts`)
-        try writeMutableView(allocator, &out, self.branches.items, self.worktrees.items, self.drafts.items);
-
-        // 6. Oplog
-        try writeU32(allocator, &out, @intCast(self.oplog.items.len));
-        for (self.oplog.items) |op| {
-            try writeSlice(allocator, &out, op.command_desc);
-            try writeMutableView(allocator, &out, op.branches.items, op.worktrees.items, op.drafts.items);
-        }
-
-        // 7. Stat Cache
-        try writeU32(allocator, &out, @intCast(self.stat_cache.items.len));
-        for (self.stat_cache.items) |sc| {
-            try writeU32(allocator, &out, sc.worktree_id);
-            try writeSlice(allocator, &out, sc.path);
-            try writeI64(allocator, &out, sc.mtime_ns);
-            try writeU64(allocator, &out, sc.size_bytes);
-            try out.appendSlice(allocator, &sc.hash);
-            try out.append(allocator, if (sc.verified_stable) 1 else 0);
-        }
-
-        // 7b. Tags & Oplog Tags
-        try writeTagsList(allocator, &out, self.tags.items);
-        for (self.oplog.items) |op| {
-            try writeTagsList(allocator, &out, op.tags.items);
-        }
-
-        // 7c. Commit Timestamps
-        try writeU32(allocator, &out, @intCast(self.commits.items.len));
-        for (self.commits.items) |c| {
-            try writeI64(allocator, &out, c.timestamp_sec);
-        }
-
-        // 7d. Remotes & Oplog Remotes
-        try writeRemotesList(allocator, &out, self.remotes.items);
-        for (self.oplog.items) |op| {
-            try writeRemotesList(allocator, &out, op.remotes.items);
-        }
-
-        // 7e. Redo Stack
-        try writeU32(allocator, &out, @intCast(self.redo_stack.items.len));
-        for (self.redo_stack.items) |op| {
-            try writeSlice(allocator, &out, op.command_desc);
-            try writeMutableView(allocator, &out, op.branches.items, op.worktrees.items, op.drafts.items);
-            try writeTagsList(allocator, &out, op.tags.items);
-            try writeRemotesList(allocator, &out, op.remotes.items);
-        }
-
-        // 7f. Config Key-Value Pairs
-        try writeRemotesList(allocator, &out, self.configs.items);
-
-        // 7g. Commit Timezone Offsets (in minutes east of UTC)
-        try writeU32(allocator, &out, @intCast(self.commits.items.len));
-        for (self.commits.items) |c| {
-            try writeI16(allocator, &out, c.tz_offset_min);
-        }
-
-        // 8. Full-file BLAKE3 checksum footer (32 bytes)
-        const checksum = tree_sum.computeBlake3(out.items);
-        try out.appendSlice(allocator, &checksum);
-
-        return out.toOwnedSlice(allocator);
+        return self.serializeToBytesCompact(allocator);
     }
 
     const CompactSink = struct {
@@ -6000,7 +6957,7 @@ pub const RepoDb = struct {
             self.bytes_written += data.len;
         }
 
-        fn writeByte(self: *CompactSink, v: u8) !void {
+        pub fn writeByte(self: *CompactSink, v: u8) !void {
             const one = [1]u8{v};
             try self.writeBytes(&one);
         }
@@ -6011,7 +6968,7 @@ pub const RepoDb = struct {
             try self.writeBytes(&buf);
         }
 
-        fn writeU32(self: *CompactSink, v: u32) !void {
+        pub fn writeU32(self: *CompactSink, v: u32) !void {
             var buf: [4]u8 = undefined;
             std.mem.writeInt(u32, &buf, v, .little);
             try self.writeBytes(&buf);
@@ -6044,14 +7001,14 @@ pub const RepoDb = struct {
             }
         }
 
-        fn writeSlice(self: *CompactSink, s: []const u8) !void {
+        pub fn writeSlice(self: *CompactSink, s: []const u8) !void {
             try self.writeU32(@intCast(s.len));
             try self.writeBytes(s);
         }
 
         fn writeTreeEntryV2(self: *CompactSink, e: tree_sum.PathEntry) !void {
             try self.writeSlice(e.path);
-            try self.writeU32(@intFromEnum(e.mode));
+            try self.writeU32(@backingInt(e.mode));
             try self.writeU32(@intCast(e.sum.terms.items.len));
             for (e.sum.terms.items) |term| {
                 try self.writeBytes(&term.hash);
@@ -6125,24 +7082,14 @@ pub const RepoDb = struct {
         @memset(encoded_blob_depth, 0);
 
         try sink.writeU32(@intCast(num_blobs));
-        var blob_loop_start: usize = 0;
-        if (self.mmap_backing) |mm| {
-            if (mm.num_blobs <= num_blobs and mm.blobs_end_offset >= MAGIC_HEADER_V2.len + 4) {
-                const raw_prefix = mm.payload[MAGIC_HEADER_V2.len + 4 .. mm.blobs_end_offset];
-                var off: usize = 0;
-                while (off < raw_prefix.len) {
-                    const chunk_len = @min(256 * 1024, raw_prefix.len - off);
-                    try sink.writeBytes(raw_prefix[off .. off + chunk_len]);
-                    off += chunk_len;
-                }
-                for (0..mm.num_blobs) |i| {
-                    encoded_blob_depth[i] = self.blobs.items[i].delta_depth;
-                }
-                blob_loop_start = mm.num_blobs;
-            }
-        }
+        const blob_loop_start: usize = 0;
+
         for (self.blobs.items[blob_loop_start..], blob_loop_start..) |b, idx| {
             try sink.writeBytes(&b.hash);
+            if (b.stored) {
+                try @import("sqlite_repo.zig").writeSnapshotStoredBlob(self.runtime_cache.?.blob_backing.?, allocator, idx, encoded_blob_depth, sink);
+                continue;
+            }
 
             if (b.delta_base_idx) |base_idx| {
                 if (base_idx < idx and encoded_blob_depth[base_idx] + 1 < 32) {
@@ -6242,22 +7189,8 @@ pub const RepoDb = struct {
         @memset(encoded_depth, 0);
 
         try sink.writeU32(@intCast(num_trees));
-        var tree_loop_start: usize = 0;
-        if (self.mmap_backing) |mm| {
-            if (mm.num_trees <= num_trees and mm.num_trees > 0) {
-                const start_t: usize = @intCast(mm.tree_offsets[0]);
-                const end_t: usize = @intCast(mm.tree_offsets[mm.num_trees]);
-                const tree_prefix = mm.payload[start_t..end_t];
-                var off: usize = 0;
-                while (off < tree_prefix.len) {
-                    const chunk_len = @min(256 * 1024, tree_prefix.len - off);
-                    try sink.writeBytes(tree_prefix[off .. off + chunk_len]);
-                    off += chunk_len;
-                }
-                @memcpy(encoded_depth[0..mm.num_trees], mm.tree_depths);
-                tree_loop_start = mm.num_trees;
-            }
-        }
+        const tree_loop_start: usize = 0;
+
         for (tree_loop_start..num_trees) |t_idx| {
             // Fast path: stream clean `CompactTreeDelta` directly in O(|Delta|) without materializing
             if (t_idx < self.tree_deltas.items.len) {
@@ -6484,75 +7417,16 @@ pub const RepoDb = struct {
         return aw.toOwnedSlice();
     }
 
-    /// Streams the compact V2 database inside a 4KB Dual-Superblock (`ZVCSPG01`) image directly
-    /// to disk without building an intermediate whole-database buffer in RAM.
-    pub fn writeCompactDbStreamingToFile(self: *const RepoDb, io: Io, path: []const u8) !void {
-        var tmp_path_buf: [4096]u8 = undefined;
-        const tmp_path = try std.fmt.bufPrint(&tmp_path_buf, "{s}.tmp", .{path});
-        errdefer Io.Dir.cwd().deleteFile(io, tmp_path) catch {};
-
-        const wbuf = try self.allocator.alloc(u8, 64 * 1024);
-        defer self.allocator.free(wbuf);
-
-        {
-            const file = try Io.Dir.cwd().createFile(io, tmp_path, .{});
-            defer file.close(io);
-
-            const zero_page: [paged_file.PAGE_SIZE]u8 = @splat(0);
-            var fw: Io.File.Writer = .init(file, io, wbuf);
-            // Reserve 2 pages (8192 bytes) for Superblock Slots 0 and 1
-            try fw.interface.writeAll(&zero_page);
-            try fw.interface.writeAll(&zero_page);
-
-            var sb_hasher = std.crypto.hash.Blake3.init(.{});
-            var sink = CompactSink{
-                .writer = &fw.interface,
-                .v2_hasher = std.crypto.hash.Blake3.init(.{}),
-                .sb_hasher = &sb_hasher,
-            };
-            try self.streamWriteCompactV2Body(self.allocator, &sink);
-
-            var v2_checksum: [32]u8 = undefined;
-            sink.v2_hasher.final(&v2_checksum);
-            try sink.writeBytes(&v2_checksum);
-
-            const payload_len = sink.bytes_written;
-            const rem = payload_len % paged_file.PAGE_SIZE;
-            if (rem != 0) {
-                try fw.interface.writeAll(zero_page[0 .. paged_file.PAGE_SIZE - rem]);
-            }
-
-            var payload_hash: ArtifactHash = undefined;
-            sb_hasher.final(&payload_hash);
-
-            const sb = paged_file.Superblock{
-                .tx_generation = 1,
-                .start_page = 2,
-                .payload_len = payload_len,
-                .payload_hash = payload_hash,
-            };
-            const sb_page = sb.encodeToPage();
-            // `tx_generation = 1` (odd) writes to Superblock Slot 1 (offset PAGE_SIZE)
-            try fw.seekTo(paged_file.PAGE_SIZE);
-            try fw.interface.writeAll(&sb_page);
-            try fw.interface.flush();
-        }
-
-        try Io.Dir.cwd().rename(tmp_path, Io.Dir.cwd(), path, io);
-    }
-
     pub fn deserializeFromBytes(allocator: Allocator, data: []const u8) !RepoDb {
-        if (data.len < MAGIC_HEADER.len + 32) return error.CorruptDatabase;
-        const is_v1 = std.mem.eql(u8, data[0..MAGIC_HEADER.len], MAGIC_HEADER);
-        const is_v2 = std.mem.eql(u8, data[0..MAGIC_HEADER_V2.len], MAGIC_HEADER_V2);
-        if (!is_v1 and !is_v2) return error.InvalidMagicHeader;
+        if (data.len < MAGIC_HEADER_V2.len + 32) return error.CorruptDatabase;
+        if (!std.mem.eql(u8, data[0..MAGIC_HEADER_V2.len], MAGIC_HEADER_V2)) return error.InvalidMagicHeader;
 
         const payload = data[0 .. data.len - 32];
         const expected_checksum = data[data.len - 32 ..][0..32].*;
         const actual_checksum = tree_sum.computeBlake3(payload);
         if (!tree_sum.hashEql(expected_checksum, actual_checksum)) return error.ChecksumMismatch;
 
-        var pos: usize = MAGIC_HEADER.len;
+        var pos: usize = MAGIC_HEADER_V2.len;
         var db = RepoDb{ .allocator = allocator };
         errdefer db.deinit();
 
@@ -6562,11 +7436,15 @@ pub const RepoDb = struct {
 
         // Blobs
         const num_blobs = try readU32(payload, &pos);
+        if (num_blobs > (payload.len - pos) / 37) return error.CorruptDatabase;
         try db.blobs.ensureUnusedCapacity(allocator, num_blobs);
-        try db.blob_index.ensureUnusedCapacity(allocator, num_blobs);
+        try rc.blob_index.ensureUnusedCapacity(allocator, num_blobs);
         for (0..num_blobs) |b_idx| {
             const hash = try readHash(payload, &pos);
-            if (is_v2) {
+            if (tree_sum.hashEql(hash, ABSENT_HASH) or rc.blob_index.contains(hash)) {
+                return error.CorruptDatabase;
+            }
+            {
                 if (payload.len - pos < 1) return error.CorruptDatabase;
                 const is_delta = payload[pos] != 0;
                 pos += 1;
@@ -6574,7 +7452,7 @@ pub const RepoDb = struct {
                     const base_idx = try readU32(payload, &pos);
                     if (base_idx >= db.blobs.items.len) return error.CorruptDatabase;
                     const delta_slice = try readSliceView(payload, &pos);
-                    if (delta_slice.len < 40 or !std.mem.eql(u8, delta_slice[0..4], delta.DELTA_MAGIC)) {
+                    if (!delta.hasValidDeltaMagic(delta_slice)) {
                         return error.CorruptDatabase;
                     }
                     const target_len = std.mem.readInt(u32, delta_slice[4..8], .little);
@@ -6604,7 +7482,9 @@ pub const RepoDb = struct {
                             delta_slice,
                         ) catch return error.CorruptDatabase;
                         errdefer allocator.free(reconstructed);
-                        if (!tree_sum.hashEql(tree_sum.computeBlake3(reconstructed), hash)) {
+                        if (!tree_sum.hashEql(tree_sum.computeBlake3(reconstructed), hash) or
+                            diff3.hasInternalVcsConflictMarkers(reconstructed))
+                        {
                             return error.CorruptDatabase;
                         }
                         db.blobs.appendAssumeCapacity(.{ .hash = hash, .bytes = reconstructed });
@@ -6612,19 +7492,29 @@ pub const RepoDb = struct {
                 } else {
                     const bytes = try readSliceAlloc(allocator, payload, &pos);
                     errdefer allocator.free(bytes);
+                    if (!tree_sum.hashEql(tree_sum.computeBlake3(bytes), hash) or
+                        diff3.hasInternalVcsConflictMarkers(bytes))
+                    {
+                        return error.CorruptDatabase;
+                    }
                     db.blobs.appendAssumeCapacity(.{ .hash = hash, .bytes = bytes });
                 }
-            } else {
-                const bytes = try readSliceAlloc(allocator, payload, &pos);
-                errdefer allocator.free(bytes);
-                db.blobs.appendAssumeCapacity(.{ .hash = hash, .bytes = bytes });
             }
-            db.blob_index.putAssumeCapacity(hash, @intCast(b_idx));
+            rc.blob_index.putAssumeCapacity(hash, @intCast(b_idx));
         }
-        db.blob_index_populated = db.blobs.items.len;
+        rc.blob_index_populated = db.blobs.items.len;
+        if (num_blobs > 64) {
+            const FsckDeltaCheck = struct {
+                fn visit(_: void, _: u32, bytes: []const u8) !void {
+                    if (diff3.hasInternalVcsConflictMarkers(bytes)) return error.CorruptDatabase;
+                }
+            };
+            try @import("sqlite_repo.zig").scanBlobsDfs(&db, allocator, true, {}, FsckDeltaCheck.visit);
+        }
 
         // Trees (tree hashes & `tree_index` are computed lazily on demand via `ensureTreeIndexPopulated`)
         const num_trees = try readU32(payload, &pos);
+        if (num_trees > (payload.len - pos) / 4) return error.CorruptDatabase;
         try db.trees.ensureUnusedCapacity(allocator, num_trees);
         try db.tree_deltas.ensureUnusedCapacity(allocator, num_trees);
         for (0..num_trees) |_| {
@@ -6632,11 +7522,14 @@ pub const RepoDb = struct {
             errdefer manifest.deinit(allocator);
             const header_word = try readU32(payload, &pos);
 
-            if (is_v2 and (header_word & TREE_DELTA_FLAG) != 0) {
+            if ((header_word & TREE_DELTA_FLAG) != 0) {
                 const base_tid = header_word & (~TREE_DELTA_FLAG);
                 if (base_tid >= db.trees.items.len) return error.CorruptDatabase;
                 const num_upserts = try readU32(payload, &pos);
                 const num_deletes = try readU32(payload, &pos);
+                if (num_upserts > (payload.len - pos) / 49 or num_deletes > (payload.len - pos) / 5) {
+                    return error.CorruptDatabase;
+                }
 
                 var upserts: std.ArrayList(UpsertView) = .empty;
                 defer upserts.deinit(allocator);
@@ -6650,16 +7543,25 @@ pub const RepoDb = struct {
                     }
                     const up_mode = FileMode.fromGitOctal(try readU32(payload, &pos));
                     const num_terms = try readU32(payload, &pos);
-                    if (num_terms == 0) return error.CorruptDatabase;
+                    if (num_terms == 0 or num_terms > (payload.len - pos) / 36) return error.CorruptDatabase;
                     if (num_terms != 1) upserts_has_conflicts = true;
                     const terms_byte_len = @as(usize, num_terms) * 36;
                     if (payload.len - pos < terms_byte_len) return error.CorruptDatabase;
                     const terms_pos = pos;
                     var coeff_sum: i64 = 0;
+                    var prev_thash: ?ArtifactHash = null;
                     for (0..num_terms) |_| {
-                        _ = try readHash(payload, &pos);
+                        const thash = try readHash(payload, &pos);
                         const coeff = try readI32(payload, &pos);
                         if (coeff == 0 or @abs(coeff) > 1000) return error.CorruptDatabase;
+                        if (prev_thash) |ph| {
+                            if (!tree_sum.hashLessThan({}, ph, thash)) return error.CorruptDatabase;
+                        }
+                        prev_thash = thash;
+                        if (num_terms == 1 and tree_sum.hashEql(thash, ABSENT_HASH)) return error.CorruptDatabase;
+                        if (!tree_sum.hashEql(thash, ABSENT_HASH) and !rc.blob_index.contains(thash)) {
+                            return error.CorruptDatabase;
+                        }
                         coeff_sum += coeff;
                     }
                     if (coeff_sum != 1) return error.CorruptDatabase;
@@ -6775,25 +7677,35 @@ pub const RepoDb = struct {
                 }
             } else {
                 const num_entries = header_word;
+                if (num_entries > (payload.len - pos) / 49) return error.CorruptDatabase;
                 try manifest.entries.ensureUnusedCapacity(allocator, num_entries);
-                for (0..num_entries) |_| {
+                for (0..num_entries) |e_idx| {
                     const path = try readSliceAlloc(allocator, payload, &pos);
                     errdefer allocator.free(path);
                     if (!tree_sum.isValidNormalizedPath(path)) return error.CorruptDatabase;
-                    const mode: FileMode = if (is_v2)
-                        FileMode.fromGitOctal(try readU32(payload, &pos))
-                    else
-                        .regular;
+                    if (e_idx > 0 and std.mem.order(u8, manifest.entries.items[e_idx - 1].path, path) != .lt) {
+                        return error.CorruptDatabase;
+                    }
+                    const mode = FileMode.fromGitOctal(try readU32(payload, &pos));
                     var sum: PathSum = .{};
                     errdefer sum.deinit(allocator);
                     const num_terms = try readU32(payload, &pos);
-                    if (num_terms == 0) return error.CorruptDatabase;
+                    if (num_terms == 0 or num_terms > (payload.len - pos) / 36) return error.CorruptDatabase;
                     try sum.terms.ensureUnusedCapacity(allocator, num_terms);
                     var coeff_sum: i64 = 0;
+                    var prev_thash: ?ArtifactHash = null;
                     for (0..num_terms) |_| {
                         const thash = try readHash(payload, &pos);
                         const coeff = try readI32(payload, &pos);
                         if (coeff == 0 or @abs(coeff) > 1000) return error.CorruptDatabase;
+                        if (prev_thash) |ph| {
+                            if (!tree_sum.hashLessThan({}, ph, thash)) return error.CorruptDatabase;
+                        }
+                        prev_thash = thash;
+                        if (num_terms == 1 and tree_sum.hashEql(thash, ABSENT_HASH)) return error.CorruptDatabase;
+                        if (!tree_sum.hashEql(thash, ABSENT_HASH) and !rc.blob_index.contains(thash)) {
+                            return error.CorruptDatabase;
+                        }
                         coeff_sum += coeff;
                         sum.terms.appendAssumeCapacity(.{ .hash = thash, .coeff = coeff });
                     }
@@ -6807,6 +7719,7 @@ pub const RepoDb = struct {
 
         // Commits
         const num_commits = try readU32(payload, &pos);
+        if (num_commits > (payload.len - pos) / 18) return error.CorruptDatabase;
         for (0..num_commits) |_| {
             const cid = try readU32(payload, &pos);
             const p1 = try readOptU32(payload, &pos);
@@ -6831,6 +7744,7 @@ pub const RepoDb = struct {
 
         // Oplog
         const num_ops = try readU32(payload, &pos);
+        if (num_ops > (payload.len - pos) / 16) return error.CorruptDatabase;
         for (0..num_ops) |_| {
             var op: OplogEntry = .{
                 .command_desc = try readSliceAlloc(allocator, payload, &pos),
@@ -6841,8 +7755,9 @@ pub const RepoDb = struct {
         }
 
         // Stat Cache
-        if (pos < payload.len) {
+        {
             const num_sc = try readU32(payload, &pos);
+            if (num_sc > (payload.len - pos) / 57) return error.CorruptDatabase;
             for (0..num_sc) |_| {
                 const wid = try readU32(payload, &pos);
                 const path = try readSliceAlloc(allocator, payload, &pos);
@@ -6864,18 +7779,18 @@ pub const RepoDb = struct {
             }
         }
 
-        // 7b. Tags & Oplog Tags (if present)
-        if (pos < payload.len) {
+        // 7b. Tags & Oplog Tags
+        {
             try readTagsList(allocator, payload, &pos, &db.tags);
             for (db.oplog.items) |*op| {
-                if (pos < payload.len) {
+                {
                     try readTagsList(allocator, payload, &pos, &op.tags);
                 }
             }
         }
 
-        // 7c. Commit Timestamps (if present)
-        if (pos < payload.len) {
+        // 7c. Commit Timestamps
+        {
             const num_ts = try readU32(payload, &pos);
             if (num_ts != db.commits.items.len) return error.CorruptDatabase;
             for (db.commits.items) |*c| {
@@ -6883,19 +7798,20 @@ pub const RepoDb = struct {
             }
         }
 
-        // 7d. Remotes & Oplog Remotes (if present)
-        if (pos < payload.len) {
+        // 7d. Remotes & Oplog Remotes
+        {
             try readRemotesList(allocator, payload, &pos, &db.remotes);
             for (db.oplog.items) |*op| {
-                if (pos < payload.len) {
+                {
                     try readRemotesList(allocator, payload, &pos, &op.remotes);
                 }
             }
         }
 
-        // 7e. Redo Stack (if present)
-        if (pos < payload.len) {
+        // 7e. Redo Stack
+        {
             const num_redo = try readU32(payload, &pos);
+            if (num_redo > (payload.len - pos) / 24) return error.CorruptDatabase;
             for (0..num_redo) |_| {
                 var op: OplogEntry = .{
                     .command_desc = try readSliceAlloc(allocator, payload, &pos),
@@ -6908,25 +7824,20 @@ pub const RepoDb = struct {
             }
         }
 
-        // 7f. Config Key-Value Pairs (if present)
-        if (pos < payload.len) {
+        // 7f. Config Key-Value Pairs
+        {
             try readRemotesList(allocator, payload, &pos, &db.configs);
         }
 
-        // 7g. Commit Timezone Offsets (if present; otherwise infer local timezone offset for non-root commits)
-        if (pos < payload.len) {
+        // 7g. Commit Timezone Offsets
+        {
             const num_tz = try readU32(payload, &pos);
             if (num_tz != db.commits.items.len) return error.CorruptDatabase;
             for (db.commits.items) |*c| {
                 c.tz_offset_min = try readI16(payload, &pos);
             }
-        } else {
-            for (db.commits.items) |*c| {
-                if (c.id > 0 and c.timestamp_sec > 0) {
-                    c.tz_offset_min = localTzOffsetMinForTimestamp(c.timestamp_sec);
-                }
-            }
         }
+        if (pos != payload.len) return error.CorruptDatabase;
 
         try db.finalizeAndValidateLoadedDb();
         return db;
@@ -6966,14 +7877,19 @@ pub const RepoDb = struct {
             if (c.id != idx or c.root_tree_id >= db.trees.items.len) return error.CorruptDatabase;
             if (c.parent1) |p1| if (p1 >= c.id) return error.CorruptDatabase;
             if (c.parent2) |p2| if (p2 >= c.id) return error.CorruptDatabase;
+            if (c.tz_offset_min < -14 * 60 or c.tz_offset_min > 14 * 60) return error.CorruptDatabase;
+            _ = std.math.add(i64, c.timestamp_sec, @as(i64, c.tz_offset_min) * 60) catch return error.CorruptDatabase;
         }
         for (db.branches.items, 0..) |b, idx| {
-            if (b.id != idx or b.head_commit >= db.commits.items.len) return error.CorruptDatabase;
+            if (b.id != idx or b.name.len == 0 or b.head_commit >= db.commits.items.len) return error.CorruptDatabase;
         }
         for (db.worktrees.items, 0..) |w, idx| {
             if (w.id != idx or w.branch_id >= db.branches.items.len or w.working_tree_id >= db.trees.items.len) {
                 return error.CorruptDatabase;
             }
+        }
+        for (db.stat_cache.items) |sc| {
+            if (sc.worktree_id >= db.worktrees.items.len or sc.path.len == 0) return error.CorruptDatabase;
         }
         for (db.drafts.items) |d| {
             if (d.worktree_id >= db.worktrees.items.len or
@@ -6988,1005 +7904,68 @@ pub const RepoDb = struct {
                 return error.CorruptDatabase;
             }
         }
+        for ([_][]const OplogEntry{ db.oplog.items, db.redo_stack.items }) |log_slice| {
+            for (log_slice) |op| {
+                if (op.branches.items.len == 0) return error.CorruptDatabase;
+                for (op.branches.items, 0..) |b, idx| {
+                    if (b.id != idx or b.name.len == 0 or b.head_commit >= db.commits.items.len) return error.CorruptDatabase;
+                }
+                for (op.worktrees.items, 0..) |w, idx| {
+                    if (w.id != idx or w.branch_id >= op.branches.items.len or w.working_tree_id >= db.trees.items.len) {
+                        return error.CorruptDatabase;
+                    }
+                }
+                for (op.drafts.items) |d| {
+                    if (d.worktree_id >= op.worktrees.items.len or
+                        d.branch_id >= op.branches.items.len or
+                        d.tree_id >= db.trees.items.len)
+                    {
+                        return error.CorruptDatabase;
+                    }
+                }
+                for (op.tags.items) |t| {
+                    if (t.name.len == 0 or t.target_commit >= db.commits.items.len) return error.CorruptDatabase;
+                }
+            }
+        }
 
         if (eager_active_trees) {
             try db.ensureActiveViewTreesMaterialized();
         }
     }
 
-    const PayloadStreamReader = struct {
-        reader: *Io.Reader,
-        remaining: usize,
-        v2_hasher: std.crypto.hash.Blake3,
-        sb_hasher: std.crypto.hash.Blake3,
-
-        fn readBytes(self: *PayloadStreamReader, dst: []u8) !void {
-            if (dst.len > self.remaining) return error.CorruptDatabase;
-            if (dst.len == 0) return;
-            self.reader.readSliceAll(dst) catch |err| switch (err) {
-                error.EndOfStream => return error.CorruptDatabase,
-                else => return err,
-            };
-            self.v2_hasher.update(dst);
-            self.sb_hasher.update(dst);
-            self.remaining -= dst.len;
-        }
-
-        fn readByte(self: *PayloadStreamReader) !u8 {
-            var buf: [1]u8 = undefined;
-            try self.readBytes(&buf);
-            return buf[0];
-        }
-
-        fn readI16(self: *PayloadStreamReader) !i16 {
-            var buf: [2]u8 = undefined;
-            try self.readBytes(&buf);
-            return std.mem.readInt(i16, &buf, .little);
-        }
-
-        fn readU32(self: *PayloadStreamReader) !u32 {
-            var buf: [4]u8 = undefined;
-            try self.readBytes(&buf);
-            return std.mem.readInt(u32, &buf, .little);
-        }
-
-        fn readI32(self: *PayloadStreamReader) !i32 {
-            var buf: [4]u8 = undefined;
-            try self.readBytes(&buf);
-            return std.mem.readInt(i32, &buf, .little);
-        }
-
-        fn readI64(self: *PayloadStreamReader) !i64 {
-            var buf: [8]u8 = undefined;
-            try self.readBytes(&buf);
-            return std.mem.readInt(i64, &buf, .little);
-        }
-
-        fn readU64(self: *PayloadStreamReader) !u64 {
-            var buf: [8]u8 = undefined;
-            try self.readBytes(&buf);
-            return std.mem.readInt(u64, &buf, .little);
-        }
-
-        fn readOptU32(self: *PayloadStreamReader) !?u32 {
-            const flag = try self.readByte();
-            if (flag == 0) return null;
-            return try self.readU32();
-        }
-
-        fn readHash(self: *PayloadStreamReader) !ArtifactHash {
-            var h: ArtifactHash = undefined;
-            try self.readBytes(&h);
-            return h;
-        }
-
-        fn readSliceAlloc(self: *PayloadStreamReader, allocator: Allocator) ![]u8 {
-            const len = try self.readU32();
-            if (len > self.remaining) return error.CorruptDatabase;
-            const out = try allocator.alloc(u8, len);
-            errdefer allocator.free(out);
-            try self.readBytes(out);
-            return out;
-        }
-
-        fn readTreeEntryV2Alloc(
-            self: *PayloadStreamReader,
-            allocator: Allocator,
-            out_has_conflicts: *bool,
-        ) !tree_sum.PathEntry {
-            const path = try self.readSliceAlloc(allocator);
-            errdefer allocator.free(path);
-            if (!tree_sum.isValidNormalizedPath(path)) return error.CorruptDatabase;
-            const mode = FileMode.fromGitOctal(try self.readU32());
-            const num_terms = try self.readU32();
-            if (num_terms == 0 or @as(u64, num_terms) * 36 > self.remaining) return error.CorruptDatabase;
-            if (num_terms != 1) out_has_conflicts.* = true;
-
-            var sum: PathSum = .{};
-            errdefer sum.deinit(allocator);
-            try sum.terms.ensureUnusedCapacity(allocator, num_terms);
-            var coeff_sum: i64 = 0;
-            for (0..num_terms) |_| {
-                const thash = try self.readHash();
-                const coeff = try self.readI32();
-                if (coeff == 0 or @abs(coeff) > 1000) return error.CorruptDatabase;
-                coeff_sum += coeff;
-                sum.terms.appendAssumeCapacity(.{ .hash = thash, .coeff = coeff });
-            }
-            if (coeff_sum != 1) return error.CorruptDatabase;
-            return .{ .path = path, .sum = sum, .mode = mode };
-        }
-
-        fn readMutableView(
-            self: *PayloadStreamReader,
-            allocator: Allocator,
-            branches: *std.ArrayList(BranchRecord),
-            worktrees: *std.ArrayList(WorktreeRecord),
-            drafts: *std.ArrayList(DraftEntry),
-        ) !void {
-            const num_branches = try self.readU32();
-            if (@as(u64, num_branches) * 12 > self.remaining) return error.CorruptDatabase;
-            for (0..num_branches) |_| {
-                const bid = try self.readU32();
-                const name = try self.readSliceAlloc(allocator);
-                errdefer allocator.free(name);
-                const head = try self.readU32();
-                try branches.append(allocator, .{ .id = bid, .name = name, .head_commit = head });
-            }
-            const num_wt = try self.readU32();
-            if (@as(u64, num_wt) * 22 > self.remaining) return error.CorruptDatabase;
-            for (0..num_wt) |_| {
-                const wid = try self.readU32();
-                const name = try self.readSliceAlloc(allocator);
-                errdefer allocator.free(name);
-                const fs_path = try self.readSliceAlloc(allocator);
-                errdefer allocator.free(fs_path);
-                const bid = try self.readU32();
-                const wtid = try self.readU32();
-                const is_dirty = (try self.readByte()) != 0;
-                const is_open = (try self.readByte()) != 0;
-                try worktrees.append(allocator, .{
-                    .id = wid,
-                    .name = name,
-                    .fs_path = fs_path,
-                    .branch_id = bid,
-                    .working_tree_id = wtid,
-                    .is_dirty = is_dirty,
-                    .is_open = is_open,
-                });
-            }
-            const num_drafts = try self.readU32();
-            if (@as(u64, num_drafts) * 12 > self.remaining) return error.CorruptDatabase;
-            for (0..num_drafts) |_| {
-                const wid = try self.readU32();
-                const bid = try self.readU32();
-                const tid = try self.readU32();
-                try drafts.append(allocator, .{ .worktree_id = wid, .branch_id = bid, .tree_id = tid });
-            }
-        }
-
-        fn readTagsList(self: *PayloadStreamReader, allocator: Allocator, tags: *std.ArrayList(TagRecord)) !void {
-            const num_tags = try self.readU32();
-            if (@as(u64, num_tags) * 8 > self.remaining) return error.CorruptDatabase;
-            for (0..num_tags) |_| {
-                const name = try self.readSliceAlloc(allocator);
-                errdefer allocator.free(name);
-                const target = try self.readU32();
-                try tags.append(allocator, .{ .name = name, .target_commit = target });
-            }
-        }
-
-        fn readRemotesList(self: *PayloadStreamReader, allocator: Allocator, remotes: *std.ArrayList(RemoteRecord)) !void {
-            const num_remotes = try self.readU32();
-            if (@as(u64, num_remotes) * 8 > self.remaining) return error.CorruptDatabase;
-            for (0..num_remotes) |_| {
-                const name = try self.readSliceAlloc(allocator);
-                errdefer allocator.free(name);
-                const path = try self.readSliceAlloc(allocator);
-                errdefer allocator.free(path);
-                try remotes.append(allocator, .{ .name = name, .path = path });
-            }
-        }
-    };
-
-    /// Streams and cryptographically verifies a V2 (`ZIGVCS02`) payload directly from an open
-    /// paged `file` inside `sb`, eliminating whole-file `readFileAlloc` RAM spikes.
-    pub fn deserializeV2FromPagedStream(
-        allocator: Allocator,
-        file: Io.File,
-        io: Io,
-        sb: paged_file.Superblock,
-        rbuf: []u8,
-    ) !RepoDb {
-        if (sb.payload_len < MAGIC_HEADER_V2.len + 32) return error.CorruptDatabase;
-        const payload_body_len = std.math.cast(usize, sb.payload_len - 32) orelse return error.CorruptDatabase;
-
-        var fr: Io.File.Reader = .init(file, io, rbuf);
-        try fr.seekTo(@as(u64, sb.start_page) * paged_file.PAGE_SIZE);
-
-        var psr = PayloadStreamReader{
-            .reader = &fr.interface,
-            .remaining = payload_body_len,
-            .v2_hasher = std.crypto.hash.Blake3.init(.{}),
-            .sb_hasher = std.crypto.hash.Blake3.init(.{}),
-        };
-
-        var magic: [MAGIC_HEADER_V2.len]u8 = undefined;
-        try psr.readBytes(&magic);
-        if (std.mem.eql(u8, &magic, MAGIC_HEADER)) return error.LegacyV1Payload;
-        if (!std.mem.eql(u8, &magic, MAGIC_HEADER_V2)) return error.InvalidMagicHeader;
-
-        var db = RepoDb{ .allocator = allocator };
-        errdefer db.deinit();
-
-        const rc = try allocator.create(RuntimeCache);
-        rc.* = .{};
-        db.runtime_cache = rc;
-
-        // 2. Blobs
-        const num_blobs = try psr.readU32();
-        if (num_blobs > psr.remaining / 37) return error.CorruptDatabase;
-        try db.blobs.ensureUnusedCapacity(allocator, num_blobs);
-        try db.blob_index.ensureUnusedCapacity(allocator, num_blobs);
-        for (0..num_blobs) |b_idx| {
-            const hash = try psr.readHash();
-            const is_delta = (try psr.readByte()) != 0;
-            if (is_delta) {
-                const base_idx = try psr.readU32();
-                if (base_idx >= db.blobs.items.len) return error.CorruptDatabase;
-                const delta_buf = try psr.readSliceAlloc(allocator);
-                var delta_owned = true;
-                errdefer if (delta_owned) allocator.free(delta_buf);
-
-                if (delta_buf.len < 40 or !std.mem.eql(u8, delta_buf[0..4], delta.DELTA_MAGIC)) {
-                    return error.CorruptDatabase;
-                }
-                const target_len = std.mem.readInt(u32, delta_buf[4..8], .little);
-                if (target_len > 64 * 1024 * 1024) return error.CorruptDatabase;
-                if (!tree_sum.hashEql(delta_buf[8..40].*, hash)) return error.CorruptDatabase;
-
-                const base_blob = db.blobs.items[base_idx];
-                if (num_blobs > 64 and
-                    base_blob.delta_depth + 1 < 32 and
-                    @as(u64, base_blob.delta_chain_bytes) + delta_buf.len <= @max(@as(u64, target_len) * 2, 4096))
-                {
-                    delta_owned = false;
-                    db.blobs.appendAssumeCapacity(.{
-                        .hash = hash,
-                        .delta_base_idx = base_idx,
-                        .delta_bytes = delta_buf,
-                        .delta_depth = base_blob.delta_depth + 1,
-                        .delta_chain_bytes = base_blob.delta_chain_bytes + @as(u32, @intCast(delta_buf.len)),
-                    });
-                    db.blobs.items[base_idx].is_anchor_base = true;
-                } else {
-                    const base_bytes = db.getBlobByIndex(base_idx) orelse return error.CorruptDatabase;
-                    const reconstructed = delta.applyDelta(
-                        allocator,
-                        base_bytes,
-                        delta_buf,
-                    ) catch return error.CorruptDatabase;
-                    allocator.free(delta_buf);
-                    delta_owned = false;
-                    errdefer allocator.free(reconstructed);
-                    if (!tree_sum.hashEql(tree_sum.computeBlake3(reconstructed), hash)) {
-                        return error.CorruptDatabase;
-                    }
-                    db.blobs.appendAssumeCapacity(.{ .hash = hash, .bytes = reconstructed });
-                }
-            } else {
-                const bytes = try psr.readSliceAlloc(allocator);
-                errdefer allocator.free(bytes);
-                db.blobs.appendAssumeCapacity(.{ .hash = hash, .bytes = bytes });
-            }
-            db.blob_index.putAssumeCapacity(hash, @intCast(b_idx));
-        }
-        db.blob_index_populated = db.blobs.items.len;
-
-        // 3. Trees
-        const num_trees = try psr.readU32();
-        if (@as(u64, num_trees) * 4 > psr.remaining) return error.CorruptDatabase;
-        try db.trees.ensureUnusedCapacity(allocator, num_trees);
-        try db.tree_deltas.ensureUnusedCapacity(allocator, num_trees);
-        for (0..num_trees) |_| {
-            const header_word = try psr.readU32();
-            if ((header_word & TREE_DELTA_FLAG) != 0) {
-                const base_tid = header_word & (~TREE_DELTA_FLAG);
-                if (base_tid >= db.trees.items.len) return error.CorruptDatabase;
-                const num_upserts = try psr.readU32();
-                const num_deletes = try psr.readU32();
-                if (@as(u64, num_upserts) * 44 > psr.remaining or @as(u64, num_deletes) * 5 > psr.remaining) {
-                    return error.CorruptDatabase;
-                }
-
-                const up_slice = try allocator.alloc(tree_sum.PathEntry, num_upserts);
-                var init_up: usize = 0;
-                var up_moved_idx: usize = 0;
-                var up_owned = true;
-                errdefer if (up_owned) {
-                    for (up_slice[up_moved_idx..init_up]) |*u| {
-                        allocator.free(u.path);
-                        u.sum.deinit(allocator);
-                    }
-                    allocator.free(up_slice);
-                };
-
-                var upserts_has_conflicts = false;
-                for (0..num_upserts) |_| {
-                    const entry = try psr.readTreeEntryV2Alloc(allocator, &upserts_has_conflicts);
-                    if (init_up > 0 and std.mem.order(u8, up_slice[init_up - 1].path, entry.path) != .lt) {
-                        var mut_e = entry;
-                        allocator.free(mut_e.path);
-                        mut_e.sum.deinit(allocator);
-                        return error.CorruptDatabase;
-                    }
-                    up_slice[init_up] = entry;
-                    init_up += 1;
-                }
-
-                const del_slice = try allocator.alloc([]u8, num_deletes);
-                var init_del: usize = 0;
-                var del_owned = true;
-                errdefer if (del_owned) {
-                    for (del_slice[0..init_del]) |d| allocator.free(d);
-                    allocator.free(del_slice);
-                };
-
-                for (0..num_deletes) |_| {
-                    const dp = try psr.readSliceAlloc(allocator);
-                    if (!tree_sum.isValidNormalizedPath(dp) or
-                        (init_del > 0 and std.mem.order(u8, del_slice[init_del - 1], dp) != .lt))
-                    {
-                        allocator.free(dp);
-                        return error.CorruptDatabase;
-                    }
-                    del_slice[init_del] = dp;
-                    init_del += 1;
-                }
-
-                const base_depth: u16 = if (db.tree_deltas.items[base_tid]) |btd| btd.depth else 0;
-                const base_has_conflicts = db.treeHasConflicts(base_tid);
-                if (num_trees > 256 and base_depth + 1 < 128 and !base_has_conflicts and !upserts_has_conflicts) {
-                    up_owned = false;
-                    del_owned = false;
-                    db.trees.appendAssumeCapacity(.{});
-                    db.tree_deltas.appendAssumeCapacity(.{
-                        .base_tid = base_tid,
-                        .depth = base_depth + 1,
-                        .has_conflicts = false,
-                        .upserts = up_slice,
-                        .deletes = del_slice,
-                    });
-                    continue;
-                }
-
-                var manifest: TreeManifest = .{};
-                errdefer manifest.deinit(allocator);
-                const base_items = (try db.getTree(base_tid)).entries.items;
-                try manifest.entries.ensureUnusedCapacity(allocator, base_items.len + up_slice.len);
-
-                var ib: usize = 0;
-                var iu: usize = 0;
-                var idel: usize = 0;
-                while (ib < base_items.len or iu < up_slice.len) {
-                    const ord: std.math.Order = if (ib < base_items.len and iu < up_slice.len)
-                        std.mem.order(u8, base_items[ib].path, up_slice[iu].path)
-                    else if (ib < base_items.len)
-                        .lt
-                    else
-                        .gt;
-
-                    switch (ord) {
-                        .lt => {
-                            const b_path = base_items[ib].path;
-                            while (idel < del_slice.len and std.mem.order(u8, del_slice[idel], b_path) == .lt) {
-                                idel += 1;
-                            }
-                            if (idel < del_slice.len and std.mem.eql(u8, del_slice[idel], b_path)) {
-                                idel += 1;
-                                ib += 1;
-                            } else {
-                                manifest.entries.appendAssumeCapacity(try clonePathEntry(allocator, base_items[ib]));
-                                ib += 1;
-                            }
-                        },
-                        .gt => {
-                            manifest.entries.appendAssumeCapacity(up_slice[iu]);
-                            iu += 1;
-                            up_moved_idx = iu;
-                        },
-                        .eq => {
-                            manifest.entries.appendAssumeCapacity(up_slice[iu]);
-                            ib += 1;
-                            iu += 1;
-                            up_moved_idx = iu;
-                        },
-                    }
-                }
-
-                up_owned = false;
-                allocator.free(up_slice);
-                del_owned = false;
-                for (del_slice) |d| allocator.free(d);
-                allocator.free(del_slice);
-
-                db.trees.appendAssumeCapacity(manifest);
-                db.tree_deltas.appendAssumeCapacity(null);
-            } else {
-                const num_entries = header_word;
-                if (@as(u64, num_entries) * 44 > psr.remaining) return error.CorruptDatabase;
-                var manifest: TreeManifest = .{};
-                errdefer manifest.deinit(allocator);
-                try manifest.entries.ensureUnusedCapacity(allocator, num_entries);
-                var unused_conf = false;
-                for (0..num_entries) |_| {
-                    manifest.entries.appendAssumeCapacity(try psr.readTreeEntryV2Alloc(allocator, &unused_conf));
-                }
-                db.trees.appendAssumeCapacity(manifest);
-                db.tree_deltas.appendAssumeCapacity(null);
-            }
-        }
-
-        // 4. Commits
-        const num_commits = try psr.readU32();
-        if (@as(u64, num_commits) * 18 > psr.remaining) return error.CorruptDatabase;
-        try db.commits.ensureUnusedCapacity(allocator, num_commits);
-        for (0..num_commits) |_| {
-            const cid = try psr.readU32();
-            const p1 = try psr.readOptU32();
-            const p2 = try psr.readOptU32();
-            const rtid = try psr.readU32();
-            const author = try psr.readSliceAlloc(allocator);
-            errdefer allocator.free(author);
-            const message = try psr.readSliceAlloc(allocator);
-            db.commits.appendAssumeCapacity(.{
-                .id = cid,
-                .parent1 = p1,
-                .parent2 = p2,
-                .root_tree_id = rtid,
-                .author = author,
-                .message = message,
-            });
-        }
-
-        // 5. Mutable View
-        try psr.readMutableView(allocator, &db.branches, &db.worktrees, &db.drafts);
-
-        // 6. Oplog
-        const num_ops = try psr.readU32();
-        if (@as(u64, num_ops) * 16 > psr.remaining) return error.CorruptDatabase;
-        for (0..num_ops) |_| {
-            var op: OplogEntry = .{
-                .command_desc = try psr.readSliceAlloc(allocator),
-            };
-            errdefer op.deinit(allocator);
-            try psr.readMutableView(allocator, &op.branches, &op.worktrees, &op.drafts);
-            try db.oplog.append(allocator, op);
-        }
-
-        // 7. Stat Cache
-        if (psr.remaining > 0) {
-            const num_sc = try psr.readU32();
-            if (@as(u64, num_sc) * 57 > psr.remaining) return error.CorruptDatabase;
-            try db.stat_cache.ensureUnusedCapacity(allocator, num_sc);
-            for (0..num_sc) |_| {
-                const wid = try psr.readU32();
-                const sc_path = try psr.readSliceAlloc(allocator);
-                errdefer allocator.free(sc_path);
-                const mtime_ns = try psr.readI64();
-                const size_bytes = try psr.readU64();
-                const hash = try psr.readHash();
-                const verified_stable = (try psr.readByte()) != 0;
-                db.stat_cache.appendAssumeCapacity(.{
-                    .worktree_id = wid,
-                    .path = sc_path,
-                    .mtime_ns = mtime_ns,
-                    .size_bytes = size_bytes,
-                    .hash = hash,
-                    .verified_stable = verified_stable,
-                });
-            }
-        }
-
-        // 7b. Tags & Oplog Tags
-        if (psr.remaining > 0) {
-            try psr.readTagsList(allocator, &db.tags);
-            for (db.oplog.items) |*op| {
-                if (psr.remaining > 0) {
-                    try psr.readTagsList(allocator, &op.tags);
-                }
-            }
-        }
-
-        // 7c. Commit Timestamps
-        if (psr.remaining > 0) {
-            const num_ts = try psr.readU32();
-            if (num_ts != db.commits.items.len) return error.CorruptDatabase;
-            for (db.commits.items) |*c| {
-                c.timestamp_sec = try psr.readI64();
-            }
-        }
-
-        // 7d. Remotes & Oplog Remotes
-        if (psr.remaining > 0) {
-            try psr.readRemotesList(allocator, &db.remotes);
-            for (db.oplog.items) |*op| {
-                if (psr.remaining > 0) {
-                    try psr.readRemotesList(allocator, &op.remotes);
-                }
-            }
-        }
-
-        // 7e. Redo Stack
-        if (psr.remaining > 0) {
-            const num_redo = try psr.readU32();
-            if (@as(u64, num_redo) * 24 > psr.remaining) return error.CorruptDatabase;
-            for (0..num_redo) |_| {
-                var op: OplogEntry = .{
-                    .command_desc = try psr.readSliceAlloc(allocator),
-                };
-                errdefer op.deinit(allocator);
-                try psr.readMutableView(allocator, &op.branches, &op.worktrees, &op.drafts);
-                try psr.readTagsList(allocator, &op.tags);
-                try psr.readRemotesList(allocator, &op.remotes);
-                try db.redo_stack.append(allocator, op);
-            }
-        }
-
-        // 7f. Config Key-Value Pairs
-        if (psr.remaining > 0) {
-            try psr.readRemotesList(allocator, &db.configs);
-        }
-
-        // 7g. Commit Timezone Offsets
-        if (psr.remaining > 0) {
-            const num_tz = try psr.readU32();
-            if (num_tz != db.commits.items.len) return error.CorruptDatabase;
-            for (db.commits.items) |*c| {
-                c.tz_offset_min = try psr.readI16();
-            }
-        } else {
-            for (db.commits.items) |*c| {
-                if (c.id > 0 and c.timestamp_sec > 0) {
-                    c.tz_offset_min = localTzOffsetMinForTimestamp(c.timestamp_sec);
-                }
-            }
-        }
-
-        if (psr.remaining != 0) return error.CorruptDatabase;
-
-        var expected_v2_checksum: [32]u8 = undefined;
-        psr.reader.readSliceAll(&expected_v2_checksum) catch |err| switch (err) {
-            error.EndOfStream => return error.CorruptDatabase,
-            else => return err,
-        };
-        psr.sb_hasher.update(&expected_v2_checksum);
-
-        var actual_v2_checksum: [32]u8 = undefined;
-        psr.v2_hasher.final(&actual_v2_checksum);
-        if (!tree_sum.hashEql(expected_v2_checksum, actual_v2_checksum)) {
-            return error.ChecksumMismatch;
-        }
-
-        var actual_payload_hash: [32]u8 = undefined;
-        psr.sb_hasher.final(&actual_payload_hash);
-        if (!tree_sum.hashEql(sb.payload_hash, actual_payload_hash)) {
-            return error.PayloadHashMismatch;
-        }
-
-        try db.finalizeAndValidateLoadedDb();
-        return db;
-    }
-
-    /// Zero-copy read-only `mmap` loader for large paged V2 (`ZIGVCS02`) databases:
-    /// - Scans blob and tree headers without touching raw blob pages or decoding cold trees.
-    /// - Borrows read-only slices for blobs, commit author/message strings, and `stat_cache` paths.
-    /// - Does NOT take ownership of `mapped` on error (sets `owns_mapped = true` only on success return).
-    pub fn deserializeV2FromMmap(
-        allocator: Allocator,
-        mapped: []align(std.heap.page_size_min) const u8,
-        sb: paged_file.Superblock,
-        eager_active_trees: bool,
-    ) !RepoDb {
-        if (sb.payload_len < MAGIC_HEADER_V2.len + 32) return error.CorruptDatabase;
-        const start_byte = std.math.cast(usize, @as(u64, sb.start_page) * paged_file.PAGE_SIZE) orelse return error.CorruptDatabase;
-        const payload_total = std.math.cast(usize, sb.payload_len) orelse return error.CorruptDatabase;
-        if (start_byte > mapped.len or payload_total > mapped.len - start_byte) return error.CorruptDatabase;
-
-        const payload_body_len = payload_total - 32;
-        const payload = mapped[start_byte .. start_byte + payload_body_len];
-        const expected_v2_checksum = mapped[start_byte + payload_body_len .. start_byte + payload_total][0..32].*;
-
-        if (std.mem.eql(u8, payload[0..MAGIC_HEADER.len], MAGIC_HEADER)) return error.LegacyV1Payload;
-        if (!std.mem.eql(u8, payload[0..MAGIC_HEADER_V2.len], MAGIC_HEADER_V2)) return error.InvalidMagicHeader;
-
-        var db = RepoDb{ .allocator = allocator };
-        errdefer db.deinit();
-
-        const rc = try allocator.create(RuntimeCache);
-        rc.* = .{};
-        db.runtime_cache = rc;
-
-        const mm = try allocator.create(MmapBacking);
-        mm.* = .{
-            .mapped = mapped,
-            .owns_mapped = false,
-            .payload = payload,
-            .expected_v2_checksum = expected_v2_checksum,
-            .sb_payload_hash = sb.payload_hash,
-            .num_blobs = 0,
-            .blobs_end_offset = 0,
-            .num_trees = 0,
-            .tree_offsets = &.{},
-            .tree_depths = &.{},
-            .tree_conflicts = &.{},
-            .tree_materialized = &.{},
-        };
-        db.mmap_backing = mm;
-
-        var pos: usize = MAGIC_HEADER_V2.len;
-
-        // 2. Blobs (zero-copy slices + structural header checks; index populated lazily on demand)
-        const num_blobs = try readU32(payload, &pos);
-        if (@as(u64, num_blobs) * 37 > payload.len - pos) return error.CorruptDatabase;
-        try db.blobs.ensureUnusedCapacity(allocator, num_blobs);
-        db.blob_index_populated = 0;
-
-        for (0..num_blobs) |_| {
-            const hash = try readHash(payload, &pos);
-            if (payload.len - pos < 1) return error.CorruptDatabase;
-            const is_delta = payload[pos] != 0;
-            pos += 1;
-            if (is_delta) {
-                const base_idx = try readU32(payload, &pos);
-                if (base_idx >= db.blobs.items.len) return error.CorruptDatabase;
-                const delta_slice = try readSliceView(payload, &pos);
-                if (delta_slice.len < 40 or !std.mem.eql(u8, delta_slice[0..4], delta.DELTA_MAGIC)) {
-                    return error.CorruptDatabase;
-                }
-                const target_len = std.mem.readInt(u32, delta_slice[4..8], .little);
-                if (target_len > 64 * 1024 * 1024) return error.CorruptDatabase;
-                if (!tree_sum.hashEql(delta_slice[8..40].*, hash)) return error.CorruptDatabase;
-
-                const base_blob = db.blobs.items[base_idx];
-                if (base_blob.delta_depth + 1 >= 40) return error.CorruptDatabase;
-                db.blobs.appendAssumeCapacity(.{
-                    .hash = hash,
-                    .delta_base_idx = base_idx,
-                    .delta_bytes = @constCast(delta_slice),
-                    .delta_depth = base_blob.delta_depth + 1,
-                    .delta_chain_bytes = base_blob.delta_chain_bytes +| @as(u32, @intCast(delta_slice.len)),
-                    .is_mmap = true,
-                });
-                db.blobs.items[base_idx].is_anchor_base = true;
-            } else {
-                const raw_slice = try readSliceView(payload, &pos);
-                db.blobs.appendAssumeCapacity(.{
-                    .hash = hash,
-                    .bytes = @constCast(raw_slice),
-                    .is_mmap = true,
-                });
-            }
-        }
-        mm.num_blobs = num_blobs;
-        mm.blobs_end_offset = pos;
-
-        // 3. Trees (record byte offsets & conflict metadata lazily without heap-decoding 40k+ trees)
-        const num_trees = try readU32(payload, &pos);
-        if (num_trees == 0 or @as(u64, num_trees) * 4 > payload.len - pos) return error.CorruptDatabase;
-        mm.num_trees = num_trees;
-        mm.tree_offsets = try allocator.alloc(u64, num_trees + 1);
-        mm.tree_depths = try allocator.alloc(u16, num_trees);
-        mm.tree_conflicts = try allocator.alloc(bool, num_trees);
-        mm.tree_materialized = try allocator.alloc(bool, num_trees);
-        @memset(mm.tree_materialized, false);
-
-        try db.trees.ensureUnusedCapacity(allocator, num_trees);
-        try db.tree_deltas.ensureUnusedCapacity(allocator, num_trees);
-
-        for (0..num_trees) |t_idx| {
-            mm.tree_offsets[t_idx] = @intCast(pos);
-            const hw = try readU32(payload, &pos);
-            if ((hw & TREE_DELTA_FLAG) != 0) {
-                const base_tid = hw & (~TREE_DELTA_FLAG);
-                if (base_tid >= t_idx) return error.CorruptDatabase;
-                const num_upserts = try readU32(payload, &pos);
-                const num_deletes = try readU32(payload, &pos);
-                if (@as(u64, num_upserts) * 44 > payload.len - pos or
-                    @as(u64, num_deletes) * 5 > payload.len - pos)
-                {
-                    return error.CorruptDatabase;
-                }
-                var up_conf = false;
-                for (0..num_upserts) |_| {
-                    if (try skipV2TreeEntryCheckConflict(payload, &pos)) up_conf = true;
-                }
-                for (0..num_deletes) |_| {
-                    const dlen = try readU32(payload, &pos);
-                    if (dlen == 0 or payload.len - pos < dlen) return error.CorruptDatabase;
-                    pos += dlen;
-                }
-                mm.tree_depths[t_idx] = mm.tree_depths[base_tid] +| 1;
-                mm.tree_conflicts[t_idx] = mm.tree_conflicts[base_tid] or up_conf;
-            } else {
-                const num_entries = hw;
-                if (@as(u64, num_entries) * 44 > payload.len - pos) return error.CorruptDatabase;
-                var full_conf = false;
-                for (0..num_entries) |_| {
-                    if (try skipV2TreeEntryCheckConflict(payload, &pos)) full_conf = true;
-                }
-                mm.tree_depths[t_idx] = 0;
-                mm.tree_conflicts[t_idx] = full_conf;
-                if (num_entries == 0) mm.tree_materialized[t_idx] = true;
-            }
-            db.trees.appendAssumeCapacity(.{});
-            db.tree_deltas.appendAssumeCapacity(null);
-        }
-        mm.tree_offsets[num_trees] = @intCast(pos);
-
-        // 4. Commits (author/message borrowed directly from `mmap`)
-        const num_commits = try readU32(payload, &pos);
-        if (@as(u64, num_commits) * 18 > payload.len - pos) return error.CorruptDatabase;
-        try db.commits.ensureUnusedCapacity(allocator, num_commits);
-        for (0..num_commits) |_| {
-            const cid = try readU32(payload, &pos);
-            const p1 = try readOptU32(payload, &pos);
-            const p2 = try readOptU32(payload, &pos);
-            const rtid = try readU32(payload, &pos);
-            const author = @constCast(try readSliceView(payload, &pos));
-            const message = @constCast(try readSliceView(payload, &pos));
-            db.commits.appendAssumeCapacity(.{
-                .id = cid,
-                .parent1 = p1,
-                .parent2 = p2,
-                .root_tree_id = rtid,
-                .author = author,
-                .message = message,
-                .is_mmap = true,
-            });
-        }
-
-        // 5. Mutable View
-        try readMutableView(allocator, payload, &pos, &db.branches, &db.worktrees, &db.drafts);
-
-        // 6. Oplog
-        const num_ops = try readU32(payload, &pos);
-        if (@as(u64, num_ops) * 16 > payload.len - pos) return error.CorruptDatabase;
-        for (0..num_ops) |_| {
-            var op: OplogEntry = .{
-                .command_desc = try readSliceAlloc(allocator, payload, &pos),
-            };
-            errdefer op.deinit(allocator);
-            try readMutableView(allocator, payload, &pos, &op.branches, &op.worktrees, &op.drafts);
-            try db.oplog.append(allocator, op);
-        }
-
-        // 7. Stat Cache (`path` borrowed directly from `mmap`)
-        if (pos < payload.len) {
-            const num_sc = try readU32(payload, &pos);
-            if (@as(u64, num_sc) * 57 > payload.len - pos) return error.CorruptDatabase;
-            try db.stat_cache.ensureUnusedCapacity(allocator, num_sc);
-            for (0..num_sc) |_| {
-                const wid = try readU32(payload, &pos);
-                const sc_path = @constCast(try readSliceView(payload, &pos));
-                const mtime_ns = try readI64(payload, &pos);
-                const size_bytes = try readU64(payload, &pos);
-                const hash = try readHash(payload, &pos);
-                if (payload.len - pos < 1) return error.CorruptDatabase;
-                const verified_stable = payload[pos] != 0;
-                pos += 1;
-                db.stat_cache.appendAssumeCapacity(.{
-                    .worktree_id = wid,
-                    .path = sc_path,
-                    .mtime_ns = mtime_ns,
-                    .size_bytes = size_bytes,
-                    .hash = hash,
-                    .verified_stable = verified_stable,
-                    .is_mmap = true,
-                });
-            }
-        }
-
-        // 7b. Tags & Oplog Tags
-        if (pos < payload.len) {
-            try readTagsList(allocator, payload, &pos, &db.tags);
-            for (db.oplog.items) |*op| {
-                if (pos < payload.len) {
-                    try readTagsList(allocator, payload, &pos, &op.tags);
-                }
-            }
-        }
-
-        // 7c. Commit Timestamps
-        if (pos < payload.len) {
-            const num_ts = try readU32(payload, &pos);
-            if (num_ts != db.commits.items.len) return error.CorruptDatabase;
-            for (db.commits.items) |*c| {
-                c.timestamp_sec = try readI64(payload, &pos);
-            }
-        }
-
-        // 7d. Remotes & Oplog Remotes
-        if (pos < payload.len) {
-            try readRemotesList(allocator, payload, &pos, &db.remotes);
-            for (db.oplog.items) |*op| {
-                if (pos < payload.len) {
-                    try readRemotesList(allocator, payload, &pos, &op.remotes);
-                }
-            }
-        }
-
-        // 7e. Redo Stack
-        if (pos < payload.len) {
-            const num_redo = try readU32(payload, &pos);
-            if (@as(u64, num_redo) * 24 > payload.len - pos) return error.CorruptDatabase;
-            for (0..num_redo) |_| {
-                var op: OplogEntry = .{
-                    .command_desc = try readSliceAlloc(allocator, payload, &pos),
-                };
-                errdefer op.deinit(allocator);
-                try readMutableView(allocator, payload, &pos, &op.branches, &op.worktrees, &op.drafts);
-                try readTagsList(allocator, payload, &pos, &op.tags);
-                try readRemotesList(allocator, payload, &pos, &op.remotes);
-                try db.redo_stack.append(allocator, op);
-            }
-        }
-
-        // 7f. Config Key-Value Pairs
-        if (pos < payload.len) {
-            try readRemotesList(allocator, payload, &pos, &db.configs);
-        }
-
-        // 7g. Commit Timezone Offsets
-        if (pos < payload.len) {
-            const num_tz = try readU32(payload, &pos);
-            if (num_tz != db.commits.items.len) return error.CorruptDatabase;
-            for (db.commits.items) |*c| {
-                c.tz_offset_min = try readI16(payload, &pos);
-            }
-        } else {
-            for (db.commits.items) |*c| {
-                if (c.id > 0 and c.timestamp_sec > 0) {
-                    c.tz_offset_min = localTzOffsetMinForTimestamp(c.timestamp_sec);
-                }
-            }
-        }
-
-        if (pos != payload.len) return error.CorruptDatabase;
-
-        try db.validateAndSortLoadedDb(eager_active_trees);
-        mm.owns_mapped = true;
-        return db;
-    }
-
     pub fn saveToFile(self: *const RepoDb, io: Io, path: []const u8) !void {
-        if (self.mmap_backing != null or self.blobs.items.len > 64 or self.trees.items.len > 64) {
-            return self.writeCompactDbStreamingToFile(io, path);
-        }
-
-        const compact_bytes = try self.serializeToBytesCompact(self.allocator);
-        defer self.allocator.free(compact_bytes);
-
-        if (compact_bytes.len > 2 * 1024 * 1024) {
-            try paged_file.writeCompactSnapshotToFile(io, path, compact_bytes, 1);
-            return;
-        }
-
-        var img: paged_file.PagedImage = paged_file.PagedImage.readFromFile(self.allocator, io, path) catch
-            try paged_file.PagedImage.init(self.allocator);
-        defer img.deinit();
-
-        _ = try img.commitSnapshot(compact_bytes);
-        try img.writeToFile(io, path);
+        return @import("sqlite_repo.zig").save(self, io, path);
     }
 
     pub fn loadFromFile(allocator: Allocator, io: Io, path: []const u8) !RepoDb {
-        return loadFromFileInternal(allocator, io, path, true);
+        const file = try Io.Dir.cwd().openFile(io, path, .{});
+        file.close(io);
+        return @import("sqlite_repo.zig").load(allocator, path, true);
     }
 
-    /// Open a repository without eagerly materializing active branch trees.
-    /// Ideal for read-only history & inspection commands (`log`, `branch`, `tag`, `show`, `fsck`).
     pub fn loadFromFileLazy(allocator: Allocator, io: Io, path: []const u8) !RepoDb {
-        return loadFromFileInternal(allocator, io, path, false);
+        const file = try Io.Dir.cwd().openFile(io, path, .{});
+        file.close(io);
+        return @import("sqlite_repo.zig").load(allocator, path, false);
     }
 
-    fn loadFromFileInternal(
-        allocator: Allocator,
-        io: Io,
-        path: []const u8,
-        eager_active_trees: bool,
-    ) !RepoDb {
-        {
-            const file = try Io.Dir.cwd().openFile(io, path, .{});
-            defer file.close(io);
+    pub fn inheritSqliteOrigin(self: *RepoDb, source: *const RepoDb) void {
+        if (self.runtime_cache) |cache| cache.sqlite_origin = if (source.runtime_cache) |old| old.sqlite_origin else null;
+    }
 
-            const st = try file.stat(io);
-            if (st.size > 2 * 1024 * 1024 and
-                st.size >= 2 * paged_file.PAGE_SIZE and
-                st.size % paged_file.PAGE_SIZE == 0)
-            {
-                var hdr: [2 * paged_file.PAGE_SIZE]u8 = undefined;
-                var hfr_buf: [4096]u8 = undefined;
-                var hfr: Io.File.Reader = .init(file, io, &hfr_buf);
-                try hfr.interface.readSliceAll(&hdr);
-
-                if (paged_file.hasPagedSuperblockMagic(&hdr)) {
-                    const sb0_opt = paged_file.Superblock.decodeFromPage(hdr[0..paged_file.PAGE_SIZE]);
-                    const sb1_opt = paged_file.Superblock.decodeFromPage(hdr[paged_file.PAGE_SIZE .. 2 * paged_file.PAGE_SIZE]);
-                    var candidates: [2]?paged_file.Superblock = .{ null, null };
-                    if (sb0_opt != null and sb1_opt != null) {
-                        if (sb0_opt.?.tx_generation >= sb1_opt.?.tx_generation) {
-                            candidates = .{ sb0_opt.?, sb1_opt.? };
-                        } else {
-                            candidates = .{ sb1_opt.?, sb0_opt.? };
-                        }
-                    } else if (sb0_opt) |sb0| {
-                        candidates[0] = sb0;
-                    } else if (sb1_opt) |sb1| {
-                        candidates[0] = sb1;
-                    } else {
-                        return error.NoValidSuperblockFound;
-                    }
-
-                    // For large paged databases (> 4 MiB), use zero-copy lazy `mmap` backing
-                    // while keeping <= 4 MiB files on full eager checksum verification.
-                    const use_mmap = (comptime builtin.os.tag != .windows and builtin.os.tag != .wasi) and
-                        st.size > 4 * 1024 * 1024;
-                    if (use_mmap) {
-                        if (std.math.cast(usize, st.size)) |map_len| {
-                            if (std.posix.mmap(
-                                null,
-                                map_len,
-                                .{ .READ = true },
-                                .{ .TYPE = .PRIVATE },
-                                file.handle,
-                                0,
-                            )) |mapped| {
-                                var mapped_owned = true;
-                                errdefer if (mapped_owned) std.posix.munmap(mapped);
-
-                                var legacy_v1 = false;
-                                for (candidates) |sb_opt| {
-                                    const sb = sb_opt orelse continue;
-                                    const start_byte = @as(u64, sb.start_page) * paged_file.PAGE_SIZE;
-                                    if (sb.payload_len > st.size or start_byte > st.size - sb.payload_len) continue;
-                                    if (deserializeV2FromMmap(allocator, mapped, sb, eager_active_trees)) |res| {
-                                        mapped_owned = false;
-                                        return res;
-                                    } else |err| switch (err) {
-                                        error.LegacyV1Payload => {
-                                            legacy_v1 = true;
-                                            break;
-                                        },
-                                        error.OutOfMemory => return error.OutOfMemory,
-                                        else => continue,
-                                    }
-                                }
-                                if (!legacy_v1) return error.AllSuperblocksCorrupt;
-                                std.posix.munmap(mapped);
-                                mapped_owned = false;
-                            } else |_| {}
-                        }
-                    }
-
-                    const rbuf = try allocator.alloc(u8, 64 * 1024);
-                    defer allocator.free(rbuf);
-
-                    var legacy_v1 = false;
-                    for (candidates) |sb_opt| {
-                        const sb = sb_opt orelse continue;
-                        const start_byte = @as(u64, sb.start_page) * paged_file.PAGE_SIZE;
-                        if (sb.payload_len > st.size or start_byte > st.size - sb.payload_len) continue;
-                        if (deserializeV2FromPagedStream(allocator, file, io, sb, rbuf)) |res| {
-                            return res;
-                        } else |err| switch (err) {
-                            error.LegacyV1Payload => {
-                                legacy_v1 = true;
-                                break;
-                            },
-                            error.OutOfMemory => return error.OutOfMemory,
-                            else => continue,
-                        }
-                    }
-                    if (!legacy_v1) return error.AllSuperblocksCorrupt;
+    pub fn finalizeSqliteLoad(self: *RepoDb, eager: bool) !void {
+        try self.validateAndSortLoadedDb(eager);
+        if (eager) {
+            _ = try self.ensureBlobIndexPopulated();
+            if (self.runtime_cache) |cache| {
+                for (self.blobs.items, 0..) |blob, index| {
+                    if (blob.delta_base_idx == null) registerBlobAnchor(cache, @intCast(index), blob.bytes);
                 }
             }
         }
-
-        const bytes = try Io.Dir.cwd().readFileAlloc(io, path, allocator, .unlimited);
-        defer allocator.free(bytes);
-
-        if (paged_file.hasPagedSuperblockMagic(bytes)) {
-            const slice_rec = try paged_file.extractLatestPayloadSlice(bytes);
-            return deserializeFromBytes(allocator, slice_rec.payload);
-        }
-
-        return deserializeFromBytes(allocator, bytes);
     }
 
-    /// Reset a loaded remote `RepoDb` into a clean local clone bound to `dst_worktree_path`
-    /// with `"origin"` pointing to `origin_url`, preserving 100% of `blobs`, `trees`, `commits`,
-    /// `branches`, and `tags` while resetting worktrees/drafts/oplog for the fresh local workspace.
     pub fn prepareAsFreshClone(
         self: *RepoDb,
         dst_worktree_path: []const u8,
@@ -8285,180 +8264,6 @@ fn materializeUpsertView(
         .sum = sum,
         .mode = uv.mode,
     };
-}
-
-fn skipV2TreeEntryCheckConflict(data: []const u8, pos: *usize) !bool {
-    const plen = try readU32(data, pos);
-    if (plen == 0 or data.len - pos.* < plen) return error.CorruptDatabase;
-    pos.* += plen;
-    if (data.len - pos.* < 4) return error.CorruptDatabase;
-    pos.* += 4; // mode
-    const num_terms = try readU32(data, pos);
-    if (num_terms == 0) return error.CorruptDatabase;
-    const terms_bytes = @as(u64, num_terms) * 36;
-    if (terms_bytes > data.len - pos.*) return error.CorruptDatabase;
-    pos.* += @intCast(terms_bytes);
-    return num_terms != 1;
-}
-
-fn decodeMmapFullTree(allocator: Allocator, rec_bytes: []const u8) !TreeManifest {
-    var pos: usize = 0;
-    const num_entries = try readU32(rec_bytes, &pos);
-    if ((num_entries & TREE_DELTA_FLAG) != 0) return error.CorruptDatabase;
-
-    var manifest: TreeManifest = .{};
-    errdefer manifest.deinit(allocator);
-    try manifest.entries.ensureUnusedCapacity(allocator, num_entries);
-
-    for (0..num_entries) |_| {
-        const path = try readSliceAlloc(allocator, rec_bytes, &pos);
-        var path_owned = true;
-        errdefer if (path_owned) allocator.free(path);
-        if (!tree_sum.isValidNormalizedPath(path)) return error.CorruptDatabase;
-        if (manifest.entries.items.len > 0 and
-            std.mem.order(u8, manifest.entries.items[manifest.entries.items.len - 1].path, path) != .lt)
-        {
-            return error.CorruptDatabase;
-        }
-        const mode = FileMode.fromGitOctal(try readU32(rec_bytes, &pos));
-        const num_terms = try readU32(rec_bytes, &pos);
-        if (num_terms == 0 or @as(u64, num_terms) * 36 > rec_bytes.len - pos) return error.CorruptDatabase;
-        var sum: PathSum = .{};
-        errdefer sum.deinit(allocator);
-        try sum.terms.ensureUnusedCapacity(allocator, num_terms);
-        var coeff_sum: i64 = 0;
-        for (0..num_terms) |_| {
-            const thash = try readHash(rec_bytes, &pos);
-            const coeff = try readI32(rec_bytes, &pos);
-            if (coeff == 0 or @abs(coeff) > 1000) return error.CorruptDatabase;
-            coeff_sum += coeff;
-            sum.terms.appendAssumeCapacity(.{ .hash = thash, .coeff = coeff });
-        }
-        if (coeff_sum != 1) return error.CorruptDatabase;
-        path_owned = false;
-        manifest.entries.appendAssumeCapacity(.{ .path = path, .sum = sum, .mode = mode });
-    }
-    if (pos != rec_bytes.len) return error.CorruptDatabase;
-    return manifest;
-}
-
-fn applyMmapTreeDelta(
-    allocator: Allocator,
-    acc: *TreeManifest,
-    rec_bytes: []const u8,
-) !void {
-    var pos: usize = 0;
-    const hw = try readU32(rec_bytes, &pos);
-    if ((hw & TREE_DELTA_FLAG) == 0) return error.CorruptDatabase;
-    const num_upserts = try readU32(rec_bytes, &pos);
-    const num_deletes = try readU32(rec_bytes, &pos);
-
-    const materialized_upserts = try allocator.alloc(tree_sum.PathEntry, num_upserts);
-    var init_upserts: usize = 0;
-    errdefer {
-        for (materialized_upserts[0..init_upserts]) |*u| {
-            allocator.free(u.path);
-            u.sum.deinit(allocator);
-        }
-        allocator.free(materialized_upserts);
-    }
-
-    var prev_up: ?[]const u8 = null;
-    for (0..num_upserts) |_| {
-        const up_path = try readSliceView(rec_bytes, &pos);
-        if (!tree_sum.isValidNormalizedPath(up_path)) return error.CorruptDatabase;
-        if (prev_up) |pp| {
-            if (std.mem.order(u8, pp, up_path) != .lt) return error.CorruptDatabase;
-        }
-        prev_up = up_path;
-
-        const up_mode = FileMode.fromGitOctal(try readU32(rec_bytes, &pos));
-        const num_terms = try readU32(rec_bytes, &pos);
-        if (num_terms == 0 or @as(u64, num_terms) * 36 > rec_bytes.len - pos) return error.CorruptDatabase;
-        const terms_pos = pos;
-        var coeff_sum: i64 = 0;
-        for (0..num_terms) |_| {
-            _ = try readHash(rec_bytes, &pos);
-            const coeff = try readI32(rec_bytes, &pos);
-            if (coeff == 0 or @abs(coeff) > 1000) return error.CorruptDatabase;
-            coeff_sum += coeff;
-        }
-        if (coeff_sum != 1) return error.CorruptDatabase;
-
-        materialized_upserts[init_upserts] = try materializeUpsertView(allocator, rec_bytes, .{
-            .path = up_path,
-            .mode = up_mode,
-            .num_terms = num_terms,
-            .terms_pos = terms_pos,
-        });
-        init_upserts += 1;
-    }
-
-    var deletes: std.ArrayList([]const u8) = .empty;
-    defer deletes.deinit(allocator);
-    try deletes.ensureUnusedCapacity(allocator, num_deletes);
-    for (0..num_deletes) |_| {
-        const del_path = try readSliceView(rec_bytes, &pos);
-        if (!tree_sum.isValidNormalizedPath(del_path)) return error.CorruptDatabase;
-        if (deletes.items.len > 0 and std.mem.order(u8, deletes.items[deletes.items.len - 1], del_path) != .lt) {
-            return error.CorruptDatabase;
-        }
-        deletes.appendAssumeCapacity(del_path);
-    }
-    if (pos != rec_bytes.len) return error.CorruptDatabase;
-
-    var next_entries: std.ArrayList(tree_sum.PathEntry) = .empty;
-    errdefer next_entries.deinit(allocator);
-    try next_entries.ensureUnusedCapacity(allocator, acc.entries.items.len + num_upserts);
-
-    // Zero fallible operations past this point: merge moves ownership cleanly without OOM risk
-    const b_items = acc.entries.items;
-    const d_items = deletes.items;
-    var ib: usize = 0;
-    var iu: usize = 0;
-    var idel: usize = 0;
-
-    while (ib < b_items.len or iu < materialized_upserts.len) {
-        const ord: std.math.Order = if (ib < b_items.len and iu < materialized_upserts.len)
-            std.mem.order(u8, b_items[ib].path, materialized_upserts[iu].path)
-        else if (ib < b_items.len)
-            .lt
-        else
-            .gt;
-
-        switch (ord) {
-            .lt => {
-                while (idel < d_items.len and std.mem.order(u8, d_items[idel], b_items[ib].path) == .lt) {
-                    idel += 1;
-                }
-                if (idel < d_items.len and std.mem.eql(u8, d_items[idel], b_items[ib].path)) {
-                    allocator.free(b_items[ib].path);
-                    var sum_mut = b_items[ib].sum;
-                    sum_mut.deinit(allocator);
-                    idel += 1;
-                } else {
-                    next_entries.appendAssumeCapacity(b_items[ib]);
-                }
-                ib += 1;
-            },
-            .gt => {
-                next_entries.appendAssumeCapacity(materialized_upserts[iu]);
-                iu += 1;
-            },
-            .eq => {
-                allocator.free(b_items[ib].path);
-                var sum_mut = b_items[ib].sum;
-                sum_mut.deinit(allocator);
-                next_entries.appendAssumeCapacity(materialized_upserts[iu]);
-                ib += 1;
-                iu += 1;
-            },
-        }
-    }
-
-    allocator.free(materialized_upserts);
-    acc.entries.deinit(allocator);
-    acc.entries = next_entries;
 }
 
 fn writeI16(allocator: Allocator, out: *std.ArrayList(u8), v: i16) !void {
@@ -8795,7 +8600,7 @@ test "Sequential 25-commit squash chain stays linear O(K) without dead-commit ca
     _ = try db.verifyIntegrity();
 }
 
-test "Large 320-commit history uses compact delta blobs, CompactTreeDelta chains, and streaming file round-trip" {
+test "Large 320-commit history uses compact delta blobs, CompactTreeDelta chains, and SQLite file round-trip" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
@@ -8863,8 +8668,10 @@ test "Large 320-commit history uses compact delta blobs, CompactTreeDelta chains
         if (b.delta_base_idx != null) disk_delta_blobs += 1;
     }
     var disk_delta_trees: usize = 0;
-    for (reloaded.tree_deltas.items) |td_opt| {
-        if (td_opt != null) disk_delta_trees += 1;
+    for (reloaded.tree_deltas.items, 0..) |td_opt, t_i| {
+        if (td_opt != null or (t_i < reloaded.tree_stored.items.len and reloaded.tree_stored.items[t_i].base_tid != null)) {
+            disk_delta_trees += 1;
+        }
     }
     try std.testing.expect(disk_delta_blobs > 200);
     try std.testing.expect(disk_delta_trees > 250);
@@ -8888,174 +8695,83 @@ test "Large 320-commit history uses compact delta blobs, CompactTreeDelta chains
     defer gpa.free(log_txt);
     try std.testing.expect(std.mem.indexOf(u8, log_txt, "commit #319") != null);
 
-    // Also explicitly verify `deserializeV2FromPagedStream` (streaming reader) on `db_path`
-    {
-        const file = try Io.Dir.cwd().openFile(io, db_path, .{});
-        defer file.close(io);
-        var hdr: [2 * paged_file.PAGE_SIZE]u8 = undefined;
-        var hfr_buf: [4096]u8 = undefined;
-        var hfr: Io.File.Reader = .init(file, io, &hfr_buf);
-        try hfr.interface.readSliceAll(&hdr);
-        const sb1 = paged_file.Superblock.decodeFromPage(hdr[paged_file.PAGE_SIZE .. 2 * paged_file.PAGE_SIZE]).?;
-        var rbuf: [64 * 1024]u8 = undefined;
-        var streamed = try RepoDb.deserializeV2FromPagedStream(gpa, file, io, sb1, &rbuf);
-        defer streamed.deinit();
-        try std.testing.expectEqual(db.blobs.items.len, streamed.blobs.items.len);
-        try std.testing.expectEqual(db.trees.items.len, streamed.trees.items.len);
-        try std.testing.expectEqual(db.commits.items.len, streamed.commits.items.len);
-        _ = try streamed.verifyIntegrity();
-    }
+    try reloaded.saveToFile(io, db_path);
 }
 
-test "Zero-copy mmap lazy loader (deserializeV2FromMmap), fast log/ancestry/diffstat, and verbatim save round-trip" {
-    if (comptime builtin.os.tag == .windows or builtin.os.tag == .wasi) return;
-
-    const gpa = std.testing.allocator;
+test "SQLite lazy historical operations and subsequent commit round-trip" {
+    const a = std.testing.allocator;
     const io = std.testing.io;
-
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/db.vcs", .{tmp.sub_path});
+    defer a.free(path);
+    var db = try RepoDb.initNew(a, "/tmp/sqlite-history");
+    defer db.deinit();
+    try db.editFile(0, "a", "base");
+    const base = try db.commitWorktree(0, "alice", "base");
+    _ = try db.switchBranch(0, "side");
+    try db.editFile(0, "a", "side");
+    const side = try db.commitWorktree(0, "bob", "side");
+    _ = try db.switchBranch(0, "main");
+    try db.saveToFile(io, path);
+    var lazy = try RepoDb.loadFromFileLazy(a, io, path);
+    defer lazy.deinit();
+    try std.testing.expect(lazy.isCommitAncestor(base, side));
+    try std.testing.expect(!lazy.isCommitAncestor(side, base));
+    try lazy.editFile(0, "a", "new main");
+    _ = try lazy.commitWorktree(0, "alice", "after reload");
+    try lazy.saveToFile(io, path);
+    var loaded = try RepoDb.loadFromFile(a, io, path);
+    defer loaded.deinit();
+    _ = try loaded.verifyIntegrity();
+    const log = try loaded.formatCommitLogOneline(a, null, null, 2, null);
+    defer a.free(log);
+    try std.testing.expect(std.mem.indexOf(u8, log, "after reload") != null);
+}
 
-    const db_path = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/mmap_lazy.vcs", .{tmp.sub_path});
-    defer gpa.free(db_path);
-
-    var db = try RepoDb.initNew(gpa, "/tmp/zvcs-mmap-lazy");
+test "FlatTreeSlot contiguous span hashing matches TreeManifest.computeTreeHash" {
+    const a = std.testing.allocator;
+    var db = try RepoDb.initNew(a, "/tmp/flat-tree-test");
     defer db.deinit();
 
-    const unit = "// Copyright zig-vcs mmap regression test\n";
-    const header = unit ++ unit ++ unit ++ unit ++ unit ++ unit ++ unit ++ unit;
-    for (0..12) |f_idx| {
-        var path_buf: [64]u8 = undefined;
-        const p = try std.fmt.bufPrint(&path_buf, "src/mod_{d:0>2}.zig", .{f_idx});
-        const body = try std.fmt.allocPrint(gpa, "{s}pub const id = {d};\npub const rev = 0;\n", .{ header, f_idx });
-        defer gpa.free(body);
-        try db.editFile(0, p, body);
+    const h1 = try db.putBlobRaw("one\n");
+    const h2 = try db.putBlobRaw("two\n");
+    const h3 = try db.putBlobRaw("three\n");
+
+    var m0: TreeManifest = .{};
+    var i: usize = 0;
+    while (i < 320) : (i += 1) {
+        const p = try std.fmt.allocPrint(a, "dir_{d:0>2}/file_{d:0>3}.txt", .{ i / 32, i });
+        defer a.free(p);
+        try m0.setCleanFileWithMode(a, p, if (i % 2 == 0) h1 else h2, if (i % 10 == 0) .executable else .regular);
     }
-    const base_cid = try db.commitWorktree(0, "alice", "seed modules");
+    const t0 = try db.internTreeOwned(m0);
+    try std.testing.expect(tree_sum.hashEql(db.tree_hashes.items[t0], (try db.getTree(t0)).computeTreeHash()));
 
-    // Create commits on `main` using `internTreeWithBaseHint` + `CompactTreeDelta` + a divergent branch
-    _ = try db.switchBranch(0, "side");
-    for (1..12) |s| {
-        var buf: [512]u8 = undefined;
-        const body = try std.fmt.bufPrint(&buf, "{s}pub const side_step = {d};\n", .{ header, s });
-        try db.editFile(0, "src/mod_11.zig", body);
-        _ = try db.commitWorktree(0, "bob", "side step");
+    const ops1 = [_]RepoDb.StagedTreeOp{
+        .{ .path = "dir_00/file_000.txt", .kind = .clean, .mode = .regular, .clean_hash = h3 },
+        .{ .path = "dir_00/file_000_new.txt", .kind = .clean, .mode = .symlink, .clean_hash = h1 },
+        .{ .path = "dir_05/file_160.txt", .kind = .delete },
+        .{ .path = "dir_09/file_319.txt", .kind = .clean, .mode = .executable, .clean_hash = h3 },
+        .{ .path = "zzz/tail_added.txt", .kind = .clean, .mode = .regular, .clean_hash = h2 },
+    };
+    const t1 = try db.internTreeApplyingOps(t0, &ops1);
+    const mat1 = try db.getTree(t1);
+    try std.testing.expect(tree_sum.hashEql(db.tree_hashes.items[t1], mat1.computeTreeHash()));
+    try std.testing.expectEqual(h3, mat1.getPathSum("dir_00/file_000.txt").?.getCleanHash().?);
+    try std.testing.expectEqual(FileMode.symlink, mat1.getPathMode("dir_00/file_000_new.txt").?);
+    try std.testing.expect(mat1.getPathSum("dir_05/file_160.txt") == null);
+
+    // Step across 36 commits to exercise both flat_trees and tryBuildSkipTreeDelta!
+    var cur = t1;
+    var step: usize = 0;
+    while (step < 36) : (step += 1) {
+        const bh = if (step % 2 == 0) h3 else h1;
+        const step_ops = [_]RepoDb.StagedTreeOp{
+            .{ .path = "dir_03/file_100.txt", .kind = .clean, .mode = .regular, .clean_hash = bh },
+        };
+        cur = try db.internTreeApplyingOps(cur, &step_ops);
+        const cur_mat = try db.getTree(cur);
+        try std.testing.expect(tree_sum.hashEql(db.tree_hashes.items[cur], cur_mat.computeTreeHash()));
     }
-    const side_tip = db.branches.items[db.findBranchByName("side").?].head_commit;
-
-    _ = try db.switchBranch(0, "main");
-    for (1..270) |step| {
-        const f_idx = step % 10;
-        var path_buf: [64]u8 = undefined;
-        const p = try std.fmt.bufPrint(&path_buf, "src/mod_{d:0>2}.zig", .{f_idx});
-        const body = try std.fmt.allocPrint(gpa, "{s}pub const id = {d};\npub const rev = {d};\n", .{ header, f_idx, step });
-        defer gpa.free(body);
-        try db.editFile(0, p, body);
-        var msg_buf: [64]u8 = undefined;
-        const msg = try std.fmt.bufPrint(&msg_buf, "main #{d}", .{step});
-        _ = try db.commitWorktree(0, "alice", msg);
-    }
-    const main_tip = db.branches.items[0].head_commit;
-
-    try db.saveToFile(io, db_path);
-
-    // 1. Lazy mmap load (`eager_active_trees = false`)
-    {
-        const file = try Io.Dir.cwd().openFile(io, db_path, .{});
-        defer file.close(io);
-        const st = try file.stat(io);
-        var hdr: [2 * paged_file.PAGE_SIZE]u8 = undefined;
-        var hfr_buf: [4096]u8 = undefined;
-        var hfr: Io.File.Reader = .init(file, io, &hfr_buf);
-        try hfr.interface.readSliceAll(&hdr);
-        const sb1 = paged_file.Superblock.decodeFromPage(hdr[paged_file.PAGE_SIZE .. 2 * paged_file.PAGE_SIZE]).?;
-
-        const mapped = try std.posix.mmap(
-            null,
-            @intCast(st.size),
-            .{ .READ = true },
-            .{ .TYPE = .PRIVATE },
-            file.handle,
-            0,
-        );
-        var owned = true;
-        errdefer if (owned) std.posix.munmap(mapped);
-
-        var lazy = try RepoDb.deserializeV2FromMmap(gpa, mapped, sb1, false);
-        owned = false;
-        defer lazy.deinit();
-
-        const head_tid = lazy.commits.items[main_tip].root_tree_id;
-        try std.testing.expect(lazy.isTreeMmapLazy(head_tid));
-        try std.testing.expect(lazy.blob_index_populated == 0);
-
-        // Ancestry checks (side_tip is NOT ancestor of main_tip; base_cid IS)
-        try std.testing.expect(!lazy.isCommitAncestor(side_tip, main_tip));
-        try std.testing.expect(lazy.isCommitAncestor(base_cid, main_tip));
-        try std.testing.expect(!lazy.isCommitAncestor(main_tip, side_tip));
-
-        // Path-filtered log & diffstat on lazy mmap trees
-        const filtered_log = try lazy.formatCommitLogRange(gpa, null, main_tip, 5, true, "src/mod_00.zig");
-        defer gpa.free(filtered_log);
-        try std.testing.expect(std.mem.indexOf(u8, filtered_log, "main #260") != null);
-        try std.testing.expect(std.mem.indexOf(u8, filtered_log, "side step") == null);
-        try std.testing.expect(std.mem.indexOf(u8, filtered_log, "src/mod_00.zig |") != null);
-
-        const oneline = try lazy.formatCommitLogOneline(gpa, base_cid, main_tip, 5, null);
-        defer gpa.free(oneline);
-        try std.testing.expect(std.mem.indexOf(u8, oneline, "main #269") != null);
-
-        const json_log = try lazy.formatCommitLogJsonRange(gpa, null, main_tip, 3, null);
-        defer gpa.free(json_log);
-        try std.testing.expect(std.mem.indexOf(u8, json_log, "\"commits\"") != null);
-
-        // Full integrity check verifies mmap payload checksums + all serialized trees + blobs
-        _ = try lazy.verifyIntegrity();
-    }
-
-    // 2. Eager mmap load + mutation + saveToFile (verbatim prefix streaming + atomic rename) + reload
-    {
-        const file = try Io.Dir.cwd().openFile(io, db_path, .{});
-        defer file.close(io);
-        const st = try file.stat(io);
-        var hdr: [2 * paged_file.PAGE_SIZE]u8 = undefined;
-        var hfr_buf: [4096]u8 = undefined;
-        var hfr: Io.File.Reader = .init(file, io, &hfr_buf);
-        try hfr.interface.readSliceAll(&hdr);
-        const sb1 = paged_file.Superblock.decodeFromPage(hdr[paged_file.PAGE_SIZE .. 2 * paged_file.PAGE_SIZE]).?;
-
-        const mapped = try std.posix.mmap(
-            null,
-            @intCast(st.size),
-            .{ .READ = true },
-            .{ .TYPE = .PRIVATE },
-            file.handle,
-            0,
-        );
-        var owned = true;
-        errdefer if (owned) std.posix.munmap(mapped);
-
-        var eager = try RepoDb.deserializeV2FromMmap(gpa, mapped, sb1, true);
-        owned = false;
-        defer eager.deinit();
-
-        const head_tid = eager.commits.items[main_tip].root_tree_id;
-        try std.testing.expect(!eager.isTreeMmapLazy(head_tid));
-        // Side branch inactive tree remains lazy until explicitly needed (>256 trees)
-        const side_tid = eager.commits.items[side_tip].root_tree_id;
-        try std.testing.expect(eager.isTreeMmapLazy(side_tid));
-
-        try eager.editFile(0, "src/mod_00.zig", header ++ "pub const final_edit = true;\n");
-        const post_cid = try eager.commitWorktree(0, "alice", "post-mmap commit");
-        try eager.saveToFile(io, db_path);
-        try std.testing.expectEqual(@as(CommitId, post_cid), eager.branches.items[0].head_commit);
-    }
-
-    // Reload saved DB and verify intact
-    var final_db = try RepoDb.loadFromFile(gpa, io, db_path);
-    defer final_db.deinit();
-    _ = try final_db.verifyIntegrity();
-    const final_log = try final_db.formatCommitLogOneline(gpa, null, null, 2, null);
-    defer gpa.free(final_log);
-    try std.testing.expect(std.mem.indexOf(u8, final_log, "post-mmap commit") != null);
 }

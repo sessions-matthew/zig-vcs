@@ -10,7 +10,7 @@
 //!      anchor-separated hunk lifting, multi-commit `rebase`, `cherry-pick` + `backout` cancellation,
 //!      historical `amend` and `squash` with topological descendant cascade, path-selective commit,
 //!      `mv` rename tracking, `diff` / `formatDiffStat`, `blame`, `bisect`, `verifyIntegrity` (`fsck`),
-//!      and 4KB Dual-Superblock `saveToFile` / `loadFromFile` roundtrip.
+//!      and SQLite WAL `saveToFile` / `loadFromFile` roundtrip.
 //! 2. **Workload B (Real-World Large Source Tree Native `.git` Clone & Materialization)**:
 //!    - Benchmarks native `.git` import (`loadRepoDbFromGitDir`), disk materialization
 //!      (`materializeWorktreeToDir`), and warm `stat_cache` worktree scanning (`syncWorktreeFromDisk`)
@@ -383,7 +383,7 @@ pub fn runAndPrintBenchmarks(
             .{ fossil_db.blobs.items.len, @as(f64, @floatFromInt(t1 -| t0)) / 1_000_000.0 },
         );
         try writer.print(
-            "  2. Zero-Copy Worktree Checkout (988 files)       : {d:>8.2} ms\n",
+            "  2. Worktree Checkout (988 files)       : {d:>8.2} ms\n",
             .{@as(f64, @floatFromInt(t2 -| t1)) / 1_000_000.0},
         );
         try writer.print(
@@ -395,12 +395,52 @@ pub fn runAndPrintBenchmarks(
             .{ warm_stats.stat_cache_hits, @as(f64, @floatFromInt(t4 -| t3)) / 1_000_000.0 },
         );
         try writer.print(
-            "  5. 4KB Shadow-Paged DB Save (ZDL1 compact)       : {d:>8.2} ms\n",
+            "  5. SQLite WAL DB Save (delta records)       : {d:>8.2} ms\n",
             .{@as(f64, @floatFromInt(t5 -| t4)) / 1_000_000.0},
         );
         try writer.print(
-            "  6. Zero-Copy Superblock DB Load                  : {d:>8.2} ms\n",
+            "  6. SQLite DB Load (lazy blobs)                  : {d:>8.2} ms\n",
             .{@as(f64, @floatFromInt(t6 -| t5)) / 1_000_000.0},
+        );
+        try writer.writeAll("========================================================================================\n");
+    } else |_| {}
+
+    if (Io.Dir.cwd().statFile(io, "ref/git/.git/HEAD", .{})) |_| {
+        try writer.writeAll("\n========================================================================================\n");
+        try writer.writeAll("  REAL-WORLD REPOSITORY PROFILE: ref/git (~4,200 files, 12.9 MiB pack)\n");
+        try writer.writeAll("========================================================================================\n");
+
+        const tmp_dir = ".zig-cache/tmp/bench-git-checkout";
+        const spool_dir = ".zig-cache/tmp/bench-git-spool";
+        Io.Dir.cwd().deleteTree(io, tmp_dir) catch {};
+        Io.Dir.cwd().deleteTree(io, spool_dir) catch {};
+        defer Io.Dir.cwd().deleteTree(io, tmp_dir) catch {};
+        defer Io.Dir.cwd().deleteTree(io, spool_dir) catch {};
+
+        const t0 = nowNs(io);
+        var git_db = try git_interop.loadRepoDbFromGitRemote(allocator, io, spool_dir, "ref/git");
+        defer git_db.deinit();
+        const t1 = nowNs(io);
+
+        try materializer.materializeWorktreeToDir(allocator, io, &git_db, 0, tmp_dir);
+        const t2 = nowNs(io);
+
+        const db_file = ".zig-cache/tmp/bench-git.vcs";
+        defer Io.Dir.cwd().deleteFile(io, db_file) catch {};
+        try git_db.saveToFile(io, db_file);
+        const t3 = nowNs(io);
+
+        try writer.print(
+            "  1. Native .git Fast-Export Import ({d} blobs)    : {d:>8.2} ms\n",
+            .{ git_db.blobs.items.len, @as(f64, @floatFromInt(t1 -| t0)) / 1_000_000.0 },
+        );
+        try writer.print(
+            "  2. Worktree Checkout                            : {d:>8.2} ms\n",
+            .{@as(f64, @floatFromInt(t2 -| t1)) / 1_000_000.0},
+        );
+        try writer.print(
+            "  3. SQLite WAL DB Save                           : {d:>8.2} ms\n",
+            .{@as(f64, @floatFromInt(t3 -| t2)) / 1_000_000.0},
         );
         try writer.writeAll("========================================================================================\n");
     } else |_| {}

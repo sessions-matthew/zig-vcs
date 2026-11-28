@@ -101,7 +101,7 @@ fn assertGitAndZigVcsTreeParity(
     var git_root = try Io.Dir.cwd().openDir(io, git_dir, .{});
     defer git_root.close(io);
 
-    const zvcs_tree = db.trees.items[db.worktrees.items[wt_id].working_tree_id];
+    const zvcs_tree = (try db.getTree(db.worktrees.items[wt_id].working_tree_id)).*;
 
     var git_count: usize = 0;
     var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, ls_out, "\r\n"), '\n');
@@ -440,7 +440,7 @@ test "Git Parity Oracle 2: Usability-Delta Proof — Raw `git` fails on dirty sw
     // 2. `zig-vcs mergeBranch` SUCCEEDS as a total function in `Z[A_bot]`, never writes `<<<<<<<`
     //    into `db.blobs`, and allows switching branches or undoing immediately!
     const merge_cid = try db.mergeBranch(0, "feat", "alice", "Merge feat into main");
-    try std.testing.expect(db.trees.items[db.commits.items[merge_cid].root_tree_id].hasConflicts());
+    try std.testing.expect(db.treeHasConflicts(db.commits.items[merge_cid].root_tree_id));
 
     // 3. Once both sides resolve the conflict to `"port = 9003\n"`, `git` and `zig-vcs` converge
     //    to the exact same clean tree (`Theorem 8c: clean_merge_and_post_resolve_parity`)!

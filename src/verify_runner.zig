@@ -43,14 +43,14 @@ pub fn main(init: std.process.Init) !void {
         }
         try perf_profiler.runAndPrintBenchmarks(gpa, io, stdout, use_macos_profiler);
     } else if (std.mem.eql(u8, mode, "fuzz")) {
-        const stats = try conformance_fuzzer.runDifferentialFuzzCampaign(gpa, 0xC0FFEE_2026, 25, 60);
+        const stats = try conformance_fuzzer.runDifferentialFuzzCampaign(gpa, io, 0xC0FFEE_2026, 25, 60);
         try stdout.print(
-            \\=== Differential Conformance Fuzzer & Torn-Write Crash Recovery ===
+            \\=== Differential Conformance Fuzzer & SQLite Transaction Recovery ===
             \\  Trials Executed           : {d}
             \\  Total Randomized Steps    : {d}
             \\  Commits / Merges / Rebases: {d} / {d} / {d}
             \\  Branch Switches & Undos   : {d} / {d}
-            \\  Torn-Write Crash Recoveries: {d} (100% recovered via Dual-Superblock)
+            \\  SQLite Rollback Recoveries: {d} (uncommitted writes discarded)
             \\  >>> ALL 6 FORMAL INVARIANTS (INV-1..INV-6) HELD AT EVERY STEP <<<
             \\
         , .{
@@ -61,7 +61,7 @@ pub fn main(init: std.process.Init) !void {
             stats.rebases_executed,
             stats.switches_executed,
             stats.undos_executed,
-            stats.crash_recoveries_verified,
+            stats.rollback_recoveries_verified,
         });
     } else {
         try stdout.print("Usage: verify_runner <prove|fuzz|bench|profile>\n", .{});
@@ -101,16 +101,16 @@ fn runFormalVerificationAndDemo(gpa: Allocator, io: Io, stdout: *Io.Writer) !voi
         stdout,
     );
 
-    const fuzz_stats = try conformance_fuzzer.runDifferentialFuzzCampaign(gpa, 0xC0FFEE_2026, 20, 50);
+    const fuzz_stats = try conformance_fuzzer.runDifferentialFuzzCampaign(gpa, io, 0xC0FFEE_2026, 20, 50);
     try stdout.print(
         \\
         \\========================================================================
-        \\  DIFFERENTIAL CONFORMANCE FUZZER & DUAL-SUPERBLOCK CRASH RECOVERY
+        \\  DIFFERENTIAL CONFORMANCE FUZZER & SQLITE TRANSACTION RECOVERY
         \\========================================================================
         \\  Randomized Trials / Steps : {d} trials / {d} steps
         \\  Commits / Merges / Rebases: {d} / {d} / {d}
         \\  Branch Switches & Undos   : {d} / {d}
-        \\  Torn-Write Crash Faults   : {d} injected & 100% recovered (Slot A/B fallback)
+        \\  SQLite Rollback Recoveries: {d} (uncommitted writes discarded)
         \\  >>> STATUS: ALL 6 FORMAL INVARIANTS (INV-1..INV-6) VERIFIED <<<
         \\
     , .{
@@ -121,7 +121,7 @@ fn runFormalVerificationAndDemo(gpa: Allocator, io: Io, stdout: *Io.Writer) !voi
         fuzz_stats.rebases_executed,
         fuzz_stats.switches_executed,
         fuzz_stats.undos_executed,
-        fuzz_stats.crash_recoveries_verified,
+        fuzz_stats.rollback_recoveries_verified,
     });
 
     Io.Dir.cwd().createDirPath(io, "zig-out") catch {};

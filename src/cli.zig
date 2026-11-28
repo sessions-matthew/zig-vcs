@@ -10,9 +10,11 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
 const repo_db = @import("storage/repo_db.zig");
-const paged_file = @import("storage/paged_file.zig");
+const sqlite_repo = @import("storage/sqlite_repo.zig");
 const materializer = @import("worktree/materializer.zig");
 const git_interop = @import("interop/git_interop.zig");
+const peer_cli = @import("p2p/cli.zig");
+const repo_lock = @import("storage/repo_lock.zig");
 
 const SliceArgIter = struct {
     args: []const []const u8,
@@ -69,6 +71,39 @@ pub fn executeCommandInDir(
     }
     const raw_subcmd = subcmd_opt.?;
     const subcmd = resolveCommandAlias(raw_subcmd);
+    if (std.mem.eql(u8, subcmd, "peer")) {
+        try peer_cli.execute(gpa, io, workspace_dir, args[1..], stdout);
+        try stdout.flush();
+        return;
+    }
+
+    if ((std.mem.eql(u8, subcmd, "help") or std.mem.eql(u8, subcmd, "--help") or std.mem.eql(u8, subcmd, "-h")) and args.len >= 2 and std.mem.eql(u8, args[1], "peer")) {
+        try peer_cli.help.print(stdout, args[2..]);
+        try stdout.flush();
+        return;
+    }
+
+    // Local commands cooperate with the hosting service's per-repository lock:
+    // pure read-only commands acquire `.shared` so concurrent readers never block one another,
+    // while mutating commands acquire `.exclusive`.
+    var repository_lock: ?Io.File = null;
+    defer if (repository_lock) |file| file.close(io);
+    if (!std.mem.eql(u8, subcmd, "init") and !std.mem.eql(u8, subcmd, "clone") and !std.mem.eql(u8, subcmd, "help")) {
+        if (materializer.resolveWorkspaceContext(gpa, io, workspace_dir)) |resolved| {
+            var ctx_for_lock = resolved;
+            defer ctx_for_lock.deinit(gpa);
+            if (Io.Dir.cwd().openFile(io, ctx_for_lock.db_path, .{})) |existing| {
+                existing.close(io);
+                repository_lock = if (isPureReadOnlyCommand(subcmd, args[1..]))
+                    try repo_lock.acquireShared(gpa, io, ctx_for_lock.db_path)
+                else
+                    try repo_lock.acquire(gpa, io, ctx_for_lock.db_path);
+            } else |err| switch (err) {
+                error.FileNotFound => {},
+                else => return err,
+            }
+        } else |_| {}
+    }
 
     // Check if `<subcmd> --help` or `<subcmd> -h` was passed for any subcommand
     for (args[1..]) |a| {
@@ -120,6 +155,8 @@ pub fn executeCommandInDir(
         defer gpa.free(db_path);
 
         try Io.Dir.cwd().createDirPath(io, vcs_dir);
+        const init_lock = try repo_lock.acquire(gpa, io, db_path);
+        defer init_lock.close(io);
         var db = try repo_db.RepoDb.initNew(gpa, workspace_dir);
         defer db.deinit();
         _ = try materializer.syncWorktreeFromDisk(gpa, io, &db, 0, workspace_dir);
@@ -143,10 +180,10 @@ pub fn executeCommandInDir(
         }
         var ctx = try materializer.resolveWorkspaceContext(gpa, io, workspace_dir);
         defer ctx.deinit(gpa);
-        var db = try repo_db.RepoDb.loadFromFile(gpa, io, ctx.db_path);
+        var db = try repo_db.RepoDb.loadFromFileLazy(gpa, io, ctx.db_path);
         defer db.deinit();
         const sync_stats = try materializer.syncWorktreeFromDisk(gpa, io, &db, ctx.wt_id, ctx.worktree_dir);
-        if (sync_stats.tree_changed or sync_stats.stat_cache_mutated) {
+        if (!sync_stats.tree_changed and sync_stats.stat_cache_mutated) {
             try db.saveToFile(io, ctx.db_path);
         }
         const use_color = resolveUseColor(&db, color_opt);
@@ -392,6 +429,7 @@ pub fn executeCommandInDir(
         defer ctx.deinit(gpa);
         var db = try repo_db.RepoDb.loadFromFile(gpa, io, ctx.db_path);
         defer db.deinit();
+        _ = try materializer.syncWorktreeFromDisk(gpa, io, &db, ctx.wt_id, ctx.worktree_dir);
         if (std.mem.eql(u8, arg2, "--ours")) {
             try db.resolveFileWithStrategy(ctx.wt_id, path, .ours);
         } else if (std.mem.eql(u8, arg2, "--theirs")) {
@@ -562,15 +600,13 @@ pub fn executeCommandInDir(
     } else if (std.mem.eql(u8, subcmd, "gc")) {
         var ctx = try materializer.resolveWorkspaceContext(gpa, io, workspace_dir);
         defer ctx.deinit(gpa);
-        var img = try paged_file.PagedImage.readFromFile(gpa, io, ctx.db_path);
-        defer img.deinit();
-        const reclaimed = try img.compactAndGC(gpa);
-        try img.writeToFile(io, ctx.db_path);
-        try stdout.print("Compacted {s}: reclaimed {d} shadow pages ({d} KB)\n", .{
-            ctx.db_path,
-            reclaimed,
-            reclaimed * 4,
-        });
+        const stats = try sqlite_repo.compact(gpa, io, ctx.db_path);
+        const before_mib = @as(f64, @floatFromInt(stats.before_bytes)) / (1024.0 * 1024.0);
+        const after_mib = @as(f64, @floatFromInt(stats.after_bytes)) / (1024.0 * 1024.0);
+        try stdout.print(
+            "Compacted {s}: {d:.2} MiB -> {d:.2} MiB (blobs_repacked={d}, trees_repacked={d}); history and undo records preserved.\n",
+            .{ ctx.db_path, before_mib, after_mib, stats.blobs_repacked, stats.trees_repacked },
+        );
     } else if (std.mem.eql(u8, subcmd, "log")) {
         var ctx = try materializer.resolveWorkspaceContext(gpa, io, workspace_dir);
         defer ctx.deinit(gpa);
@@ -637,10 +673,7 @@ pub fn executeCommandInDir(
 
         var ctx = try materializer.resolveWorkspaceContext(gpa, io, workspace_dir);
         defer ctx.deinit(gpa);
-        var db = if (has_explicit_range)
-            try repo_db.RepoDb.loadFromFileLazy(gpa, io, ctx.db_path)
-        else
-            try repo_db.RepoDb.loadFromFile(gpa, io, ctx.db_path);
+        var db = try repo_db.RepoDb.loadFromFileLazy(gpa, io, ctx.db_path);
         defer db.deinit();
         if (!has_explicit_range) {
             _ = try materializer.syncWorktreeFromDisk(gpa, io, &db, ctx.wt_id, ctx.worktree_dir);
@@ -685,7 +718,13 @@ pub fn executeCommandInDir(
         const draft_action = args_iter.next() orelse "list";
         var ctx = try materializer.resolveWorkspaceContext(gpa, io, workspace_dir);
         defer ctx.deinit(gpa);
-        var db = try repo_db.RepoDb.loadFromFile(gpa, io, ctx.db_path);
+        const draft_read_only = std.mem.eql(u8, draft_action, "list") or
+            std.mem.eql(u8, draft_action, "--json") or
+            std.mem.eql(u8, draft_action, "show");
+        var db = if (draft_read_only)
+            try repo_db.RepoDb.loadFromFileLazy(gpa, io, ctx.db_path)
+        else
+            try repo_db.RepoDb.loadFromFile(gpa, io, ctx.db_path);
         defer db.deinit();
 
         if (std.mem.eql(u8, draft_action, "list") or std.mem.eql(u8, draft_action, "--json")) {
@@ -728,7 +767,11 @@ pub fn executeCommandInDir(
         const wt_action = args_iter.next() orelse "list";
         var ctx = try materializer.resolveWorkspaceContext(gpa, io, workspace_dir);
         defer ctx.deinit(gpa);
-        var db = try repo_db.RepoDb.loadFromFile(gpa, io, ctx.db_path);
+        const wt_read_only = std.mem.eql(u8, wt_action, "list") or std.mem.eql(u8, wt_action, "--json");
+        var db = if (wt_read_only)
+            try repo_db.RepoDb.loadFromFileLazy(gpa, io, ctx.db_path)
+        else
+            try repo_db.RepoDb.loadFromFile(gpa, io, ctx.db_path);
         defer db.deinit();
 
         if (std.mem.eql(u8, wt_action, "list") or std.mem.eql(u8, wt_action, "--json")) {
@@ -879,16 +922,14 @@ pub fn executeCommandInDir(
             }
         }
 
-        const tar_bytes = try db.exportRevisionTarBytes(gpa, rev_cid, prefix);
-        defer gpa.free(tar_bytes);
-
         const f = try Io.Dir.cwd().createFile(io, out_path, .{});
         defer f.close(io);
-        var buf: [4096]u8 = undefined;
-        var w: Io.File.Writer = .init(f, io, &buf);
-        try w.interface.writeAll(tar_bytes);
+        const buf = try gpa.alloc(u8, 64 * 1024);
+        defer gpa.free(buf);
+        var w: Io.File.Writer = .init(f, io, buf);
+        const written_bytes = try db.exportRevisionTarToWriter(gpa, rev_cid, prefix, &w.interface);
         try w.interface.flush();
-        try stdout.print("Exported POSIX tar archive for c{d} ({d} bytes) to {s}\n", .{ rev_cid, tar_bytes.len, out_path });
+        try stdout.print("Exported POSIX tar archive for c{d} ({d} bytes) to {s}\n", .{ rev_cid, written_bytes, out_path });
     } else if (std.mem.eql(u8, subcmd, "git-export")) {
         var ctx = try materializer.resolveWorkspaceContext(gpa, io, workspace_dir);
         defer ctx.deinit(gpa);
@@ -927,12 +968,23 @@ pub fn executeCommandInDir(
             try std.fmt.allocPrint(gpa, "{s}/.vcs/db.vcs", .{workspace_dir});
         defer gpa.free(db_path);
 
-        var db = repo_db.RepoDb.loadFromFile(gpa, io, db_path) catch blk: {
-            try Io.Dir.cwd().createDirPath(io, vcs_dir);
-            break :blk try repo_db.RepoDb.initNew(gpa, workspace_dir);
+        var loaded_existing = true;
+        var db = repo_db.RepoDb.loadFromFile(gpa, io, db_path) catch |err| switch (err) {
+            error.FileNotFound => blk: {
+                loaded_existing = false;
+                try Io.Dir.cwd().createDirPath(io, vcs_dir);
+                break :blk try repo_db.RepoDb.initNew(gpa, workspace_dir);
+            },
+            else => return err,
         };
         defer db.deinit();
 
+        try Io.Dir.cwd().createDirPath(io, vcs_dir);
+        if (repository_lock == null) {
+            repository_lock = try repo_lock.acquire(gpa, io, db_path);
+        }
+        if (loaded_existing) try db.recordImportOplog();
+        try sqlite_repo.beginImportSpool(&db, io, vcs_dir);
         git_interop.importFastExportReader(gpa, &db, &file_reader.interface) catch |err| {
             if (err == error.ReadFailed) {
                 if (file_reader.err) |io_err| return io_err;
@@ -961,13 +1013,21 @@ pub fn executeCommandInDir(
         defer gpa.free(dst_db_path);
 
         try Io.Dir.cwd().createDirPath(io, dst_vcs_dir);
+        const clone_lock = try repo_lock.acquire(gpa, io, dst_db_path);
+        defer clone_lock.close(io);
 
         var cloned_db = if (git_interop.isGitRemote(gpa, io, src_arg))
             try git_interop.loadRepoDbFromGitRemote(gpa, io, dst_vcs_dir, src_arg)
         else blk: {
             const src_db_path = try resolveRemoteDbPath(gpa, io, src_arg);
             defer gpa.free(src_db_path);
-            break :blk try repo_db.RepoDb.loadFromFile(gpa, io, src_db_path);
+            const src_lock = repo_lock.acquireShared(gpa, io, src_db_path) catch |err| switch (err) {
+                error.FileNotFound => return error.InvalidRepositoryDatabase,
+                else => return err,
+            };
+            defer src_lock.close(io);
+            try sqlite_repo.copyRepository(gpa, io, src_db_path, dst_db_path);
+            break :blk try sqlite_repo.loadForClone(gpa, dst_db_path);
         };
         defer cloned_db.deinit();
 
@@ -1081,6 +1141,18 @@ pub fn executeCommandInDir(
         const resolved_remote = db.resolveRemoteOrPath(target.remote_arg);
         const is_git_remote = git_interop.isGitRemote(gpa, io, resolved_remote);
 
+        var remote_lock: ?Io.File = null;
+        defer if (remote_lock) |file| file.close(io);
+        if (!is_git_remote) {
+            const path = try resolveRemoteDbPath(gpa, io, resolved_remote);
+            defer gpa.free(path);
+            const remote_file = Io.Dir.cwd().openFile(io, path, .{}) catch |err| switch (err) {
+                error.FileNotFound => return error.RemoteNotFound,
+                else => return err,
+            };
+            remote_file.close(io);
+            remote_lock = try repo_lock.acquire(gpa, io, path);
+        }
         var remote_db = try loadRemoteRepoDb(gpa, io, vcs_dir, resolved_remote, is_git_remote);
         defer remote_db.deinit();
 
@@ -1132,7 +1204,7 @@ pub fn executeCommandInDir(
                 try stdout.print("Deleted branch '{s}'\n", .{name});
             } else {
                 const cur_head = db.branches.items[db.worktrees.items[ctx.wt_id].branch_id].head_commit;
-                _ = try db.getOrCreateBranch(arg1, cur_head);
+                _ = try db.createBranch(arg1, cur_head);
                 try db.saveToFile(io, ctx.db_path);
                 try stdout.print("Created branch '{s}' at c{d}\n", .{ arg1, cur_head });
             }
@@ -1242,6 +1314,64 @@ pub fn executeCommandInDir(
     }
 
     try stdout.flush();
+}
+
+fn isPureReadOnlyCommand(subcmd: []const u8, tail_args: []const []const u8) bool {
+    for (tail_args) |a| {
+        if (std.mem.eql(u8, a, "--help") or std.mem.eql(u8, a, "-h")) return true;
+    }
+    if (std.mem.eql(u8, subcmd, "log") or
+        std.mem.eql(u8, subcmd, "show") or
+        std.mem.eql(u8, subcmd, "blame") or
+        std.mem.eql(u8, subcmd, "bisect") or
+        std.mem.eql(u8, subcmd, "search") or
+        std.mem.eql(u8, subcmd, "fsck") or
+        std.mem.eql(u8, subcmd, "archive") or
+        std.mem.eql(u8, subcmd, "git-export") or
+        std.mem.eql(u8, subcmd, "diff") or
+        std.mem.eql(u8, subcmd, "version") or
+        std.mem.eql(u8, subcmd, "--version") or
+        std.mem.eql(u8, subcmd, "-v") or
+        std.mem.eql(u8, subcmd, "--help-all") or
+        std.mem.eql(u8, subcmd, "help-all"))
+    {
+        return true;
+    }
+    if (std.mem.eql(u8, subcmd, "oplog")) {
+        for (tail_args) |a| {
+            if (std.mem.eql(u8, a, "restore")) return false;
+        }
+        return true;
+    }
+    if (std.mem.eql(u8, subcmd, "worktree")) {
+        if (tail_args.len == 0) return true;
+        return std.mem.eql(u8, tail_args[0], "list") or std.mem.eql(u8, tail_args[0], "--json");
+    }
+    if (std.mem.eql(u8, subcmd, "draft")) {
+        if (tail_args.len == 0) return true;
+        return std.mem.eql(u8, tail_args[0], "list") or
+            std.mem.eql(u8, tail_args[0], "--json") or
+            std.mem.eql(u8, tail_args[0], "show");
+    }
+    if (std.mem.eql(u8, subcmd, "branch")) {
+        if (tail_args.len == 0) return true;
+        return std.mem.eql(u8, tail_args[0], "list") or std.mem.eql(u8, tail_args[0], "--json");
+    }
+    if (std.mem.eql(u8, subcmd, "tag")) {
+        return tail_args.len == 0;
+    }
+    if (std.mem.eql(u8, subcmd, "remote")) {
+        if (tail_args.len == 0) return true;
+        return std.mem.eql(u8, tail_args[0], "list") or std.mem.eql(u8, tail_args[0], "-v");
+    }
+    if (std.mem.eql(u8, subcmd, "config")) {
+        if (tail_args.len == 0) return true;
+        const a0 = tail_args[0];
+        if (std.mem.eql(u8, a0, "list") or std.mem.eql(u8, a0, "-l") or std.mem.eql(u8, a0, "--list") or std.mem.eql(u8, a0, "get")) return true;
+        if (std.mem.eql(u8, a0, "set") or std.mem.eql(u8, a0, "unset") or std.mem.eql(u8, a0, "--unset")) return false;
+        return tail_args.len == 1;
+    }
+    return false;
 }
 
 fn resolveRemoteDbPath(gpa: Allocator, io: Io, raw_path: []const u8) ![]u8 {
@@ -1413,13 +1543,13 @@ fn printStatus(
     const c_bold_red = if (use_color) "\x1b[1;31m" else "";
 
     // 1. Active Branch, Worktree & HEAD Header
-    try writer.print("On branch {s}{s}{s} (worktree '{s}' at {s})\n", .{
+    try writer.print("On branch {s}{s}{s} (worktree '{s}')\n", .{
         c_bold_cyan,
         br.name,
         c_reset,
         wt.name,
-        wt.fs_path,
     });
+    if (verbose_mode) try writer.print("Path: {s}\n", .{wt.fs_path});
     try writer.print("HEAD: {s}c{d}{s} ({s}) \"{s}\"", .{
         c_bold_yellow,
         head_commit.id,
@@ -1444,15 +1574,15 @@ fn printStatus(
 
     if (db.remotes.items.len > 0) {
         const r0 = db.remotes.items[0];
-        try writer.print("Remote: {s} -> {s}\n", .{ r0.name, r0.path });
+        if (verbose_mode) try writer.print("Remote: {s} -> {s}\n", .{ r0.name, r0.path }) else try writer.print("Remote: {s}\n", .{r0.name});
     }
 
     const counts = computeTreeDiffCounts(head_tree, work_tree);
 
     // 2. Unresolved Algebraic Conflicts (`B + C - A`)
     if (counts.conflicted > 0) {
-        try writer.print("\n{s}Unresolved Algebraic Conflicts ({d} file(s) in B + C - A state):{s}\n", .{ c_bold_red, counts.conflicted, c_reset });
-        try writer.writeAll("  (use \"zig_vcs resolve <path> <--ours|--theirs|--base>\" or edit markers on disk and \"zig_vcs commit\")\n");
+        try writer.print("\n{s}Conflicts ({d} files):{s}\n", .{ c_bold_red, counts.conflicted, c_reset });
+        try writer.writeAll("  Resolve: zig_vcs resolve <path> <--ours|--theirs|--base>\n  Or edit conflict markers on disk and commit.\n");
         for (work_tree.entries.items) |we| {
             if (we.sum.isConflicted()) {
                 try writer.print("    {s}conflicted: {s}{s} ({d} algebraic terms)\n", .{
@@ -1468,8 +1598,8 @@ fn printStatus(
     // 3. Added / Modified / Deleted Working Tree Changes vs HEAD
     const non_conflict_changes = counts.added + counts.modified + counts.deleted;
     if (non_conflict_changes > 0) {
-        try writer.print("\nUncommitted Changes ({d} file(s) changed — auto-tracked, no staging area needed):\n", .{non_conflict_changes});
-        try writer.writeAll("  (use \"zig_vcs commit \\\"<msg>\\\" [paths...]\" to commit, \"zig_vcs diff\" to inspect, or \"zig_vcs restore <path>\" to discard)\n");
+        try writer.print("\nChanges ({d} {s}):\n", .{ non_conflict_changes, if (non_conflict_changes == 1) "file" else "files" });
+        try writer.writeAll("  Inspect: zig_vcs diff\n  Commit:  zig_vcs commit -m \"<msg>\" [paths...]\n  Discard: zig_vcs restore <path>\n");
 
         const head_items = head_tree.entries.items;
         const work_items = work_tree.entries.items;
@@ -1520,22 +1650,23 @@ fn printStatus(
             head_commit.id,
         });
     } else {
-        try writer.print(
-            "\nSummary: {d} changed ({d} added, {d} modified, {d} deleted, {d} conflicted), {d} unchanged tracked file(s).\n",
-            .{
-                counts.totalChanged(),
-                counts.added,
-                counts.modified,
-                counts.deleted,
-                counts.conflicted,
-                counts.unchanged,
-            },
-        );
+        try writer.print("\nSummary: {d} changed (", .{counts.totalChanged()});
+        var first = true;
+        inline for (.{ "added", "modified", "deleted", "conflicted" }) |label| {
+            const count = @field(counts, label);
+            if (count > 0) {
+                if (!first) try writer.writeAll(", ");
+                try writer.print("{d} {s}", .{ count, label });
+                first = false;
+            }
+        }
+        try writer.writeAll(")\n");
+        if (verbose_mode) try writer.print("Unchanged: {d} tracked files\n", .{counts.unchanged});
     }
 
     // 4. Shelved Branch Drafts (Pillar 1)
     if (db.drafts.items.len > 0) {
-        try writer.writeAll("\nShelved Branch Drafts (auto-saved on branch switch / worktree close):\n");
+        try writer.writeAll("\nShelved Branch Drafts:\n");
         for (db.drafts.items) |d| {
             const d_br = db.branches.items[d.branch_id];
             const d_head_tree = (try db.getTree(db.commits.items[d_br.head_commit].root_tree_id)).*;
@@ -1546,7 +1677,7 @@ fn printStatus(
                 .{ d_br.name, d.worktree_id, d_counts.totalChanged(), d_br.head_commit },
             );
         }
-        try writer.writeAll("  (use \"zig_vcs switch <branch>\" to resume, \"zig_vcs draft show <branch>\" to inspect, or \"zig_vcs draft apply <branch>\")\n");
+        try writer.writeAll("  Resume:  zig_vcs switch <branch>\n  Inspect: zig_vcs draft show <branch>\n  Apply:   zig_vcs draft apply <branch>\n");
     }
 
     // 5. Other Linked Worktrees
@@ -1569,7 +1700,7 @@ fn printStatus(
     }
 
     // 6. Recent Oplog Undo Hint
-    if (db.oplog.items.len > 0) {
+    if (verbose_mode and db.oplog.items.len > 0) {
         const last_idx = db.oplog.items.len - 1;
         const last_op = db.oplog.items[last_idx];
         try writer.print("\nLast operation: [{d}] {s} (run \"zig_vcs undo\" to revert)\n", .{
@@ -1627,7 +1758,15 @@ fn printRootOverview(
     if (materializer.resolveWorkspaceContext(gpa, io, workspace_dir)) |ctx_val| {
         var ctx = ctx_val;
         defer ctx.deinit(gpa);
-        if (repo_db.RepoDb.loadFromFile(gpa, io, ctx.db_path)) |db_val| {
+        const db_exists = if (Io.Dir.cwd().openFile(io, ctx.db_path, .{ .mode = .read_only })) |ef| blk_ex: {
+            ef.close(io);
+            break :blk_ex true;
+        } else |_| false;
+
+        if (db_exists) {
+            const ov_lock = repo_lock.acquireShared(gpa, io, ctx.db_path) catch null;
+            defer if (ov_lock) |lf| lf.close(io);
+            if (repo_db.RepoDb.loadFromFileLazy(gpa, io, ctx.db_path)) |db_val| {
             var db = db_val;
             defer db.deinit();
             _ = materializer.syncWorktreeFromDisk(gpa, io, &db, ctx.wt_id, ctx.worktree_dir) catch {};
@@ -1671,7 +1810,14 @@ fn printRootOverview(
                     },
                 );
             }
-        } else |_| {
+            } else |_| {
+                try writer.writeAll(
+                    \\
+                    \\Workspace: Not inside an initialized repository (run 'zig_vcs init' or 'zig_vcs clone <src> <dst>').
+                    \\
+                );
+            }
+        } else {
             try writer.writeAll(
                 \\
                 \\Workspace: Not inside an initialized repository (run 'zig_vcs init' or 'zig_vcs clone <src> <dst>').
@@ -1696,6 +1842,7 @@ fn printRootOverview(
         \\    clone <src_repo> [dst_dir]       Clone .vcs or .git repository into <dst_dir>
         \\    pull [remote] [branch]           Fetch & algebraically merge remote branch
         \\    push [remote] [branch] [--force] Push branch commits to remote
+        \\    peer <command>                   Collaborate with peers and administer servers
         \\
         \\  Working Tree (Auto-Tracked — No 'git add' Staging Area):
         \\    status [-s|--short] [--json]     Show working tree changes vs HEAD, conflicts & drafts
@@ -1710,7 +1857,7 @@ fn printRootOverview(
         \\
         \\  History & Instant Undo:
         \\    log [-n N] [--stat] [--oneline]  Inspect commit history DAG
-        \\    undo                             Revert last operation in O(1) via single-DB oplog
+        \\    undo                             Revert last operation via the repository oplog
         \\    config [list|get|set] [k] [v]    Get or set repository configuration (user.name, user.email, color.ui)
         \\
         \\Further Help:
@@ -1761,7 +1908,7 @@ fn printAdvancedOverview(writer: *Io.Writer, appended_to_root: bool) !void {
         \\    redo                               Re-apply last undone operation from persistent redo stack
         \\    oplog [-n N] [--json] | restore N  Inspect operation log or jump directly to oplog[N]
         \\    fsck [--json]                      Verify BLAKE3 hashes, DAG acyclicity & Z[A_bot] sum=1 invariants
-        \\    gc                                 Compact 4KB shadow-paged DB image & reclaim inactive pages
+        \\    gc                                 Checkpoint and VACUUM SQLite, preserving history
         \\    archive <out.tar> [rev] [--prefix] Export revision to deterministic POSIX ustar .tar archive
         \\    git-export [file] / git-import <f> Bi-directional git fast-export / fast-import stream bridge
         \\
@@ -1777,7 +1924,9 @@ fn printCommandHelp(
     topic: []const u8,
     writer: *Io.Writer,
 ) !void {
-    if (std.mem.eql(u8, topic, "status")) {
+    if (std.mem.eql(u8, topic, "peer")) {
+        try peer_cli.help.print(writer, &.{});
+    } else if (std.mem.eql(u8, topic, "status")) {
         try writer.writeAll(
             \\Usage: zig_vcs status [-s|--short] [--json] [-v|--verbose]
             \\
@@ -1977,7 +2126,7 @@ fn printCommandHelp(
         try writer.writeAll(
             \\Usage: zig_vcs undo | zig_vcs redo
             \\
-            \\Atomically reverts ('undo') or re-applies ('redo') the last repository state transition in O(1)
+            \\Atomically reverts ('undo') or re-applies ('redo') the last repository state transition
             \\using the persistent single-DB oplog and redo stack (INV-6).
             \\
         );
@@ -1992,7 +2141,7 @@ fn printCommandHelp(
         try writer.writeAll(
             \\Usage: zig_vcs fsck [--json]
             \\
-            \\Verifies BLAKE3 cryptographic hashes on all blobs/superblocks, commit DAG acyclicity (INV-2),
+            \\Verifies BLAKE3 hashes on artifacts and SQLite records, commit DAG acyclicity (INV-2),
             \\and Z[A_bot] free abelian group conservation (INV-5).
             \\
         );
@@ -2000,7 +2149,7 @@ fn printCommandHelp(
         try writer.writeAll(
             \\Usage: zig_vcs gc
             \\
-            \\Compacts the 4KB shadow-paged database file (.vcs/db.vcs) and reclaims inactive historical pages.
+            \\Checkpoints SQLite WAL and runs VACUUM, preserving all history, drafts, and undo records.
             \\
         );
     } else if (std.mem.eql(u8, topic, "clone")) {
@@ -2209,6 +2358,18 @@ pub fn suggestClosestCommand(unknown: []const u8) ?[]const u8 {
 
 /// Formats any CLI error into a clean, user-friendly diagnostic message with an actionable recovery hint.
 pub fn formatCliErrorAlloc(gpa: Allocator, err: anyerror, args: []const []const u8) ![]u8 {
+    var json = false;
+    if (args.len > 0 and std.mem.eql(u8, args[0], "peer")) for (args) |arg| {
+        if (std.mem.eql(u8, arg, "--json")) json = true;
+    };
+    if (!json) return formatCliErrorHuman(gpa, err, args);
+    const message = try formatCliErrorHuman(gpa, err, args);
+    defer gpa.free(message);
+    const encoded = try std.json.Stringify.valueAlloc(gpa, .{ .ok = false, .code = @errorName(err), .message = std.mem.trimEnd(u8, message, "\n") }, .{});
+    defer gpa.free(encoded);
+    return std.fmt.allocPrint(gpa, "{s}\n", .{encoded});
+}
+fn formatCliErrorHuman(gpa: Allocator, err: anyerror, args: []const []const u8) ![]u8 {
     const raw_cmd = if (args.len > 0) args[0] else "";
     const cmd = resolveCommandAlias(raw_cmd);
     var aw: Io.Writer.Allocating = .init(gpa);
@@ -2216,6 +2377,28 @@ pub fn formatCliErrorAlloc(gpa: Allocator, err: anyerror, args: []const []const 
     const w = &aw.writer;
 
     switch (err) {
+        error.ServerNotInitialized => try w.writeAll("error: No initialized server directory selected.\n  hint: Run 'peer server init <directory>', enter that directory, or pass it explicitly. No global server is selected automatically.\n"),
+        error.ServerAlreadyInitialized => try w.writeAll("error: This directory already contains a server. Use 'peer server status' or 'peer server serve'.\n"),
+        error.UnknownNamedPeer => try w.writeAll("error: Unknown named peer. Run 'peer list' or 'peer add <name> <link>'.\n"),
+        error.PeerCredentialChanged => try w.writeAll("error: The saved peer's device identity changed. Review the connection before replacing it.\n"),
+        error.PeerFetchRequired => try w.writeAll("error: Publication would replace unseen or divergent remote history. Fetch and reconcile before publishing.\n"),
+        error.PendingPeerTransfer => try w.writeAll("error: This peer has an unfinished transfer. Resume it or cancel it with 'peer pending cancel' before removing the connection.\n"),
+        error.IrohDisabled => try w.writeAll("error: This build does not include peer networking.\n  hint: Run 'sh tools/build-iroh.sh' once, then 'zig build'.\n"),
+        error.RepositoryBusy => try w.writeAll("error: Repository is busy with another transaction. Retry; reuse the request ID if publishing.\n"),
+        error.StaleRepository => try w.writeAll("error: Repository changed since it was loaded. Reload and retry.\n"),
+        error.RepositoryIdentityMismatch => try w.writeAll("error: Refusing to overwrite a different repository database. Use a new destination for a clone or restore.\n"),
+        error.InvalidRepositoryDatabase => try w.writeAll("error: Unsupported repository database. Restore a verified current-format backup into a new SQLite destination.\n"),
+        error.SqliteConstraint => try w.writeAll("error: Database constraint failed. Check repository identities, names, and paths.\n"),
+        error.InvalidServerDatabase => try w.writeAll("error: Not a current server registry. Select a state directory created by 'peer server init'.\n"),
+        error.RepositoryBusyOrUnregistered => try w.writeAll("error: Repository has active requests or is not registered. Retry or inspect 'peer server repo list'.\n"),
+        error.RepositoryMustBeDisabledAndIdle => try w.writeAll("error: Disable the repository and wait for active requests before unregistering it. Files will be retained.\n"),
+        error.InvalidRepositoryLimit => try w.writeAll("error: The per-repository active request limit must be between 1 and 4.\n"),
+        error.InvalidPeerArguments, error.UnknownPeerCommand => try peer_cli.help.errorHint(w, if (args.len > 0) args[1..] else &.{}),
+        error.StaleHead => try w.writeAll("error: Remote branch changed. Fetch and reconcile before publishing with a new request ID.\n"),
+        error.RequestIdCollision => try w.writeAll("error: Request ID already belongs to a different publication. Use a new request ID.\n"),
+        error.HomeDirectoryNotFound, error.InvalidPeerHome => try w.writeAll("error: Cannot locate a user settings directory. Set ZIG_VCS_HOME to an absolute directory outside repository checkouts.\n"),
+        error.InsecureKeyPermissions => try w.writeAll("error: Private key file must only be accessible to its owner (mode 0600).\n"),
+        error.KeyInsideRepository => try w.writeAll("error: Store private keys outside repository checkouts so they cannot be committed or shared.\n"),
         error.FileNotFound => {
             try w.print(
                 "error: Not inside an initialized zig_vcs repository (or target file was not found).\n" ++

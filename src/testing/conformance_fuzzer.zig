@@ -1,7 +1,7 @@
 //! Milestone 3: Differential Conformance Fuzzer & Crash-Fault Injection Harness.
 //!
 //! Executes randomized multi-worktree, multi-branch operation traces against the production
-//! `RepoDb` + `PagedImage` + `FormalTreeSum` stack while maintaining an independent shadow
+//! `RepoDb` + SQLite + `FormalTreeSum` stack while maintaining an independent shadow
 //! specification oracle (`OracleState`) and verifying all 6 formal invariants (`INV-1`..`INV-6`)
 //! from `ARCHITECTURE.md` after every single step!
 
@@ -9,12 +9,11 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const repo_db = @import("../storage/repo_db.zig");
 const delta = @import("../storage/delta.zig");
-const paged_file = @import("../storage/paged_file.zig");
+const sqlite = @import("../storage/sqlite.zig");
 const diff3 = @import("../algebra/diff3_anchors.zig");
 
 pub const RepoDb = repo_db.RepoDb;
 pub const TreeId = repo_db.TreeId;
-pub const PagedImage = paged_file.PagedImage;
 
 pub const FuzzStats = struct {
     trials_run: usize = 0,
@@ -24,7 +23,8 @@ pub const FuzzStats = struct {
     rebases_executed: usize = 0,
     switches_executed: usize = 0,
     undos_executed: usize = 0,
-    crash_recoveries_verified: usize = 0,
+    rollback_recoveries_verified: usize = 0,
+    publications_executed: usize = 0,
 };
 
 const PATH_POOL = [_][]const u8{
@@ -51,6 +51,7 @@ const CONTENT_POOL = [_][]const u8{
 };
 
 fn decodeBlobForCheck(alloc: Allocator, db: *const RepoDb, idx: usize) !?[]u8 {
+    if (db.blobs.items[idx].stored) return try db.runtime_cache.?.blob_backing.?.readRaw(alloc, @intCast(idx), 0);
     if (db.blobs.items[idx].delta_base_idx == null) return null;
 
     var chain: [40]u32 = undefined;
@@ -119,7 +120,11 @@ pub fn checkAllFormalInvariants(
     }
 
     // INV-5b: Free Abelian Group Conservation (`sum(coeff_i) == 1` for every PathSum in every Tree)
-    for (db.trees.items, 0..) |tree, t_idx| {
+    for (0..db.trees.items.len) |t_idx| {
+        if (t_idx < db.tree_stored.items.len and db.tree_stored.items[t_idx].stored) {
+            _ = try db.getTree(@intCast(t_idx));
+        }
+        const tree = db.trees.items[t_idx];
         const entries = if (t_idx < db.tree_deltas.items.len and db.tree_deltas.items[t_idx] != null)
             db.tree_deltas.items[t_idx].?.upserts
         else
@@ -154,6 +159,7 @@ pub fn checkAllFormalInvariants(
 /// Run `num_trials` randomized fuzzing traces of length `steps_per_trial`.
 pub fn runDifferentialFuzzCampaign(
     allocator: Allocator,
+    io: std.Io,
     seed: u64,
     num_trials: usize,
     steps_per_trial: usize,
@@ -173,8 +179,11 @@ pub fn runDifferentialFuzzCampaign(
         _ = try db.getOrCreateBranch("exp", 0);
         _ = try db.addWorktree("fuzz-wt1", "/tmp/fuzz-wt1", "feat");
 
-        var paged_img = try PagedImage.init(allocator);
-        defer paged_img.deinit();
+        var random: [16]u8 = undefined;
+        try io.randomSecure(&random);
+        const db_path = try std.fmt.allocPrint(allocator, "/private/tmp/zig-vcs-fuzz-{s}.sqlite", .{std.fmt.bytesToHex(random, .lower)});
+        defer allocator.free(db_path);
+        defer std.Io.Dir.cwd().deleteFile(io, db_path) catch {};
 
         for (0..steps_per_trial) |step_idx| {
             stats.total_steps_executed += 1;
@@ -265,6 +274,19 @@ pub fn runDifferentialFuzzCampaign(
                 if (was_dirty) {
                     try std.testing.expectEqual(tid_before, db.worktrees.items[wt_id].working_tree_id);
                 }
+            } else if (action_roll < 98) {
+                // Optimistic publication is a pointer transaction; no working copy is checked out.
+                const bid = rng.intRangeLessThan(u32, 0, @intCast(db.branches.items.len));
+                const target = rng.intRangeLessThan(u32, 0, @intCast(db.commits.items.len));
+                const before = db.branches.items[bid].head_commit;
+                const wt0 = db.worktrees.items[0].working_tree_id;
+                const wt1 = db.worktrees.items[1].working_tree_id;
+                try std.testing.expect(try db.compareAndSwapBranchHead(db.branches.items[bid].name, before, target));
+                try std.testing.expectEqual(target, db.branches.items[bid].head_commit);
+                try std.testing.expectEqual(wt0, db.worktrees.items[0].working_tree_id);
+                try std.testing.expectEqual(wt1, db.worktrees.items[1].working_tree_id);
+                if (before != target) try std.testing.expect(!try db.compareAndSwapBranchHead(db.branches.items[bid].name, before, before));
+                stats.publications_executed += 1;
             } else {
                 // Action: Atomic Undo + Redo Round-Trip Check (INV-6)
                 const wt0_tid_before = db.worktrees.items[0].working_tree_id;
@@ -282,27 +304,24 @@ pub fn runDifferentialFuzzCampaign(
             // Verify all 6 formal invariants after every single step!
             try checkAllFormalInvariants(&db, prev_commits, prev_blobs);
 
-            // Every 10 steps, test Dual-Superblock Paged Commit + Torn-Write Crash Recovery!
+            // Persist the real backend, abandon an uncommitted write, then reload.
             if (step_idx % 10 == 9) {
-                const snap_bytes = try db.serializeToBytes(allocator);
-                defer allocator.free(snap_bytes);
-
-                _ = try paged_img.commitSnapshot(snap_bytes);
-                try paged_img.injectTornCommitFault(snap_bytes[0 .. snap_bytes.len / 2]);
-
-                const rec = try paged_img.recoverLatestSnapshot(allocator);
-                defer allocator.free(rec.payload);
-                try std.testing.expect(rec.fell_back_from_corrupt_slot);
-
-                var recovered_db = try RepoDb.deserializeFromBytes(allocator, rec.payload);
+                try db.saveToFile(io, db_path);
+                {
+                    const conn = try sqlite.Connection.open(allocator, db_path);
+                    defer conn.close();
+                    try conn.exec("BEGIN IMMEDIATE; DELETE FROM branches; DELETE FROM worktrees;");
+                    // Closing without COMMIT rolls back the entire transaction.
+                }
+                var recovered_db = try RepoDb.loadFromFile(allocator, io, db_path);
                 defer recovered_db.deinit();
-
+                try checkAllFormalInvariants(&recovered_db, db.commits.items.len, db.blobs.items.len);
                 try std.testing.expectEqual(db.commits.items.len, recovered_db.commits.items.len);
                 try std.testing.expectEqual(
                     db.worktrees.items[0].working_tree_id,
                     recovered_db.worktrees.items[0].working_tree_id,
                 );
-                stats.crash_recoveries_verified += 1;
+                stats.rollback_recoveries_verified += 1;
             }
         }
     }
@@ -310,10 +329,10 @@ pub fn runDifferentialFuzzCampaign(
     return stats;
 }
 
-test "Conformance Fuzzer: 1,000 randomized multi-worktree steps + 100 torn-write crash recoveries satisfy all 6 invariants" {
+test "Conformance Fuzzer: 1,000 randomized multi-worktree steps + 100 SQLite transaction rollbacks satisfy all 6 invariants" {
     const gpa = std.testing.allocator;
-    const stats = try runDifferentialFuzzCampaign(gpa, 0xC0FFEE_2026, 20, 50);
+    const stats = try runDifferentialFuzzCampaign(gpa, std.testing.io, 0xC0FFEE_2026, 20, 50);
     try std.testing.expectEqual(@as(usize, 20), stats.trials_run);
     try std.testing.expectEqual(@as(usize, 1000), stats.total_steps_executed);
-    try std.testing.expectEqual(@as(usize, 100), stats.crash_recoveries_verified);
+    try std.testing.expectEqual(@as(usize, 100), stats.rollback_recoveries_verified);
 }

@@ -12,6 +12,7 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const repo_db = @import("../storage/repo_db.zig");
 const tree_sum = @import("../algebra/tree_sum.zig");
+const sqlite_repo = @import("../storage/sqlite_repo.zig");
 const materializer = @import("../worktree/materializer.zig");
 
 pub const RepoDb = repo_db.RepoDb;
@@ -124,7 +125,7 @@ pub fn emitFastExportStream(allocator: Allocator, db: *const RepoDb) ![]u8 {
                     const m_line = try std.fmt.allocPrint(
                         allocator,
                         "M {o} :{d} {s}\n",
-                        .{ @intFromEnum(entry.mode), b_mark, entry.path },
+                        .{ @backingInt(entry.mode), b_mark, entry.path },
                     );
                     defer allocator.free(m_line);
                     try out.appendSlice(allocator, m_line);
@@ -138,7 +139,7 @@ pub fn emitFastExportStream(allocator: Allocator, db: *const RepoDb) ![]u8 {
                             const m_line = try std.fmt.allocPrint(
                                 allocator,
                                 "M {o} :{d} {s}\n",
-                                .{ @intFromEnum(entry.mode), b_mark, entry.path },
+                                .{ @backingInt(entry.mode), b_mark, entry.path },
                             );
                             defer allocator.free(m_line);
                             try out.appendSlice(allocator, m_line);
@@ -151,7 +152,7 @@ pub fn emitFastExportStream(allocator: Allocator, db: *const RepoDb) ![]u8 {
                 try out.print(
                     allocator,
                     "# zig-vcs-conflict {o} {s}\t",
-                    .{ @intFromEnum(entry.mode), entry.path },
+                    .{ @backingInt(entry.mode), entry.path },
                 );
                 for (entry.sum.terms.items, 0..) |term, tidx| {
                     if (tidx > 0) try out.append(allocator, ',');
@@ -197,8 +198,7 @@ pub fn emitFastExportStream(allocator: Allocator, db: *const RepoDb) ![]u8 {
 }
 
 fn findBlobMark(db: *const RepoDb, hash: ArtifactHash) ?usize {
-    @constCast(db).ensureBlobIndexPopulated() catch {};
-    if (db.blob_index.get(hash)) |idx| {
+    if (db.lookupBlobIndex(hash)) |idx| {
         return @as(usize, idx) + 1;
     }
     for (db.blobs.items, 0..) |b, idx| {
@@ -224,9 +224,111 @@ fn formatFastExportIdentAlloc(allocator: Allocator, author: []const u8) ![]u8 {
     return std.fmt.allocPrint(allocator, "{s} <user@zig-vcs.local>", .{if (author.len > 0) author else "user"});
 }
 
+const PipeChunkRing = struct {
+    const slot_count = 16;
+    const slot_size = 1024 * 1024;
+
+    slots: [slot_count][]u8,
+    lens: [slot_count]usize = @splat(0),
+    head: usize = 0,
+    tail: usize = 0,
+    filled: usize = 0,
+    has_active: bool = false,
+    eof: bool = false,
+    aborted: bool = false,
+    read_err: ?anyerror = null,
+    mutex: Io.Mutex = .init,
+    not_empty: Io.Condition = .init,
+    not_full: Io.Condition = .init,
+
+    fn init(allocator: Allocator) !PipeChunkRing {
+        var slots: [slot_count][]u8 = undefined;
+        var n: usize = 0;
+        errdefer for (slots[0..n]) |s| allocator.free(s);
+        while (n < slot_count) : (n += 1) {
+            slots[n] = try allocator.alloc(u8, slot_size);
+        }
+        return .{ .slots = slots };
+    }
+
+    fn deinit(self: *PipeChunkRing, allocator: Allocator) void {
+        for (self.slots) |s| allocator.free(s);
+    }
+
+    fn abort(self: *PipeChunkRing, io: Io) void {
+        self.mutex.lockUncancelable(io);
+        self.aborted = true;
+        self.not_full.signal(io);
+        self.not_empty.signal(io);
+        self.mutex.unlock(io);
+    }
+
+    fn acquireChunk(self: *PipeChunkRing, io: Io) !?[]const u8 {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        if (self.has_active) {
+            self.head = (self.head + 1) % slot_count;
+            self.filled -= 1;
+            self.has_active = false;
+            self.not_full.signal(io);
+        }
+        while (self.filled == 0 and !self.eof and !self.aborted) {
+            self.not_empty.waitUncancelable(io, &self.mutex);
+        }
+        if (self.filled == 0) {
+            if (self.read_err) |err| return err;
+            return null;
+        }
+        self.has_active = true;
+        return self.slots[self.head][0..self.lens[self.head]];
+    }
+};
+
+const PipeProducerCtx = struct {
+    ring: *PipeChunkRing,
+    file: Io.File,
+    io: Io,
+
+    fn run(self: *PipeProducerCtx) void {
+        while (true) {
+            var slot_idx: usize = 0;
+            {
+                self.ring.mutex.lockUncancelable(self.io);
+                while (self.ring.filled == PipeChunkRing.slot_count and !self.ring.aborted) {
+                    self.ring.not_full.waitUncancelable(self.io, &self.ring.mutex);
+                }
+                const stop = self.ring.aborted;
+                slot_idx = self.ring.tail;
+                self.ring.mutex.unlock(self.io);
+                if (stop) return;
+            }
+            var iov = [_][]u8{self.ring.slots[slot_idx]};
+            const got = self.file.readStreaming(self.io, &iov) catch |err| {
+                self.ring.mutex.lockUncancelable(self.io);
+                if (err != error.EndOfStream) self.ring.read_err = err;
+                self.ring.eof = true;
+                self.ring.not_empty.signal(self.io);
+                self.ring.mutex.unlock(self.io);
+                return;
+            };
+            if (got == 0) continue;
+            self.ring.mutex.lockUncancelable(self.io);
+            self.ring.lens[slot_idx] = got;
+            self.ring.tail = (self.ring.tail + 1) % PipeChunkRing.slot_count;
+            self.ring.filled += 1;
+            self.ring.not_empty.signal(self.io);
+            self.ring.mutex.unlock(self.io);
+        }
+    }
+};
+
 const FastExportReader = struct {
     allocator: Allocator,
-    reader: *Io.Reader,
+    reader: ?*Io.Reader = null,
+    ring: ?*PipeChunkRing = null,
+    io: ?Io = null,
+    cur_buf: []const u8 = &.{},
+    cur_pos: usize = 0,
     line_buf: std.ArrayList(u8) = .empty,
     pushed_line: std.ArrayList(u8) = .empty,
     has_pushed_line: bool = false,
@@ -236,30 +338,60 @@ const FastExportReader = struct {
         self.pushed_line.deinit(self.allocator);
     }
 
+    inline fn buffered(self: *FastExportReader) []const u8 {
+        if (self.ring != null) return self.cur_buf[self.cur_pos..];
+        return self.reader.?.buffered();
+    }
+
+    inline fn toss(self: *FastExportReader, n: usize) void {
+        if (self.ring != null) {
+            self.cur_pos += n;
+        } else {
+            self.reader.?.toss(n);
+        }
+    }
+
+    fn refill(self: *FastExportReader) !bool {
+        if (self.ring) |r| {
+            if (self.cur_pos < self.cur_buf.len) return true;
+            const next = try r.acquireChunk(self.io.?) orelse return false;
+            self.cur_buf = next;
+            self.cur_pos = 0;
+            return true;
+        }
+        _ = self.reader.?.peekByte() catch |err| switch (err) {
+            error.EndOfStream => return false,
+            else => return err,
+        };
+        return true;
+    }
+
     fn readLine(self: *FastExportReader) !?[]const u8 {
         if (self.has_pushed_line) {
             self.has_pushed_line = false;
             return self.pushed_line.items;
         }
+        const avail0 = self.buffered();
+        if (std.mem.indexOfScalar(u8, avail0, '\n')) |nl_idx| {
+            self.toss(nl_idx + 1);
+            return std.mem.trimEnd(u8, avail0[0..nl_idx], "\r");
+        }
         self.line_buf.clearRetainingCapacity();
         while (true) {
-            const avail = self.reader.buffered();
+            const avail = self.buffered();
             if (std.mem.indexOfScalar(u8, avail, '\n')) |nl_idx| {
                 try self.line_buf.appendSlice(self.allocator, avail[0..nl_idx]);
-                self.reader.toss(nl_idx + 1);
+                self.toss(nl_idx + 1);
                 return std.mem.trimEnd(u8, self.line_buf.items, "\r");
             }
             if (avail.len > 0) {
                 try self.line_buf.appendSlice(self.allocator, avail);
-                self.reader.toss(avail.len);
+                self.toss(avail.len);
             }
-            _ = self.reader.peekByte() catch |err| switch (err) {
-                error.EndOfStream => {
-                    if (self.line_buf.items.len == 0) return null;
-                    return std.mem.trimEnd(u8, self.line_buf.items, "\r");
-                },
-                else => return err,
-            };
+            if (!try self.refill()) {
+                if (self.line_buf.items.len == 0) return null;
+                return std.mem.trimEnd(u8, self.line_buf.items, "\r");
+            }
         }
     }
 
@@ -276,29 +408,105 @@ const FastExportReader = struct {
     fn readExact(self: *FastExportReader, dst: []u8) !void {
         std.debug.assert(!self.has_pushed_line);
         if (dst.len == 0) return;
-        self.reader.readSliceAll(dst) catch |err| switch (err) {
-            error.EndOfStream => return error.UnexpectedEofInFastImport,
-            else => return err,
-        };
+        if (self.ring == null) {
+            self.reader.?.readSliceAll(dst) catch |err| switch (err) {
+                error.EndOfStream => return error.UnexpectedEofInFastImport,
+                else => return err,
+            };
+            return;
+        }
+        var written: usize = 0;
+        while (written < dst.len) {
+            const avail = self.buffered();
+            if (avail.len > 0) {
+                const take = @min(avail.len, dst.len - written);
+                @memcpy(dst[written..][0..take], avail[0..take]);
+                written += take;
+                self.toss(take);
+            } else if (!try self.refill()) {
+                return error.UnexpectedEofInFastImport;
+            }
+        }
     }
 
     fn discardExact(self: *FastExportReader, len: usize) !void {
         std.debug.assert(!self.has_pushed_line);
         if (len == 0) return;
-        self.reader.discardAll(len) catch |err| switch (err) {
-            error.EndOfStream => return error.UnexpectedEofInFastImport,
-            else => return err,
-        };
+        if (self.ring == null) {
+            self.reader.?.discardAll(len) catch |err| switch (err) {
+                error.EndOfStream => return error.UnexpectedEofInFastImport,
+                else => return err,
+            };
+            return;
+        }
+        var rem = len;
+        while (rem > 0) {
+            const avail = self.buffered();
+            if (avail.len > 0) {
+                const drop = @min(avail.len, rem);
+                self.toss(drop);
+                rem -= drop;
+            } else if (!try self.refill()) {
+                return error.UnexpectedEofInFastImport;
+            }
+        }
     }
 
     fn consumeOptionalNewline(self: *FastExportReader) !void {
         std.debug.assert(!self.has_pushed_line);
-        const b = self.reader.peekByte() catch |err| switch (err) {
-            error.EndOfStream => return,
-            else => return err,
-        };
-        if (b == '\n') self.reader.toss(1);
+        if (self.ring == null) {
+            const b = self.reader.?.peekByte() catch |err| switch (err) {
+                error.EndOfStream => return,
+                else => return err,
+            };
+            if (b == '\n') self.reader.?.toss(1);
+            return;
+        }
+        if (!try self.refill()) return;
+        const avail = self.buffered();
+        if (avail.len > 0 and avail[0] == '\n') self.toss(1);
     }
+};
+
+const MarkTable = struct {
+    dense: std.ArrayList(u32) = .empty,
+    sparse: std.AutoHashMapUnmanaged(u64, u32) = .empty,
+
+    const empty_val = std.math.maxInt(u32);
+    const dense_limit: u64 = 65_536;
+
+    fn deinit(self: *MarkTable, a: Allocator) void {
+        self.dense.deinit(a);
+        self.sparse.deinit(a);
+    }
+
+    fn put(self: *MarkTable, a: Allocator, mark: u64, value: u32) !void {
+        if (mark < dense_limit) {
+            const idx: usize = @intCast(mark);
+            if (idx >= self.dense.items.len) {
+                const old_len = self.dense.items.len;
+                try self.dense.resize(a, idx + 1);
+                @memset(self.dense.items[old_len..], empty_val);
+            }
+            self.dense.items[idx] = value;
+            return;
+        }
+        try self.sparse.put(a, mark, value);
+    }
+
+    fn get(self: *const MarkTable, mark: u64) ?u32 {
+        if (mark < self.dense.items.len) {
+            const v = self.dense.items[@intCast(mark)];
+            return if (v == empty_val) null else v;
+        }
+        if (mark >= dense_limit) return self.sparse.get(mark);
+        return null;
+    }
+};
+
+const LocalStagedOp = struct {
+    op: RepoDb.StagedTreeOp,
+    seq: usize,
 };
 
 /// Parse a `git fast-export` stream into `db`, populating blobs, trees, commits, and branches!
@@ -307,22 +515,34 @@ pub fn importFastExportStream(allocator: Allocator, db: *RepoDb, stream: []const
     return importFastExportReader(allocator, db, &fixed);
 }
 
+const IMPORT_NURSERY_BYTES: usize = 32 * 1024 * 1024;
+
 /// Streaming parser for `git fast-export` (`Io.Reader`), avoiding whole-stream RAM buffering!
 pub fn importFastExportReader(allocator: Allocator, db: *RepoDb, reader: *Io.Reader) !void {
-    var blob_marks = std.AutoHashMap(u64, ArtifactHash).init(allocator);
-    defer blob_marks.deinit();
+    return importFastExportWithSource(allocator, db, .{ .allocator = allocator, .reader = reader });
+}
 
-    var commit_marks = std.AutoHashMap(u64, CommitId).init(allocator);
-    defer commit_marks.deinit();
+fn importFastExportReaderRing(allocator: Allocator, db: *RepoDb, ring: *PipeChunkRing, io: Io) !void {
+    return importFastExportWithSource(allocator, db, .{ .allocator = allocator, .ring = ring, .io = io });
+}
 
-    var last_hash_by_path: std.StringHashMapUnmanaged(ArtifactHash) = .empty;
+fn importFastExportWithSource(allocator: Allocator, db: *RepoDb, fr_init: FastExportReader) !void {
+    for (db.blobs.items) |*b| b.import_settled = true;
+
+    var blob_marks: MarkTable = .{};
+    defer blob_marks.deinit(allocator);
+
+    var commit_marks: MarkTable = .{};
+    defer commit_marks.deinit(allocator);
+
+    var last_blob_by_path: std.StringHashMapUnmanaged(u32) = .empty;
     defer {
-        var it = last_hash_by_path.keyIterator();
+        var it = last_blob_by_path.keyIterator();
         while (it.next()) |k| allocator.free(k.*);
-        last_hash_by_path.deinit(allocator);
+        last_blob_by_path.deinit(allocator);
     }
 
-    var fr: FastExportReader = .{ .allocator = allocator, .reader = reader };
+    var fr = fr_init;
     defer fr.deinit();
 
     var blob_buf: std.ArrayList(u8) = .empty;
@@ -336,6 +556,11 @@ pub fn importFastExportReader(allocator: Allocator, db: *RepoDb, reader: *Io.Rea
     var tag_buf: std.ArrayList(u8) = .empty;
     defer tag_buf.deinit(allocator);
 
+    var commit_arena = std.heap.ArenaAllocator.init(allocator);
+    defer commit_arena.deinit();
+    var staged_ops: std.ArrayList(LocalStagedOp) = .empty;
+    defer staged_ops.deinit(allocator);
+
     while (try fr.readLine()) |line| {
         if (line.len == 0) continue;
 
@@ -346,12 +571,21 @@ pub fn importFastExportReader(allocator: Allocator, db: *RepoDb, reader: *Io.Rea
                     mark_id = try std.fmt.parseInt(u64, sub["mark :".len..], 10);
                 } else if (std.mem.startsWith(u8, sub, "data ")) {
                     const data_len = try std.fmt.parseInt(usize, sub["data ".len..], 10);
-                    try blob_buf.resize(allocator, data_len);
-                    try fr.readExact(blob_buf.items);
+                    if (data_len > 64 * 1024 * 1024) return error.PayloadTooLarge;
+                    blob_buf.clearRetainingCapacity();
+                    var rem = data_len;
+                    var chunk: [64 * 1024]u8 = undefined;
+                    while (rem > 0) {
+                        const take = @min(rem, chunk.len);
+                        try fr.readExact(chunk[0..take]);
+                        try blob_buf.appendSlice(allocator, chunk[0..take]);
+                        rem -= take;
+                    }
                     try fr.consumeOptionalNewline();
 
-                    const hash = try db.putBlobRaw(blob_buf.items);
-                    if (mark_id) |m| try blob_marks.put(m, hash);
+                    const ins = try db.putBlobRawIndexed(blob_buf.items);
+                    if (mark_id) |m| try blob_marks.put(allocator, m, ins.idx);
+                    try sqlite_repo.maybeSpillImportNursery(db, IMPORT_NURSERY_BYTES);
                     if (blob_buf.capacity > 1024 * 1024) {
                         blob_buf.shrinkAndFree(allocator, 256 * 1024);
                     }
@@ -375,10 +609,13 @@ pub fn importFastExportReader(allocator: Allocator, db: *RepoDb, reader: *Io.Rea
 
             const br_id = try db.getOrCreateBranch(branch_name, 0);
             const current_head = db.branches.items[br_id].head_commit;
-            var manifest: TreeManifest = .{};
-            var manifest_initialized = false;
-            var manifest_owned = true;
-            errdefer if (manifest_owned) manifest.deinit(allocator);
+
+            _ = commit_arena.reset(.retain_capacity);
+            const temp = commit_arena.allocator();
+            staged_ops.clearRetainingCapacity();
+            var saw_deleteall = false;
+            var parent_tree_opt: ?*const TreeManifest = null;
+            var parent_tree_checked = false;
 
             while (try fr.readLine()) |sub| {
                 if (sub.len == 0) break;
@@ -400,8 +637,16 @@ pub fn importFastExportReader(allocator: Allocator, db: *RepoDb, reader: *Io.Rea
                     if (parsePersonTzOffsetMin(sub["committer ".len..])) |tz| commit_tz = tz;
                 } else if (std.mem.startsWith(u8, sub, "data ")) {
                     const data_len = try std.fmt.parseInt(usize, sub["data ".len..], 10);
-                    try msg_buf.resize(allocator, data_len);
-                    try fr.readExact(msg_buf.items);
+                    if (data_len > 16 * 1024 * 1024) return error.PayloadTooLarge;
+                    msg_buf.clearRetainingCapacity();
+                    var rem = data_len;
+                    var chunk: [64 * 1024]u8 = undefined;
+                    while (rem > 0) {
+                        const take = @min(rem, chunk.len);
+                        try fr.readExact(chunk[0..take]);
+                        try msg_buf.appendSlice(allocator, chunk[0..take]);
+                        rem -= take;
+                    }
                     const last_is_nl = data_len > 0 and msg_buf.items[data_len - 1] == '\n';
                     if (!last_is_nl) {
                         try fr.consumeOptionalNewline();
@@ -412,11 +657,10 @@ pub fn importFastExportReader(allocator: Allocator, db: *RepoDb, reader: *Io.Rea
                     const p_mark = try std.fmt.parseInt(u64, sub["from :".len..], 10);
                     if (commit_marks.get(p_mark)) |p_cid| {
                         parent1_cid = p_cid;
-                        if (manifest_initialized) {
-                            manifest.deinit(allocator);
-                            manifest = .{};
-                            manifest_initialized = false;
-                        }
+                        staged_ops.clearRetainingCapacity();
+                        saw_deleteall = false;
+                        parent_tree_opt = null;
+                        parent_tree_checked = false;
                     }
                 } else if (std.mem.startsWith(u8, sub, "merge :")) {
                     const m_mark = try std.fmt.parseInt(u64, sub["merge :".len..], 10);
@@ -424,15 +668,9 @@ pub fn importFastExportReader(allocator: Allocator, db: *RepoDb, reader: *Io.Rea
                         parent2_cid = m_cid;
                     }
                 } else if (std.mem.eql(u8, sub, "deleteall")) {
-                    manifest.deinit(allocator);
-                    manifest = .{};
-                    manifest_initialized = true;
+                    staged_ops.clearRetainingCapacity();
+                    saw_deleteall = true;
                 } else if (std.mem.startsWith(u8, sub, "M ")) {
-                    if (!manifest_initialized) {
-                        const base_cid = parent1_cid orelse current_head;
-                        manifest = try (try db.getTree(db.commits.items[base_cid].root_tree_id)).clone(allocator);
-                        manifest_initialized = true;
-                    }
                     // Format: `M <mode> :<mark> <path>`
                     const rest = sub["M ".len..];
                     const sp1 = std.mem.indexOfScalar(u8, rest, ' ') orelse continue;
@@ -442,42 +680,60 @@ pub fn importFastExportReader(allocator: Allocator, db: *RepoDb, reader: *Io.Rea
                     const after_mode = rest[sp1 + 1 ..];
                     const sp2 = std.mem.indexOfScalar(u8, after_mode, ' ') orelse continue;
                     const dataref = after_mode[0..sp2];
-                    const file_path = std.mem.trim(u8, after_mode[sp2 + 1 ..], "\"");
+                    const raw_path = std.mem.trim(u8, after_mode[sp2 + 1 ..], "\"");
 
                     if (std.mem.startsWith(u8, dataref, ":")) {
                         const b_mark = try std.fmt.parseInt(u64, dataref[1..], 10);
-                        if (blob_marks.get(b_mark)) |b_hash| {
-                            const base_cid = parent1_cid orelse current_head;
-                            const parent_tree = try db.getTree(db.commits.items[base_cid].root_tree_id);
-                            const prev_hash_opt: ?ArtifactHash = blk_ph: {
-                                if (parent_tree.getPathSum(file_path)) |ps| {
-                                    if (ps.getCleanHash()) |ch| break :blk_ph ch;
+                        if (blob_marks.get(b_mark)) |b_idx| {
+                            const norm_path = if (tree_sum.isValidNormalizedPath(raw_path))
+                                try temp.dupe(u8, raw_path)
+                            else
+                                tree_sum.validateAndNormalizePath(temp, raw_path) catch continue;
+
+                            const b_hash = db.blobs.items[b_idx].hash;
+                            if (!db.blobs.items[b_idx].import_settled) {
+                                var prev_idx_opt: ?u32 = last_blob_by_path.get(norm_path);
+                                if (prev_idx_opt == null and !saw_deleteall) {
+                                    if (!parent_tree_checked) {
+                                        parent_tree_checked = true;
+                                        const base_cid = parent1_cid orelse current_head;
+                                        if (base_cid > 0) {
+                                            parent_tree_opt = db.getTree(db.commits.items[base_cid].root_tree_id) catch null;
+                                        }
+                                    }
+                                    if (parent_tree_opt) |pt| {
+                                        if (pt.getPathSum(norm_path)) |ps| {
+                                            if (ps.getCleanHash()) |ch| {
+                                                prev_idx_opt = db.lookupBlobIndex(ch);
+                                            }
+                                        }
+                                    }
                                 }
-                                break :blk_ph last_hash_by_path.get(file_path);
-                            };
-                            if (prev_hash_opt) |ph| {
-                                try db.tryDeltaCompressBlobAgainst(b_hash, ph);
+                                try sqlite_repo.hydrateImportTargetByIndex(db, b_idx);
+                                try db.tryDeltaCompressBlobByIndex(b_idx, prev_idx_opt);
+                                db.blobs.items[b_idx].import_settled = true;
+                            }
+
+                            if (last_blob_by_path.getPtr(norm_path)) |vptr| {
+                                vptr.* = b_idx;
                             } else {
-                                try db.tryDeltaCompressBlobViaCache(b_hash);
+                                const k_dup = try allocator.dupe(u8, norm_path);
+                                errdefer allocator.free(k_dup);
+                                try last_blob_by_path.put(allocator, k_dup, b_idx);
                             }
-                            if (tree_sum.isValidNormalizedPath(file_path)) {
-                                if (last_hash_by_path.getPtr(file_path)) |vptr| {
-                                    vptr.* = b_hash;
-                                } else {
-                                    const k_dup = try allocator.dupe(u8, file_path);
-                                    errdefer allocator.free(k_dup);
-                                    try last_hash_by_path.put(allocator, k_dup, b_hash);
-                                }
-                            }
-                            manifest.setCleanFileWithMode(allocator, file_path, b_hash, file_mode) catch {};
+
+                            try staged_ops.append(allocator, .{
+                                .op = .{
+                                    .path = norm_path,
+                                    .kind = .clean,
+                                    .mode = file_mode,
+                                    .clean_hash = b_hash,
+                                },
+                                .seq = staged_ops.items.len,
+                            });
                         }
                     }
                 } else if (std.mem.startsWith(u8, sub, "# zig-vcs-conflict ")) {
-                    if (!manifest_initialized) {
-                        const base_cid = parent1_cid orelse current_head;
-                        manifest = try (try db.getTree(db.commits.items[base_cid].root_tree_id)).clone(allocator);
-                        manifest_initialized = true;
-                    }
                     // Format: `# zig-vcs-conflict <mode_octal> <path>\t<coeff>:<mark>,...`
                     const rest = sub["# zig-vcs-conflict ".len..];
                     const sp1 = std.mem.indexOfScalar(u8, rest, ' ') orelse continue;
@@ -485,40 +741,58 @@ pub fn importFastExportReader(allocator: Allocator, db: *RepoDb, reader: *Io.Rea
                     const file_mode = tree_sum.FileMode.fromGitOctal(mode_octal);
                     const after_mode = rest[sp1 + 1 ..];
                     const tab_idx = std.mem.indexOfScalar(u8, after_mode, '\t') orelse continue;
-                    const file_path = after_mode[0..tab_idx];
+                    const raw_path = after_mode[0..tab_idx];
                     const terms_str = after_mode[tab_idx + 1 ..];
 
-                    var sum: tree_sum.PathSum = .{};
-                    var sum_owned = true;
-                    errdefer if (sum_owned) sum.deinit(allocator);
+                    const norm_path = if (tree_sum.isValidNormalizedPath(raw_path))
+                        try temp.dupe(u8, raw_path)
+                    else
+                        tree_sum.validateAndNormalizePath(temp, raw_path) catch continue;
 
+                    var sum: tree_sum.PathSum = .{};
                     var term_it = std.mem.splitScalar(u8, terms_str, ',');
                     while (term_it.next()) |t_tok| {
                         if (t_tok.len == 0) continue;
-                        const colon = std.mem.indexOfScalar(u8, t_tok, ':') orelse continue;
+                        const colon = std.mem.indexOfScalar(u8, t_tok, ':') orelse return error.InvalidFastImportConflictSum;
                         const coeff = try std.fmt.parseInt(i32, t_tok[0..colon], 10);
+                        if (coeff == 0 or @abs(coeff) > 1000) return error.InvalidFastImportConflictSum;
                         const b_mark = try std.fmt.parseInt(u64, t_tok[colon + 1 ..], 10);
                         const thash: ArtifactHash = if (b_mark == 0)
                             repo_db.ABSENT_HASH
+                        else if (blob_marks.get(b_mark)) |b_idx|
+                            db.blobs.items[b_idx].hash
                         else
-                            (blob_marks.get(b_mark) orelse continue);
-                        try sum.addTermRaw(allocator, thash, coeff);
+                            return error.InvalidFastImportConflictSum;
+                        try sum.addTermRaw(temp, thash, coeff);
                     }
                     sum.normalize();
-                    if (sum.terms.items.len > 0) {
-                        sum_owned = false;
-                        try manifest.setPathSumWithModeOwned(allocator, file_path, sum, file_mode);
-                    } else {
-                        sum.deinit(allocator);
+                    if (sum.sumCoefficients() != 1) return error.InvalidFastImportConflictSum;
+                    if (sum.isAbsentClean()) {
+                        try staged_ops.append(allocator, .{
+                            .op = .{ .path = norm_path, .kind = .delete },
+                            .seq = staged_ops.items.len,
+                        });
+                    } else if (sum.terms.items.len > 0) {
+                        try staged_ops.append(allocator, .{
+                            .op = .{
+                                .path = norm_path,
+                                .kind = .conflict,
+                                .mode = file_mode,
+                                .conflict_terms = sum.terms.items,
+                            },
+                            .seq = staged_ops.items.len,
+                        });
                     }
                 } else if (std.mem.startsWith(u8, sub, "D ")) {
-                    if (!manifest_initialized) {
-                        const base_cid = parent1_cid orelse current_head;
-                        manifest = try (try db.getTree(db.commits.items[base_cid].root_tree_id)).clone(allocator);
-                        manifest_initialized = true;
-                    }
-                    const file_path = std.mem.trim(u8, sub["D ".len..], "\"");
-                    manifest.removePath(allocator, file_path);
+                    const raw_path = std.mem.trim(u8, sub["D ".len..], "\"");
+                    const norm_path = if (tree_sum.isValidNormalizedPath(raw_path))
+                        try temp.dupe(u8, raw_path)
+                    else
+                        tree_sum.validateAndNormalizePath(temp, raw_path) catch continue;
+                    try staged_ops.append(allocator, .{
+                        .op = .{ .path = norm_path, .kind = .delete },
+                        .seq = staged_ops.items.len,
+                    });
                 } else if (std.mem.eql(u8, sub, "blob") or
                     std.mem.startsWith(u8, sub, "commit ") or
                     std.mem.startsWith(u8, sub, "reset ") or
@@ -529,18 +803,70 @@ pub fn importFastExportReader(allocator: Allocator, db: *RepoDb, reader: *Io.Rea
                 }
             }
 
+            if (staged_ops.items.len > 1) {
+                const SortCtx = struct {
+                    pub fn lessThan(_: void, a: LocalStagedOp, b: LocalStagedOp) bool {
+                        return switch (std.mem.order(u8, a.op.path, b.op.path)) {
+                            .lt => true,
+                            .gt => false,
+                            .eq => a.seq < b.seq,
+                        };
+                    }
+                };
+                std.mem.sort(LocalStagedOp, staged_ops.items, {}, SortCtx.lessThan);
+            }
+
+            var deduped = try temp.alloc(RepoDb.StagedTreeOp, staged_ops.items.len);
+            var deduped_len: usize = 0;
+            for (staged_ops.items) |entry| {
+                if (deduped_len > 0 and std.mem.eql(u8, deduped[deduped_len - 1].path, entry.op.path)) {
+                    deduped[deduped_len - 1] = entry.op;
+                } else {
+                    deduped[deduped_len] = entry.op;
+                    deduped_len += 1;
+                }
+            }
+            const final_ops = deduped[0..deduped_len];
+
             const actual_p1 = parent1_cid orelse current_head;
-            const tree_id: TreeId = if (!manifest_initialized) blk_tid: {
-                manifest_owned = false;
-                break :blk_tid db.commits.items[actual_p1].root_tree_id;
-            } else blk_tid: {
-                manifest_owned = false;
-                const base_tid_hint: ?TreeId = if (actual_p1 < db.commits.items.len)
-                    db.commits.items[actual_p1].root_tree_id
-                else
-                    null;
-                break :blk_tid try db.internTreeWithBaseHint(manifest, base_tid_hint);
-            };
+            const base_tid = db.commits.items[actual_p1].root_tree_id;
+            const tree_id: TreeId = if (!saw_deleteall and final_ops.len == 0)
+                base_tid
+            else if (saw_deleteall or base_tid == 0) blk_tid: {
+                var manifest: TreeManifest = .{};
+                errdefer manifest.deinit(allocator);
+                try manifest.entries.ensureTotalCapacity(allocator, final_ops.len);
+                for (final_ops) |op| {
+                    switch (op.kind) {
+                        .delete => continue,
+                        .clean => {
+                            if (tree_sum.hashEql(op.clean_hash, repo_db.ABSENT_HASH)) continue;
+                            const p_dup = try allocator.dupe(u8, op.path);
+                            errdefer allocator.free(p_dup);
+                            var sum = try tree_sum.PathSum.fromClean(allocator, op.clean_hash);
+                            errdefer sum.deinit(allocator);
+                            manifest.entries.appendAssumeCapacity(.{ .path = p_dup, .sum = sum, .mode = op.mode });
+                        },
+                        .conflict => {
+                            const p_dup = try allocator.dupe(u8, op.path);
+                            errdefer allocator.free(p_dup);
+                            var sum: tree_sum.PathSum = .{};
+                            errdefer sum.deinit(allocator);
+                            for (op.conflict_terms) |t| try sum.addTermRaw(allocator, t.hash, t.coeff);
+                            sum.normalize();
+                            if (sum.isAbsentClean()) {
+                                sum.deinit(allocator);
+                                allocator.free(p_dup);
+                                continue;
+                            }
+                            manifest.entries.appendAssumeCapacity(.{ .path = p_dup, .sum = sum, .mode = op.mode });
+                        },
+                    }
+                }
+                const hint: ?TreeId = if (saw_deleteall and base_tid != 0) base_tid else null;
+                break :blk_tid try db.internTreeWithBaseHint(manifest, hint);
+            } else try db.internTreeApplyingOps(base_tid, final_ops);
+
             const cid: CommitId = @intCast(db.commits.items.len);
             const author_name = if (author_buf.items.len > 0) author_buf.items else "git-user";
             const author_dup = try allocator.dupe(u8, author_name);
@@ -558,12 +884,13 @@ pub fn importFastExportReader(allocator: Allocator, db: *RepoDb, reader: *Io.Rea
                 .tz_offset_min = commit_tz,
             });
 
-            if (mark_id) |m| try commit_marks.put(m, cid);
+            if (mark_id) |m| try commit_marks.put(allocator, m, cid);
             if (is_tag_commit) {
-                try db.createTag(ref_name["refs/tags/".len..], cid);
+                try db.putTagNoOplog(ref_name["refs/tags/".len..], cid);
             } else {
                 db.branches.items[br_id].head_commit = cid;
             }
+            try sqlite_repo.maybeSpillImportNursery(db, IMPORT_NURSERY_BYTES);
         } else if (std.mem.startsWith(u8, line, "reset ")) {
             ref_buf.clearRetainingCapacity();
             try ref_buf.appendSlice(allocator, line["reset ".len..]);
@@ -579,7 +906,7 @@ pub fn importFastExportReader(allocator: Allocator, db: *RepoDb, reader: *Io.Rea
                     const c_mark = try std.fmt.parseInt(u64, sub["from :".len..], 10);
                     if (commit_marks.get(c_mark)) |cid| {
                         if (is_tag) {
-                            try db.createTag(short_name, cid);
+                            try db.putTagNoOplog(short_name, cid);
                         } else {
                             const br_id = try db.getOrCreateBranch(short_name, 0);
                             db.branches.items[br_id].head_commit = cid;
@@ -603,7 +930,7 @@ pub fn importFastExportReader(allocator: Allocator, db: *RepoDb, reader: *Io.Rea
                 if (std.mem.startsWith(u8, sub, "from :")) {
                     const c_mark = try std.fmt.parseInt(u64, sub["from :".len..], 10);
                     if (commit_marks.get(c_mark)) |cid| {
-                        try db.createTag(tag_name, cid);
+                        try db.putTagNoOplog(tag_name, cid);
                     }
                 } else if (std.mem.startsWith(u8, sub, "data ")) {
                     const data_len = try std.fmt.parseInt(usize, sub["data ".len..], 10);
@@ -620,6 +947,8 @@ pub fn importFastExportReader(allocator: Allocator, db: *RepoDb, reader: *Io.Rea
             }
         }
     }
+
+    try sqlite_repo.flushImportSpool(db);
 
     // If the repository was initialized with a synthetic empty `main` branch (`head_commit == 0`),
     // and the imported stream populated other branch(es) (e.g. `master`), remove the unused empty `main`.
@@ -782,17 +1111,27 @@ pub fn isGitRemote(allocator: Allocator, io: Io, spec: []const u8) bool {
 /// `git -c core.quotePath=false -C <git_repo_path> fast-export --all --signed-tags=strip`
 /// and parsing the stream via `importFastExportStream`.
 pub fn loadRepoDbFromNativeGit(allocator: Allocator, io: Io, git_repo_path: []const u8) !RepoDb {
+    return loadNativeGit(allocator, io, git_repo_path, null);
+}
+fn loadNativeGit(allocator: Allocator, io: Io, git_repo_path: []const u8, spool_directory: ?[]const u8) !RepoDb {
     var db = try RepoDb.initNew(allocator, git_repo_path);
     errdefer db.deinit();
-
-    const pipe_buf = try allocator.alloc(u8, 256 * 1024);
-    defer allocator.free(pipe_buf);
+    if (spool_directory) |directory| {
+        try Io.Dir.cwd().createDirPath(io, directory);
+        try sqlite_repo.beginImportSpool(&db, io, directory);
+    }
 
     var child = try std.process.spawn(io, .{
         .argv = &.{
             "git",
             "-c",
             "core.quotePath=false",
+            "-c",
+            "core.packedGitWindowSize=32m",
+            "-c",
+            "core.packedGitLimit=256m",
+            "-c",
+            "core.deltaBaseCacheLimit=64m",
             "-C",
             git_repo_path,
             "fast-export",
@@ -807,17 +1146,36 @@ pub fn loadRepoDbFromNativeGit(allocator: Allocator, io: Io, git_repo_path: []co
     });
     defer child.kill(io);
 
-    var out_reader: Io.File.Reader = .initStreaming(child.stdout.?, io, pipe_buf);
-    importFastExportReader(allocator, &db, &out_reader.interface) catch |err| {
-        if (err == error.ReadFailed) {
-            if (out_reader.err) |io_err| return io_err;
-        }
-        return err;
+    var ring = try PipeChunkRing.init(allocator);
+    defer ring.deinit(allocator);
+    var producer_ctx: PipeProducerCtx = .{ .ring = &ring, .file = child.stdout.?, .io = io };
+    const producer = try std.Thread.spawn(.{}, PipeProducerCtx.run, .{&producer_ctx});
+    var producer_joined = false;
+    defer if (!producer_joined) {
+        ring.abort(io);
+        child.kill(io);
+        producer.join();
     };
+    try importFastExportReaderRing(allocator, &db, &ring, io);
+    producer.join();
+    producer_joined = true;
 
     const term = try child.wait(io);
-    if (term != .exited or (term.exited != 0 and db.commits.items.len > 1)) {
-        return error.GitFastExportFailed;
+    if (term != .exited or term.exited != 0) {
+        if (db.commits.items.len > 1) return error.GitFastExportFailed;
+        // Distinguish a valid unborn 0-commit Git repo from a broken/corrupt Git invocation
+        const git_dir_chk = std.process.run(allocator, io, .{
+            .argv = &.{ "git", "-C", git_repo_path, "rev-parse", "--git-dir" },
+        }) catch return error.GitFastExportFailed;
+        defer allocator.free(git_dir_chk.stdout);
+        defer allocator.free(git_dir_chk.stderr);
+        if (git_dir_chk.term != .exited or git_dir_chk.term.exited != 0) return error.GitFastExportFailed;
+        const head_chk = std.process.run(allocator, io, .{
+            .argv = &.{ "git", "-C", git_repo_path, "rev-parse", "--verify", "HEAD" },
+        }) catch return error.GitFastExportFailed;
+        defer allocator.free(head_chk.stdout);
+        defer allocator.free(head_chk.stderr);
+        if (head_chk.term == .exited and head_chk.term.exited == 0) return error.GitFastExportFailed;
     }
 
     // Bind `wt0` to the Git repository's `HEAD` branch if `symbolic-ref --short HEAD` resolves
@@ -852,7 +1210,7 @@ pub fn loadRepoDbFromGitRemote(
     remote_spec: []const u8,
 ) !RepoDb {
     if (isNativeGitRepo(allocator, io, remote_spec)) {
-        return loadRepoDbFromNativeGit(allocator, io, remote_spec);
+        return loadNativeGit(allocator, io, remote_spec, vcs_dir);
     }
 
     const cache_dir = try std.fmt.allocPrint(allocator, "{s}/git-remote-cache", .{vcs_dir});
@@ -892,7 +1250,7 @@ pub fn loadRepoDbFromGitRemote(
         }
     }
 
-    return loadRepoDbFromNativeGit(allocator, io, cache_dir);
+    return loadNativeGit(allocator, io, cache_dir, vcs_dir);
 }
 
 /// Export an in-memory `RepoDb` back to a local `.git` repository OR a remote Git URL (`https://...`, `git@...`).
@@ -961,32 +1319,22 @@ pub fn exportRepoDbToNativeGit(
     defer allocator.free(dot_git_head);
     const is_non_bare = if (Io.Dir.cwd().statFile(io, dot_git_head, .{})) |_| true else |_| false;
 
-    const tmp_stream_path = if (is_non_bare)
-        try std.fmt.allocPrint(allocator, "{s}/.git/zig_vcs_fast_import.tmp", .{git_repo_path})
-    else
-        try std.fmt.allocPrint(allocator, "{s}/zig_vcs_fast_import.tmp", .{git_repo_path});
-    defer allocator.free(tmp_stream_path);
-
-    {
-        var f = try Io.Dir.cwd().createFile(io, tmp_stream_path, .{ .truncate = true });
-        defer f.close(io);
-        try f.writeStreamingAll(io, stream);
-    }
-    defer Io.Dir.cwd().deleteFile(io, tmp_stream_path) catch {};
-
-    const sh_cmd = try std.fmt.allocPrint(
-        allocator,
-        "git -C \"{s}\" fast-import --force --quiet < \"{s}\"",
-        .{ git_repo_path, tmp_stream_path },
-    );
-    defer allocator.free(sh_cmd);
-
-    const res = try std.process.run(allocator, io, .{
-        .argv = &.{ "/bin/sh", "-c", sh_cmd },
+    var import_child = try std.process.spawn(io, .{
+        .argv = &.{ "git", "-C", git_repo_path, "fast-import", "--force", "--quiet" },
+        .stdin = .pipe,
+        .stdout = .ignore,
+        .stderr = .ignore,
     });
-    defer allocator.free(res.stdout);
-    defer allocator.free(res.stderr);
-    if (res.term != .exited or res.term.exited != 0) {
+    errdefer import_child.kill(io);
+
+    if (import_child.stdin) |stdin_file| {
+        const write_res = stdin_file.writeStreamingAll(io, stream);
+        stdin_file.close(io);
+        import_child.stdin = null;
+        try write_res;
+    }
+    const import_term = try import_child.wait(io);
+    if (import_term != .exited or import_term.exited != 0) {
         return error.GitFastImportFailed;
     }
 
@@ -1048,4 +1396,151 @@ test "Git Bi-Directional Interop: round-trips commits, branches, merges, and mul
         "pub const version = 2;\n// ANCHOR\npub const port = 9090;\n",
         db2.getBlob(lib_hash2).?,
     );
+}
+
+test "Disk-spooled Git import preserves history, deltas, modes and cleans up" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const directory = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer a.free(directory);
+    var original = try RepoDb.initNew(a, "/tmp/original");
+    defer original.deinit();
+    const shared = try a.alloc(u8, 2048);
+    defer a.free(shared);
+    @memset(shared, 97);
+    for (0..20) |rev| {
+        const bytes = try std.fmt.allocPrint(a, "{s}revision={d}\n", .{ shared, rev });
+        defer a.free(bytes);
+        try original.editFileWithMode(0, "script", bytes, .executable);
+        _ = try original.commitWorktree(0, "alice", "revision");
+    }
+    const stream = try emitFastExportStream(a, &original);
+    defer a.free(stream);
+    const snapshot_path = try std.fmt.allocPrint(a, "{s}/imported.vcs", .{directory});
+    defer a.free(snapshot_path);
+    var imported = try RepoDb.initNew(a, "/tmp/imported");
+    var owned = true;
+    defer if (owned) imported.deinit();
+    try sqlite_repo.beginImportSpool(&imported, io, directory);
+    const spool_path = try a.dupe(u8, imported.runtime_cache.?.blob_backing.?.cleanup.?.path);
+    defer a.free(spool_path);
+    try importFastExportStream(a, &imported, stream);
+    try std.testing.expectEqual(original.commits.items.len, imported.commits.items.len);
+    for (original.commits.items, imported.commits.items) |old, new| {
+        try std.testing.expectEqual((try original.getTree(old.root_tree_id)).computeTreeHash(), (try imported.getTree(new.root_tree_id)).computeTreeHash());
+    }
+    for (imported.blobs.items) |blob| {
+        try std.testing.expect(blob.stored);
+        try std.testing.expectEqual(@as(usize, 0), blob.bytes.len + blob.delta_bytes.len);
+    }
+    try imported.saveToFile(io, snapshot_path);
+    var loaded = try RepoDb.loadFromFile(a, io, snapshot_path);
+    defer loaded.deinit();
+    _ = try loaded.verifyIntegrity();
+    const portable = try loaded.serializeToBytes(a);
+    defer a.free(portable);
+    var restored = try RepoDb.deserializeFromBytes(a, portable);
+    defer restored.deinit();
+    _ = try restored.verifyIntegrity();
+    imported.deinit();
+    owned = false;
+    try std.testing.expectError(error.FileNotFound, Io.Dir.cwd().statFile(io, spool_path, .{}));
+}
+
+test "Incremental fast-export import handles M/D, deleteall, duplicate paths, tags without oplog bloat, and D/F conflicts" {
+    const gpa = std.testing.allocator;
+
+    const stream =
+        \\blob
+        \\mark :1
+        \\data 4
+        \\one
+        \\
+        \\blob
+        \\mark :2
+        \\data 4
+        \\two
+        \\
+        \\blob
+        \\mark :3
+        \\data 6
+        \\three
+        \\
+        \\commit refs/heads/main
+        \\mark :10
+        \\committer Alice <alice@example.com> 1700000001 +0000
+        \\data 4
+        \\c1
+        \\
+        \\M 100644 :1 a.txt
+        \\M 100644 :2 b.txt
+        \\M 100755 :3 b.txt
+        \\M 100644 :1 dir/sub.txt
+        \\
+        \\commit refs/heads/main
+        \\mark :11
+        \\committer Alice <alice@example.com> 1700000002 +0000
+        \\data 4
+        \\c2
+        \\
+        \\from :10
+        \\D a.txt
+        \\M 100644 :1 a.txt
+        \\D b.txt
+        \\M 100644 :2 dir
+        \\
+        \\commit refs/heads/main
+        \\mark :12
+        \\committer Alice <alice@example.com> 1700000003 +0000
+        \\data 4
+        \\c3
+        \\
+        \\from :11
+        \\deleteall
+        \\M 100644 :3 final.txt
+        \\
+        \\tag v0.1
+        \\from :11
+        \\tagger Alice <alice@example.com> 1700000002 +0000
+        \\data 4
+        \\tag
+        \\
+        \\reset refs/tags/v0.2
+        \\from :12
+        \\
+    ;
+
+    var db = try RepoDb.initNew(gpa, "/tmp/git-interop-inc");
+    defer db.deinit();
+
+    try importFastExportStream(gpa, &db, stream);
+
+    // Tags during bulk import must not emit per-tag oplog snapshots
+    try std.testing.expectEqual(@as(usize, 0), db.oplog.items.len);
+    try std.testing.expectEqual(@as(?CommitId, 2), db.findTagByName("v0.1"));
+    try std.testing.expectEqual(@as(?CommitId, 3), db.findTagByName("v0.2"));
+
+    // c1: b.txt latest M won (mark :3, executable)
+    const t1 = try db.getTree(db.commits.items[1].root_tree_id);
+    try std.testing.expectEqual(tree_sum.FileMode.executable, t1.getPathMode("b.txt").?);
+    try std.testing.expectEqualStrings("three\n", db.getBlob(t1.getPathSum("b.txt").?.getCleanHash().?).?);
+
+    // c2: a.txt survived (D then M), b.txt deleted, dir vs dir/sub.txt flagged as D/F conflict
+    const t2_id = db.commits.items[2].root_tree_id;
+    try std.testing.expect(db.treeHasConflicts(t2_id));
+    const t2 = try db.getTree(t2_id);
+    try std.testing.expect(t2.getPathSum("a.txt") != null);
+    try std.testing.expect(t2.getPathSum("b.txt") == null);
+    try std.testing.expect(t2.getPathSum("dir") != null);
+    try std.testing.expect(t2.getPathSum("dir/sub.txt") != null);
+
+    // c3: deleteall cleared everything except final.txt
+    const t3 = try db.getTree(db.commits.items[3].root_tree_id);
+    try std.testing.expectEqual(@as(usize, 1), t3.entries.items.len);
+    try std.testing.expect(!db.treeHasConflicts(db.commits.items[3].root_tree_id));
+    try std.testing.expectEqualStrings("three\n", db.getBlob(t3.getPathSum("final.txt").?.getCleanHash().?).?);
+
+    _ = try db.verifyIntegrity();
 }

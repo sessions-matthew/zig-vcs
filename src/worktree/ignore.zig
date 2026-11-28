@@ -79,8 +79,10 @@ pub const IgnoreMatcher = struct {
                 anchored = true;
             }
 
+            const pat = try self.allocator.dupe(u8, slice);
+            errdefer self.allocator.free(pat);
             try self.rules.append(self.allocator, .{
-                .pattern = try self.allocator.dupe(u8, slice),
+                .pattern = pat,
                 .negated = negated,
                 .dir_only = dir_only,
                 .anchored = anchored,
@@ -92,33 +94,54 @@ pub const IgnoreMatcher = struct {
     pub fn isIgnored(self: *const IgnoreMatcher, rel_path: []const u8, is_dir: bool) bool {
         const basename = std.fs.path.basename(rel_path);
 
-        // 1. Always ignore internal VCS directories and metadata files
+        // 1. Always ignore internal VCS directories and metadata files (case-insensitive for APFS/NTFS safety)
         for (BuiltinIgnoreDirs) |bdir| {
-            if (std.mem.eql(u8, basename, bdir) or std.mem.eql(u8, rel_path, bdir)) {
+            if (std.ascii.eqlIgnoreCase(basename, bdir) or std.ascii.eqlIgnoreCase(rel_path, bdir)) {
                 return true;
             }
-            if (std.mem.startsWith(u8, rel_path, bdir) and
-                rel_path.len > bdir.len and
-                rel_path[bdir.len] == '/')
+            if (rel_path.len > bdir.len and
+                rel_path[bdir.len] == '/' and
+                std.ascii.eqlIgnoreCase(rel_path[0..bdir.len], bdir))
             {
                 return true;
+            }
+            var seg_it = std.mem.splitScalar(u8, rel_path, '/');
+            while (seg_it.next()) |seg| {
+                if (std.ascii.eqlIgnoreCase(seg, bdir)) return true;
             }
         }
         if (!is_dir) {
             for (BuiltinIgnoreFiles) |bfile| {
-                if (std.mem.eql(u8, basename, bfile)) return true;
+                if (std.ascii.eqlIgnoreCase(basename, bfile)) return true;
             }
         }
 
         // 2. Evaluate user `.vcsignore` rules in order (last matching rule wins)
         var ignored = false;
         for (self.rules.items) |rule| {
-            if (rule.dir_only and !is_dir) continue;
+            if (rule.dir_only) {
+                var matched_dir = false;
+                if (is_dir) {
+                    const target = if (rule.anchored) rel_path else basename;
+                    matched_dir = globMatch(rule.pattern, target);
+                }
+                if (!matched_dir) {
+                    var slash_pos: usize = 0;
+                    while (std.mem.indexOfScalarPos(u8, rel_path, slash_pos, '/')) |s_idx| {
+                        const anc_dir = rel_path[0..s_idx];
+                        const target = if (rule.anchored) anc_dir else std.fs.path.basename(anc_dir);
+                        if (globMatch(rule.pattern, target)) {
+                            matched_dir = true;
+                            break;
+                        }
+                        slash_pos = s_idx + 1;
+                    }
+                }
+                if (matched_dir) ignored = !rule.negated;
+                continue;
+            }
             const target = if (rule.anchored) rel_path else basename;
-            if (globMatch(rule.pattern, target) or
-                (rule.dir_only and std.mem.startsWith(u8, rel_path, rule.pattern) and
-                    rel_path.len > rule.pattern.len and rel_path[rule.pattern.len] == '/'))
-            {
+            if (globMatch(rule.pattern, target)) {
                 ignored = !rule.negated;
             }
         }
@@ -128,29 +151,46 @@ pub const IgnoreMatcher = struct {
 
 /// Simple, fast glob matcher supporting `*`, `?`, and `**/` recursive directory wildcards.
 pub fn globMatch(pattern: []const u8, text: []const u8) bool {
+    return globMatchBounded(pattern, text, 0);
+}
+
+fn globMatchBounded(raw_pattern: []const u8, text: []const u8, depth: usize) bool {
+    var pattern = raw_pattern;
+    while (std.mem.startsWith(u8, pattern, "**/") and std.mem.startsWith(u8, pattern[3..], "**/")) {
+        pattern = pattern[3..];
+    }
+    if (depth > 16) return false;
     if (std.mem.indexOf(u8, pattern, "**/")) |ds_idx| {
         const prefix = pattern[0..ds_idx];
-        const suffix = pattern[ds_idx + 3 ..];
+        var suffix = pattern[ds_idx + 3 ..];
+        while (std.mem.startsWith(u8, suffix, "**/")) {
+            suffix = suffix[3..];
+        }
 
-        // Find every position `p_end` where `prefix` matches `text[0..p_end]`,
-        // then allow `**/` to consume 0 directories (`text[p_end..]`) or 1+ directories
-        // (up to any subsequent `/` in `text[p_end..]`) before matching `suffix`.
         var p_end: usize = 0;
         while (p_end <= text.len) : (p_end += 1) {
             if (prefix.len == 0 and p_end > 0) break;
-            if (prefix.len == 0 or globMatch(prefix, text[0..p_end])) {
-                // 0 directories consumed by `**/`
-                if (globMatch(suffix, text[p_end..])) return true;
-                // 1+ directories consumed by `**/`
+            if (p_end > 0 and text[p_end - 1] != '/') continue;
+            if (prefix.len == 0 or globMatchSingleSegmentOrPath(prefix, text[0..p_end])) {
+                if (globMatchBounded(suffix, text[p_end..], depth + 1)) return true;
                 for (p_end..text.len) |s_idx| {
                     if (text[s_idx] == '/') {
-                        if (globMatch(suffix, text[s_idx + 1 ..])) return true;
+                        if (globMatchBounded(suffix, text[s_idx + 1 ..], depth + 1)) return true;
                     }
                 }
             }
         }
         return false;
     }
+
+    return globMatchFlat(pattern, text);
+}
+
+fn globMatchSingleSegmentOrPath(prefix: []const u8, text_with_slash: []const u8) bool {
+    return globMatchFlat(prefix, text_with_slash);
+}
+
+fn globMatchFlat(pattern: []const u8, text: []const u8) bool {
 
     var p_idx: usize = 0;
     var t_idx: usize = 0;

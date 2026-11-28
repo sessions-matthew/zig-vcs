@@ -968,4 +968,29 @@ theorem oplog_restore_idx_invertible (db : RepoDB) (snap : OplogEntry) :
   dsimp [restoreOplogSnapshot, captureOplog, undo]
   refine ⟨rfl, rfl, rfl, rfl, rfl⟩
 
+/-- Publication changes a reference by compare-and-swap without materializing files. -/
+def publishReference (db : RepoDB) (branch : BranchId) (expected next : CommitId) : RepoDB :=
+  if db.branches branch = expected then
+    { db with branches := fun b => if b = branch then next else db.branches b
+              oplog := captureOplog db :: db.oplog }
+  else db
+
+theorem publish_reference_preserves_local_state (db : RepoDB) (b : BranchId) (e n : CommitId) :
+    (publishReference db b e n).commits = db.commits ∧
+    (publishReference db b e n).worktrees = db.worktrees ∧
+    (publishReference db b e n).drafts = db.drafts := by
+  by_cases h : db.branches b = e <;> simp [publishReference, h]
+
+theorem publish_reference_stale_is_identity (db : RepoDB) (b : BranchId) (e n : CommitId)
+    (h : db.branches b ≠ e) : publishReference db b e n = db := by
+  simp [publishReference, h]
+
+theorem publish_reference_success (db : RepoDB) (b : BranchId) (e n : CommitId)
+    (h : db.branches b = e) : (publishReference db b e n).branches b = n := by
+  simp [publishReference, h]
+
+theorem publish_reference_undo (db : RepoDB) (b : BranchId) (e n : CommitId)
+    (h : db.branches b = e) : undo (publishReference db b e n) = db := by
+  simp [publishReference, h, undo, captureOplog]
+
 end VcsProofs

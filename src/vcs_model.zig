@@ -147,6 +147,7 @@ pub const VcsAction = union(enum) {
     commit: struct { wt: u8 },
     switch_branch: struct { wt: u8, target_branch: u8 },
     merge: struct { wt: u8, source_branch: u8 },
+    publish_head: struct { branch: u8, expected: u8, next_head: u8 },
     undo: void,
 
     pub fn formatShort(self: VcsAction, writer: *Io.Writer) Io.Writer.Error!void {
@@ -155,6 +156,7 @@ pub const VcsAction = union(enum) {
             .commit => |c| try writer.print("Commit(wt{d})", .{c.wt}),
             .switch_branch => |s| try writer.print("Switch(wt{d} -> br{d})", .{ s.wt, s.target_branch }),
             .merge => |m| try writer.print("Merge(wt{d} <- br{d})", .{ m.wt, m.source_branch }),
+            .publish_head => |v| try writer.print("Publish(br{d}, c{d} -> c{d})", .{ v.branch, v.expected, v.next_head }),
             .undo => try writer.writeAll("Undo()"),
         }
     }
@@ -172,6 +174,9 @@ pub const ALL_ACTIONS = [_]VcsAction{
     .{ .merge = .{ .wt = 0, .source_branch = 1 } },
     .{ .merge = .{ .wt = 1, .source_branch = 0 } },
     .{ .undo = {} },
+    .{ .publish_head = .{ .branch = 0, .expected = 0, .next_head = 1 } },
+    .{ .publish_head = .{ .branch = 0, .expected = 1, .next_head = 0 } },
+    .{ .publish_head = .{ .branch = 1, .expected = 0, .next_head = 1 } },
 };
 
 pub fn mergeTrees(ours: TreeValue, theirs: TreeValue) TreeValue {
@@ -310,6 +315,7 @@ pub fn MakeVcsSpec(comptime safe_mode: bool) type {
                     break :blk s.branches[wt.branch] != s.branches[m.source_branch];
                 },
                 .undo => s.last_oplog.valid,
+                .publish_head => |v| v.next_head < s.commit_count and s.branches[v.branch] == v.expected,
             };
         }
 
@@ -407,6 +413,10 @@ pub fn MakeVcsSpec(comptime safe_mode: bool) type {
                     };
                     s.drafts[m.wt][target_br] = null;
                     s.expected_uncommitted[m.wt][target_br] = null;
+                },
+                .publish_head => |v| {
+                    recordOplog(&s, prev);
+                    s.branches[v.branch] = v.next_head;
                 },
                 .undo => {
                     if (s.last_oplog.valid) {

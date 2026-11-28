@@ -1,0 +1,11 @@
+--- a/src/endpoint.rs
++++ b/src/endpoint.rs
+@@ -252,7 +252,7 @@
+     );
+ 
+     ffi_await!(async move {
+-        let mut builder = iroh::Endpoint::builder(presets::N0)
++        let mut builder = iroh::Endpoint::builder(presets::Minimal)
+             .relay_mode(config.relay_mode.into())
+             .alpns(alpn_protocols)
+             .secret_key(config.secret_key.deref().into());

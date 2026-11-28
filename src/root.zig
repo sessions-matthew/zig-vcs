@@ -7,19 +7,23 @@ pub const vcs_model = @import("vcs_model.zig");
 pub const visualize = @import("visualize.zig");
 pub const diff3_anchors = @import("algebra/diff3_anchors.zig");
 pub const tree_sum = @import("algebra/tree_sum.zig");
-pub const cow_btree = @import("storage/cow_btree.zig");
 pub const delta = @import("storage/delta.zig");
-pub const paged_file = @import("storage/paged_file.zig");
+pub const sqlite_repo = @import("storage/sqlite_repo.zig");
+pub const sqlite = @import("storage/sqlite.zig");
+pub const repo_lock = @import("storage/repo_lock.zig");
 pub const repo_db = @import("storage/repo_db.zig");
 pub const materializer = @import("worktree/materializer.zig");
 pub const ignore = @import("worktree/ignore.zig");
 pub const conformance_fuzzer = @import("testing/conformance_fuzzer.zig");
 pub const adversarial_tests = @import("testing/adversarial_tests.zig");
+pub const audit_coverage_tests = @import("testing/audit_coverage_tests.zig");
+pub const fuzz_targets = @import("testing/fuzz_targets.zig");
 pub const git_parity_oracle = @import("testing/git_parity_oracle.zig");
 pub const perf_profiler = @import("testing/perf_profiler.zig");
 pub const cli_e2e_tests = @import("testing/cli_e2e_tests.zig");
 pub const git_interop = @import("interop/git_interop.zig");
 pub const cli = @import("cli.zig");
+pub const p2p = @import("p2p/root.zig");
 
 test {
     std.testing.refAllDecls(@This());

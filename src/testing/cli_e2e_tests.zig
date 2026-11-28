@@ -137,10 +137,14 @@ test "CLI E2E Matrix 1: init, status (default/-s/--short/--json), fsck (default/
         try std.testing.expect(std.mem.indexOf(u8, out, "On branch main") != null);
         try std.testing.expect(std.mem.indexOf(u8, out, "added:      hello.txt") != null);
         try std.testing.expect(std.mem.indexOf(u8, out, "Summary: 1 changed (1 added") != null);
+        try std.testing.expect(std.mem.indexOf(u8, out, ws) == null);
+        try std.testing.expect(std.mem.indexOf(u8, out, "Last operation:") == null);
 
         const out_v = try cli.executeCommandAlloc(gpa, io, ws, &.{ "status", "-v" });
         defer gpa.free(out_v);
         try std.testing.expect(std.mem.indexOf(u8, out_v, "Single-File Repository Diagnostics") != null);
+        try std.testing.expect(std.mem.indexOf(u8, out_v, ws) != null);
+        try std.testing.expect(std.mem.indexOf(u8, out_v, "Last operation:") != null);
     }
 
     // 4. `status -s` and `status --short`

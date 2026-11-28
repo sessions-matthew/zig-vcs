@@ -33,6 +33,10 @@ This repository is **self-hosted (dogfooded)** using `zig_vcs` itself. All repos
 
 ## 1. Mission & Core Philosophy
 
+Backward compatibility is not required during development. Keep one current
+format and API instead of maintaining legacy readers, authentication variants,
+receipt fallbacks, or migration paths solely for compatibility.
+
 `zig-vcs` is a **formally verified, single-file, multi-worktree version control system** written in **Zig 0.17** and backed by machine-checked proofs in **Lean 4** and an explicit-state **TLA+ model checker in Zig**.
 
 Every architectural decision is anchored in three research pillars (documented in [`ARCHITECTURE.md`](ARCHITECTURE.md) and [`ref/papers/`](ref/papers)):
@@ -46,9 +50,9 @@ Every architectural decision is anchored in three research pillars (documented i
    - Every file path in a tree is stored as a `PathSum` in the free abelian group $\mathbb{Z}[\mathcal{A}_{\bot}]$ ($\sum c_i \cdot \mathbf{e}_{h_i}$ with $\sum c_i = 1$).
    - 3-way merge of `ours` ($B$) and `theirs` ($C$) over ancestor `base` ($A$) is $B + C - A$, combined with Pierce's anchor-separated sub-file hunk lifting ([`src/algebra/diff3_anchors.zig`](src/algebra/diff3_anchors.zig)).
    - Conflict markers are rendered lazily **only** when materializing a conflicted `PathSum` to a checkout directory on disk ([`src/worktree/materializer.zig`](src/worktree/materializer.zig)).
-3. **Pillar 3 — Single-File Transactional Oplog & CoW Storage** *(D. Richard Hipp Fossil; Ohad Rodeh 2008 CoW B-Trees; Sears & Brewer OSDI 2006 Stasis)*:
+3. **Pillar 3 — SQLite Transactional Oplog & Storage** *(D. Richard Hipp Fossil; Ohad Rodeh 2008 CoW B-Trees; Sears & Brewer OSDI 2006 Stasis)*:
    - All repository state lives in a single database file ([`.vcs/db.vcs`](.vcs/db.vcs)), split into an **enduring append-only artifact/commit store** (`blobs`, `trees`, `commits`) and a **transactional MVCC view** (`branches`, `worktrees`, `drafts`, `configs`, `stat_cache`, `oplog`, `redo_stack`).
-   - Every mutating transition prepends a snapshot to `oplog` inside the same transaction, making `undo` and `redo` instant $O(1)$ pointer restorations.
+   - Every mutating transition prepends a snapshot to `oplog` inside the same transaction, making `undo` and `redo` single-step restorations. Metadata snapshots are copied; do not claim constant-time restoration. SQLite WAL/FULL is the sole production backend; keep its WAL/SHM sidecars with an open database and use `peer backup` for backups.
 
 ---
 
@@ -66,7 +70,7 @@ zig build prove
 # 3. Run all Zig unit and E2E integration tests across all modules (under std.testing.allocator)
 zig build test
 
-# 4. Run the 1,500-step Differential Conformance Fuzzer & Torn-Write Crash Recovery harness
+# 4. Run the 1,500-step Differential Conformance Fuzzer & SQLite Transaction Recovery harness
 zig build fuzz
 
 # 4b. Run Complex Repository CPU Profiler & macOS `/usr/bin/sample` Call-Stack Profiler
@@ -146,14 +150,14 @@ zig-vcs/
 │   │   └── diff3_anchors.zig           # Pierce (2007) unique-anchor 3-way text merger & marker renderer
 │   ├── storage/
 │   │   ├── repo_db.zig                 # Single-file transactional `RepoDb` (blobs, trees, commits, drafts, remotes, oplog)
-│   │   ├── cow_btree.zig               # Rodeh (2008) top-down CoW B-tree with O(1) clones & lazy refcounts
+│   │   ├── sqlite_repo.zig             # Default SQLite WAL repository persistence (`user_version = 3`)
 │   │   ├── delta.zig                   # Fossil-style 8-byte rolling-hash byte delta compressor (`ZDL1`)
-│   │   └── paged_file.zig              # 4KB shadow-paged engine with Dual-Superblock crash recovery (`ZVCSPG01`)
+│   │   └── sqlite.zig                  # SQLite C ABI & comptime struct row bindings shared with server manager
 │   ├── worktree/
 │   │   ├── materializer.zig            # Auto disk scanner (`syncWorktreeFromDisk`), `.vcs-link`, `stat_cache`
 │   │   └── ignore.zig                  # `.vcsignore` / `.gitignore` & recursive `**/` glob matcher
 │   ├── testing/
-│   │   ├── conformance_fuzzer.zig      # Differential fuzzer & torn-write crash-fault injection harness
+│   │   ├── conformance_fuzzer.zig      # Differential fuzzer & SQLite rollback recovery harness
 │   │   ├── adversarial_tests.zig       # 49 adversarial edge-case, OOM, D/F, crisscross, sync & security tests
 │   │   ├── cli_e2e_tests.zig           # Exhaustive E2E test matrix covering all CLI subcommands, flags & error paths
 │   │   ├── perf_profiler.zig           # Complex repo benchmark suite & macOS `/usr/bin/sample` profiler

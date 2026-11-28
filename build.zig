@@ -23,6 +23,46 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    const p2p_options = b.addOptions();
+    const supplied_iroh_dir = b.option([]const u8, "iroh-lib-dir", "Directory containing libiroh_c_ffi");
+    const cached_iroh_dir = (b.root.joinString(b.allocator, ".zig-cache/iroh/source/target/release") catch @panic("OOM"));
+    const iroh_filename = switch (target.result.os.tag) {
+        .macos => "libiroh_c_ffi.dylib",
+        .windows => "iroh_c_ffi.dll",
+        else => "libiroh_c_ffi.so",
+    };
+    const cached_library = b.pathJoin(&.{ cached_iroh_dir, iroh_filename });
+    // Reconfigure when one-time dependency setup adds or replaces the library.
+    b.dependOnFileMetadata(.{ .cwd_relative = cached_library });
+    const cached_iroh = if (std.Io.Dir.cwd().access(b.graph.io, cached_library, .{})) |_| true else |_| false;
+    const iroh_dir = supplied_iroh_dir orelse if (cached_iroh) cached_iroh_dir else null;
+    const iroh = b.option(bool, "iroh", "Enable Iroh (auto-enabled when the library is available)") orelse (iroh_dir != null);
+    p2p_options.addOption(bool, "iroh", iroh);
+
+    const configureVcsModule = struct {
+        fn apply(
+            builder: *std.Build,
+            m: *std.Build.Module,
+            opts: *std.Build.Step.Options,
+            enable_iroh: bool,
+            opt_iroh_dir: ?[]const u8,
+        ) void {
+            m.link_libc = true;
+            m.linkSystemLibrary("sqlite3", .{});
+            m.linkSystemLibrary("z", .{});
+            m.addOptions("p2p_options", opts);
+            if (enable_iroh) {
+                m.addIncludePath(builder.path("vendor/iroh"));
+                m.addCSourceFile(.{ .file = builder.path("vendor/iroh/abi_check.c"), .flags = &.{"-std=c11"} });
+                if (opt_iroh_dir) |path| {
+                    m.addLibraryPath(.{ .cwd_relative = path });
+                    m.addRPath(.{ .cwd_relative = path });
+                }
+                m.linkSystemLibrary("iroh_c_ffi", .{});
+            }
+        }
+    }.apply;
+    configureVcsModule(b, mod, p2p_options, iroh, iroh_dir);
 
     // Here we define an executable. An executable needs to have a root module
     // which needs to expose a `main` function. While we could add a main function
@@ -122,6 +162,9 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run tests");
     test_step.dependOn(&run_mod_tests.step);
     test_step.dependOn(&run_exe_tests.step);
+    const peer_tests = b.addTest(.{ .root_module = mod, .filters = &.{"p2p."} });
+    const peer_test_step = b.step("test-p2p", "Run isolated P2P tests (add -Diroh=true for localhost QUIC)");
+    peer_test_step.dependOn(&b.addRunArtifact(peer_tests).step);
 
     // Non-installed developer verification, fuzzing & benchmark executable (`zig build prove|fuzz|bench|profile`).
     // Keeps test/verification harnesses out of the installed `zig_vcs` CLI binary.
@@ -167,4 +210,42 @@ pub fn build(b: *std.Build) void {
     profile_cmd.addPassthruArgs();
     const profile_step = b.step("profile", "Run Complex Repo Benchmark under macOS /usr/bin/sample Call-Stack Profiler");
     profile_step.dependOn(&profile_cmd.step);
+
+    // SanitizerCoverage (`__sancov_cntrs` + `__sancov_pcs1`) + DWARF (`SelfInfo`) basic-block & line coverage step.
+    const cov_mod = b.createModule(.{
+        .root_source_file = b.path("src/root.zig"),
+        .target = target,
+        .optimize = .Debug,
+        .fuzz = true,
+        .strip = false,
+    });
+    configureVcsModule(b, cov_mod, p2p_options, iroh, iroh_dir);
+    const cov_tests = b.addTest(.{
+        .name = "zig_vcs_coverage",
+        .root_module = cov_mod,
+        .use_llvm = true,
+        .test_runner = .{
+            .path = b.path("src/testing/coverage_runner.zig"),
+            .mode = .simple,
+        },
+    });
+    const run_cov = b.addRunArtifact(cov_tests);
+    run_cov.addPassthruArgs();
+    const coverage_step = b.step("coverage", "Run test suite with SanitizerCoverage basic-block, line & function reporting");
+    coverage_step.dependOn(&run_cov.step);
+
+    // Coverage-guided evolutionary mutation fuzzing (`__sancov_cntrs` feedback + corpus persistence + crash reproducers).
+    const run_fuzz_cov = b.addRunArtifact(cov_tests);
+    run_fuzz_cov.addArg("--filter=fuzz.");
+    run_fuzz_cov.addArg("--fuzz-ms=1500");
+    run_fuzz_cov.addPassthruArgs();
+    const fuzz_cov_step = b.step("fuzz-cov", "Run SanitizerCoverage-guided mutation fuzzer across all 8 untrusted parser & algebra targets");
+    fuzz_cov_step.dependOn(&run_fuzz_cov.step);
+
+    // Native Zig 0.17 `libfuzzer` server step (`zig build test-fuzz -- --fuzz=10s`).
+    const libfuzzer_tests = b.addTest(.{ .root_module = mod, .filters = &.{"fuzz."} });
+    const run_libfuzzer = b.addRunArtifact(libfuzzer_tests);
+    run_libfuzzer.addPassthruArgs();
+    const test_fuzz_step = b.step("test-fuzz", "Run fuzz targets via Zig's built-in test runner (supports -- --fuzz=10s)");
+    test_fuzz_step.dependOn(&run_libfuzzer.step);
 }

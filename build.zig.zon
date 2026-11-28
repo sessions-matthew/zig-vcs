@@ -74,5 +74,8 @@
         "build.zig",
         "build.zig.zon",
         "src",
+        "vendor/iroh",
+        "tools/build-iroh.sh",
+        "P2P.md",
     },
 }
