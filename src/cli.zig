@@ -22,6 +22,7 @@ const collab_types = @import("collab/types.zig");
 const human_cli = @import("collab/human_cli.zig");
 const server_cli = @import("server/cli.zig");
 const server_control = @import("server/control.zig");
+const server_registry = @import("server/registry.zig");
 const repo_lock = @import("storage/repo_lock.zig");
 
 const SliceArgIter = struct {
@@ -97,19 +98,69 @@ pub fn executeCommandInDirWithTty(
     return executeCommandInDirImpl(gpa, io, workspace_dir, args, stdout, is_tty, null);
 }
 
+fn isValueTakingFlag(arg: []const u8) bool {
+    return std.mem.eql(u8, arg, "-m") or
+        std.mem.eql(u8, arg, "--message") or
+        std.mem.eql(u8, arg, "--author") or
+        std.mem.eql(u8, arg, "-t") or
+        std.mem.eql(u8, arg, "--title") or
+        std.mem.eql(u8, arg, "--body") or
+        std.mem.eql(u8, arg, "--prefix");
+}
+
+fn readWorkspaceColorUiAlloc(gpa: Allocator, io: Io, workspace_dir: []const u8) ?[]u8 {
+    var ctx = materializer.resolveWorkspaceContext(gpa, io, workspace_dir) catch return null;
+    defer ctx.deinit(gpa);
+    var db = repo_db.RepoDb.loadFromFileLazy(gpa, io, ctx.db_path) catch return null;
+    defer db.deinit();
+    const val = db.getConfig("color.ui") orelse return null;
+    return gpa.dupe(u8, val) catch null;
+}
+
 fn executeCommandInDirImpl(
     gpa: Allocator,
     io: Io,
     workspace_dir: []const u8,
-    args: []const []const u8,
+    raw_args: []const []const u8,
     stdout: *Io.Writer,
     is_tty: bool,
     home_opt: ?[]const u8,
 ) !void {
+    var filtered_args: std.ArrayList([]const u8) = .empty;
+    defer filtered_args.deinit(gpa);
+    var global_color_opt: ?bool = null;
+    {
+        var after_dd = false;
+        var skip_next_val = false;
+        for (raw_args) |arg| {
+            if (after_dd or skip_next_val) {
+                try filtered_args.append(gpa, arg);
+                skip_next_val = false;
+                continue;
+            }
+            if (std.mem.eql(u8, arg, "--")) {
+                after_dd = true;
+                try filtered_args.append(gpa, arg);
+                continue;
+            }
+            if (parseColorChoice(arg)) |choice| {
+                global_color_opt = switch (choice) {
+                    .always => true,
+                    .never => false,
+                    .auto => null,
+                };
+                continue;
+            }
+            try filtered_args.append(gpa, arg);
+            skip_next_val = isValueTakingFlag(arg);
+        }
+    }
+    const args = filtered_args.items;
+
     var args_iter = SliceArgIter{ .args = args };
     const subcmd_opt = args_iter.next();
     if (subcmd_opt == null) {
-        try printRootOverview(gpa, io, workspace_dir, null, stdout);
+        try printRootOverview(gpa, io, workspace_dir, null, global_color_opt, is_tty, stdout);
         try stdout.flush();
         return;
     }
@@ -127,16 +178,18 @@ fn executeCommandInDirImpl(
     if (std.mem.eql(u8, subcmd, "server")) {
         const home = if (home_opt) |h| h else try peer_defaults.rootPath(gpa);
         defer if (home_opt == null) gpa.free(home);
-        try server_cli.executeInDirectory(gpa, io, workspace_dir, args[1..], stdout, home);
+        const srv_color = resolveUseColorRaw(global_color_opt, null, is_tty);
+        try server_cli.executeInDirectoryWithColor(gpa, io, workspace_dir, args[1..], stdout, home, srv_color);
         try stdout.flush();
         return;
     }
     if (human_cli.handlesCommand(subcmd)) {
-        if (home_opt) |h| {
-            try human_cli.executeWithHome(gpa, io, workspace_dir, args, stdout, h);
-        } else {
-            try human_cli.execute(gpa, io, workspace_dir, args, stdout);
-        }
+        const home = if (home_opt) |h| h else try peer_defaults.rootPath(gpa);
+        defer if (home_opt == null) gpa.free(home);
+        const repo_color_ui = readWorkspaceColorUiAlloc(gpa, io, workspace_dir);
+        defer if (repo_color_ui) |v| gpa.free(v);
+        const hc_color = resolveUseColorRaw(global_color_opt, repo_color_ui, is_tty);
+        try human_cli.executeWithHomeAndColor(gpa, io, workspace_dir, args, stdout, home, hc_color);
         try stdout.flush();
         return;
     }
@@ -176,7 +229,7 @@ fn executeCommandInDirImpl(
     // Check if `<subcmd> --help` or `<subcmd> -h` was passed for any subcommand
     for (args[1..]) |a| {
         if (std.mem.eql(u8, a, "--help") or std.mem.eql(u8, a, "-h")) {
-            try printCommandHelp(gpa, io, workspace_dir, subcmd, stdout);
+            try printCommandHelp(gpa, io, workspace_dir, subcmd, global_color_opt, is_tty, stdout);
             try stdout.flush();
             return;
         }
@@ -188,19 +241,19 @@ fn executeCommandInDirImpl(
             if (std.mem.eql(u8, topic, "advanced") or std.mem.eql(u8, topic, "plumbing")) {
                 try printAdvancedOverview(stdout, false);
             } else if (std.mem.eql(u8, topic, "--all") or std.mem.eql(u8, topic, "-a") or std.mem.eql(u8, topic, "all")) {
-                try printRootOverview(gpa, io, workspace_dir, null, stdout);
+                try printRootOverview(gpa, io, workspace_dir, null, global_color_opt, is_tty, stdout);
                 try stdout.writeByte('\n');
                 try printAdvancedOverview(stdout, true);
             } else {
-                try printCommandHelp(gpa, io, workspace_dir, topic, stdout);
+                try printCommandHelp(gpa, io, workspace_dir, topic, global_color_opt, is_tty, stdout);
             }
         } else {
-            try printRootOverview(gpa, io, workspace_dir, null, stdout);
+            try printRootOverview(gpa, io, workspace_dir, null, global_color_opt, is_tty, stdout);
         }
         try stdout.flush();
         return;
     } else if (std.mem.eql(u8, subcmd, "--help-all") or std.mem.eql(u8, subcmd, "help-all")) {
-        try printRootOverview(gpa, io, workspace_dir, null, stdout);
+        try printRootOverview(gpa, io, workspace_dir, null, global_color_opt, is_tty, stdout);
         try stdout.writeByte('\n');
         try printAdvancedOverview(stdout, true);
         try stdout.flush();
@@ -234,7 +287,7 @@ fn executeCommandInDirImpl(
         var json_mode = false;
         var short_mode = false;
         var verbose_mode = false;
-        var color_opt: ?bool = null;
+        var color_opt: ?bool = global_color_opt;
         var after_dashdash = false;
         while (args_iter.next()) |arg| {
             if (!after_dashdash and std.mem.eql(u8, arg, "--")) {
@@ -269,7 +322,11 @@ fn executeCommandInDirImpl(
         } else if (short_mode) {
             const short_txt = try db.formatStatusShort(gpa, ctx.wt_id);
             defer gpa.free(short_txt);
-            try stdout.writeAll(short_txt);
+            if (use_color) {
+                try writeColorizedShortStatus(short_txt, stdout);
+            } else {
+                try stdout.writeAll(short_txt);
+            }
         } else {
             try printStatus(&db, ctx.wt_id, sync_stats, verbose_mode, use_color, stdout);
         }
@@ -416,9 +473,12 @@ fn executeCommandInDirImpl(
                 },
             );
         } else {
+            const pal = Palette.init(resolveUseColor(&db, global_color_opt, is_tty));
             try stdout.print(
-                "fsck ok: blobs={d} (BLAKE3+INV-5), trees={d} (Z[A_bot] sum=1), commits={d} (DAG acyclic), branches={d}, worktrees={d}, oplog={d}\n",
+                "{s}fsck ok:{s} blobs={d} (BLAKE3+INV-5), trees={d} (Z[A_bot] sum=1), commits={d} (DAG acyclic), branches={d}, worktrees={d}, oplog={d}\n",
                 .{
+                    pal.bold_green,
+                    pal.reset,
                     report.blobs_verified,
                     report.trees_verified,
                     report.commits_verified,
@@ -521,7 +581,11 @@ fn executeCommandInDirImpl(
             db.branches.items[db.worktrees.items[ctx.wt_id].branch_id].head_commit;
         const blame_out = try db.blameFile(gpa, cid, path);
         defer gpa.free(blame_out);
-        try stdout.writeAll(blame_out);
+        if (resolveUseColor(&db, global_color_opt, is_tty)) {
+            try writeColorizedCommitPrefixLines(blame_out, stdout);
+        } else {
+            try stdout.writeAll(blame_out);
+        }
     } else if (std.mem.eql(u8, subcmd, "rebase")) {
         const br = args_iter.next() orelse return error.MissingBranchName;
         const onto = args_iter.next() orelse return error.MissingOntoBranch;
@@ -692,8 +756,9 @@ fn executeCommandInDirImpl(
                 try stdout.print("Tagged commit c{d} as '{s}'\n", .{ target_cid, arg1 });
             }
         } else {
+            const pal = Palette.init(resolveUseColor(&db, global_color_opt, is_tty));
             for (db.tags.items) |t| {
-                try stdout.print("{s}\tc{d}\n", .{ t.name, t.target_commit });
+                try stdout.print("{s}{s}{s}\t{s}c{d}{s}\n", .{ pal.bold_yellow, t.name, pal.reset, pal.yellow, t.target_commit, pal.reset });
             }
         }
     } else if (std.mem.eql(u8, subcmd, "bisect")) {
@@ -718,7 +783,11 @@ fn executeCommandInDirImpl(
         defer db.deinit();
         const results = try db.searchHistory(gpa, needle);
         defer gpa.free(results);
-        try stdout.writeAll(results);
+        if (resolveUseColor(&db, global_color_opt, is_tty)) {
+            try writeColorizedCommitPrefixLines(results, stdout);
+        } else {
+            try stdout.writeAll(results);
+        }
     } else if (std.mem.eql(u8, subcmd, "gc")) {
         var ctx = try materializer.resolveWorkspaceContext(gpa, io, workspace_dir);
         defer ctx.deinit(gpa);
@@ -740,7 +809,7 @@ fn executeCommandInDirImpl(
         var include_stat = false;
         var json_mode = false;
         var oneline_mode = false;
-        var color_opt: ?bool = null;
+        var color_opt: ?bool = global_color_opt;
         var path_filter: ?[]const u8 = null;
         var after_dashdash = false;
         while (args_iter.next()) |arg| {
@@ -808,7 +877,7 @@ fn executeCommandInDirImpl(
         var target_tid = wt.working_tree_id;
         var path_filter: ?[]const u8 = null;
         var stat_only = false;
-        var color_opt: ?bool = null;
+        var color_opt: ?bool = global_color_opt;
         var after_dashdash = false;
         for (diff_args.items) |arg| {
             if (after_dashdash) {
@@ -840,8 +909,12 @@ fn executeCommandInDirImpl(
         else
             try db.diffTreesUnifiedFiltered(gpa, base_tid, target_tid, path_filter);
         defer gpa.free(diff_text);
-        if (!stat_only and resolveUseColor(&db, color_opt, is_tty)) {
-            try writeColorizedUnifiedDiff(diff_text, stdout);
+        if (resolveUseColor(&db, color_opt, is_tty)) {
+            if (stat_only) {
+                try writeColorizedDiffStat(diff_text, stdout);
+            } else {
+                try writeColorizedUnifiedDiff(diff_text, stdout);
+            }
         } else {
             try stdout.writeAll(diff_text);
         }
@@ -870,12 +943,20 @@ fn executeCommandInDirImpl(
             else
                 try db.formatDraftsList(gpa);
             defer gpa.free(out_txt);
-            try stdout.writeAll(out_txt);
+            if (!json_mode and resolveUseColor(&db, global_color_opt, is_tty)) {
+                try writeColorizedDraftList(out_txt, stdout);
+            } else {
+                try stdout.writeAll(out_txt);
+            }
         } else if (std.mem.eql(u8, draft_action, "show")) {
             const br_name = args_iter.next() orelse db.branches.items[db.worktrees.items[ctx.wt_id].branch_id].name;
             const diff_txt = try db.showBranchDraftDiff(gpa, ctx.wt_id, br_name);
             defer gpa.free(diff_txt);
-            try stdout.writeAll(diff_txt);
+            if (resolveUseColor(&db, global_color_opt, is_tty)) {
+                try writeColorizedUnifiedDiff(diff_txt, stdout);
+            } else {
+                try stdout.writeAll(diff_txt);
+            }
         } else if (std.mem.eql(u8, draft_action, "apply")) {
             const br_name = args_iter.next() orelse return error.MissingBranchName;
             _ = try materializer.syncWorktreeFromDisk(gpa, io, &db, ctx.wt_id, ctx.worktree_dir);
@@ -917,15 +998,28 @@ fn executeCommandInDirImpl(
                 defer gpa.free(json_txt);
                 try stdout.writeAll(json_txt);
             } else {
+                const pal = Palette.init(resolveUseColor(&db, global_color_opt, is_tty));
                 for (db.worktrees.items) |wt| {
                     const br = db.branches.items[wt.branch_id];
-                    try stdout.print("wt{d}\t{s}\tpath={s}\tbranch={s}\topen={any}\tdirty={any}\n", .{
+                    const open_c = if (wt.is_open) pal.green else pal.dim;
+                    const dirty_c = if (wt.is_dirty) pal.yellow else pal.green;
+                    try stdout.print("{s}wt{d}{s}\t{s}{s}{s}\tpath={s}\tbranch={s}{s}{s}\topen={s}{any}{s}\tdirty={s}{any}{s}\n", .{
+                        pal.cyan,
                         wt.id,
+                        pal.reset,
+                        pal.bold,
                         wt.name,
+                        pal.reset,
                         wt.fs_path,
+                        pal.bold_cyan,
                         br.name,
+                        pal.reset,
+                        open_c,
                         wt.is_open,
+                        pal.reset,
+                        dirty_c,
                         wt.is_dirty,
+                        pal.reset,
                     });
                 }
             }
@@ -1025,7 +1119,8 @@ fn executeCommandInDirImpl(
             defer gpa.free(json_txt);
             try stdout.writeAll(json_txt);
         } else {
-            try stdout.print("Single-DB Oplog ({d} entries):\n", .{db.oplog.items.len});
+            const pal = Palette.init(resolveUseColor(&db, global_color_opt, is_tty));
+            try stdout.print("{s}Single-DB Oplog ({d} entries):{s}\n", .{ pal.bold, db.oplog.items.len, pal.reset });
             var emitted: usize = 0;
             var idx = db.oplog.items.len;
             while (idx > 0) {
@@ -1035,7 +1130,7 @@ fn executeCommandInDirImpl(
                 }
                 emitted += 1;
                 const op = db.oplog.items[idx];
-                try stdout.print("  [{d}] {s}\n", .{ idx, op.command_desc });
+                try stdout.print("  {s}[{d}]{s} {s}\n", .{ pal.yellow, idx, pal.reset, op.command_desc });
             }
         }
     } else if (std.mem.eql(u8, subcmd, "archive")) {
@@ -1160,10 +1255,39 @@ fn executeCommandInDirImpl(
         const src_arg = pos_args.items[0];
         if (pos_args.items.len > 2) return error.InvalidPeerArguments;
 
-        if (std.mem.startsWith(u8, src_arg, "zigvcs://")) {
-            const link = try collab_link.Link.parse(src_arg);
+        const clone_home = if (home_opt) |h| h else try peer_defaults.rootPath(gpa);
+        defer if (home_opt == null) gpa.free(clone_home);
+
+        var paired_clone_link: ?[]u8 = null;
+        defer if (paired_clone_link) |l| gpa.free(l);
+        var paired_clone_dev: ?[]u8 = null;
+        defer if (paired_clone_dev) |d| gpa.free(d);
+        var paired_clone_repo: ?[]const u8 = null;
+
+        if (!std.mem.startsWith(u8, src_arg, "zigvcs://") and
+            !git_interop.isGitRemote(gpa, io, src_arg) and
+            !remotePathExists(gpa, io, src_arg))
+        {
+            if (server_control.parseServerRepoSpec(src_arg)) |spec| {
+                if (server_control.loadServer(gpa, io, clone_home, spec.server)) |srv_chk| {
+                    srv_chk.deinit(gpa);
+                    const insp = try server_control.inspectRemoteRepoForClone(gpa, io, clone_home, spec.server, spec.repo, local_network);
+                    defer insp.server.deinit(gpa);
+                    paired_clone_link = insp.link;
+                    paired_clone_dev = try gpa.dupe(u8, insp.server.device_file);
+                    paired_clone_repo = spec.repo;
+                } else |_| {}
+            }
+        }
+
+        if (std.mem.startsWith(u8, src_arg, "zigvcs://") or paired_clone_link != null) {
+            const eff_link = paired_clone_link orelse src_arg;
+            const link = try collab_link.Link.parse(eff_link);
             const proj_hex = std.fmt.bytesToHex(link.project, .lower);
-            const inferred_dir = try std.fmt.allocPrint(gpa, "repo-{s}", .{proj_hex[0..8]});
+            const inferred_dir = if (paired_clone_repo) |rname|
+                try gpa.dupe(u8, rname)
+            else
+                try std.fmt.allocPrint(gpa, "repo-{s}", .{proj_hex[0..8]});
             defer gpa.free(inferred_dir);
             const dst_dir_raw = if (pos_args.items.len > 1) pos_args.items[1] else inferred_dir;
             const trimmed_dst = std.mem.trimEnd(u8, dst_dir_raw, "/");
@@ -1189,17 +1313,17 @@ fn executeCommandInDirImpl(
                 try init_db.saveToFile(io, dst_db_path);
             }
 
-            const home = try peer_defaults.rootPath(gpa);
-            defer gpa.free(home);
             const dev_path = if (explicit_device) |ep|
                 try gpa.dupe(u8, ep)
+            else if (paired_clone_dev) |pd|
+                try gpa.dupe(u8, pd)
             else
-                try (peer_defaults.Defaults{ .root = home }).deviceFile(gpa, io);
+                try (peer_defaults.Defaults{ .root = clone_home }).deviceFile(gpa, io);
             defer gpa.free(dev_path);
 
             var discard_buf: [256]u8 = undefined;
             var discard = Io.Writer.fixed(&discard_buf);
-            try peer_cli.executeWithHome(gpa, io, dst_dir, &.{ "add", "origin", src_arg, dev_path, "main" }, &discard, home);
+            try peer_cli.executeWithHome(gpa, io, dst_dir, &.{ "add", "origin", eff_link, dev_path, "main" }, &discard, clone_home);
 
             if (link.invite.len > 0) {
                 var redeem_arena = std.heap.ArenaAllocator.init(gpa);
@@ -1212,7 +1336,7 @@ fn executeCommandInDirImpl(
                     .a = ra,
                     .io = io,
                     .path = dst_db_path,
-                    .address = src_arg,
+                    .address = eff_link,
                     .credentials = creds,
                     .local_network = local_network,
                     .json = true,
@@ -1320,7 +1444,15 @@ fn executeCommandInDirImpl(
         } else if (std.mem.eql(u8, action, "add") or std.mem.eql(u8, action, "set-url")) {
             const name = args_iter.next() orelse return error.MissingRemoteName;
             const path = args_iter.next() orelse return error.MissingRemotePath;
-            if (std.mem.startsWith(u8, path, "zigvcs://")) {
+            const effective_home = if (home_opt) |h| h else try peer_defaults.rootPath(gpa);
+            defer if (home_opt == null) gpa.free(effective_home);
+            const is_paired_spec = if (server_control.parseServerRepoSpec(path)) |spec| blk_sp: {
+                if (server_control.loadServer(gpa, io, effective_home, spec.server)) |srv_chk| {
+                    srv_chk.deinit(gpa);
+                    break :blk_sp true;
+                } else |_| break :blk_sp false;
+            } else false;
+            if (std.mem.startsWith(u8, path, "zigvcs://") or is_paired_spec) {
                 if (std.mem.eql(u8, action, "set-url")) {
                     var db_chk = try repo_db.RepoDb.loadFromFileLazy(gpa, io, ctx.db_path);
                     const existed = peer_local.hasPeer(gpa, &db_chk, name);
@@ -1332,7 +1464,7 @@ fn executeCommandInDirImpl(
                     if (existed) {
                         var dev_buf: [256]u8 = undefined;
                         var dw = Io.Writer.fixed(&dev_buf);
-                        try peer_cli.execute(gpa, io, workspace_dir, &.{ "remove", name }, &dw);
+                        try peer_cli.executeWithHome(gpa, io, workspace_dir, &.{ "remove", name }, &dw, effective_home);
                     }
                 } else {
                     if (repository_lock) |lf| {
@@ -1345,7 +1477,7 @@ fn executeCommandInDirImpl(
                 try add_args.appendSlice(gpa, &.{ "add", name, path });
                 if (args_iter.next()) |opt1| try add_args.append(gpa, opt1);
                 if (args_iter.next()) |opt2| try add_args.append(gpa, opt2);
-                try peer_cli.execute(gpa, io, workspace_dir, add_args.items, stdout);
+                try peer_cli.executeWithHome(gpa, io, workspace_dir, add_args.items, stdout, effective_home);
                 try stdout.flush();
                 return;
             }
@@ -1401,8 +1533,10 @@ fn executeCommandInDirImpl(
         var ctx = try materializer.resolveWorkspaceContext(gpa, io, workspace_dir);
         defer ctx.deinit(gpa);
         {
+            const effective_home = if (home_opt) |h| h else try peer_defaults.rootPath(gpa);
+            defer if (home_opt == null) gpa.free(effective_home);
             var db = try repo_db.RepoDb.loadFromFile(gpa, io, ctx.db_path);
-            if (try resolveP2pSyncInvocation(gpa, io, &db, ctx.wt_id, "fetch", pos_args.items, local_network, json_mode)) |p2p_args| {
+            if (try resolveP2pSyncInvocation(gpa, io, &db, ctx.wt_id, "fetch", pos_args.items, local_network, json_mode, effective_home)) |p2p_args| {
                 defer {
                     for (p2p_args.items) |it| gpa.free(it);
                     gpa.free(p2p_args.items);
@@ -1458,8 +1592,10 @@ fn executeCommandInDirImpl(
         var ctx = try materializer.resolveWorkspaceContext(gpa, io, workspace_dir);
         defer ctx.deinit(gpa);
         {
+            const effective_home = if (home_opt) |h| h else try peer_defaults.rootPath(gpa);
+            defer if (home_opt == null) gpa.free(effective_home);
             var db = try repo_db.RepoDb.loadFromFile(gpa, io, ctx.db_path);
-            if (try resolveP2pSyncInvocation(gpa, io, &db, ctx.wt_id, "pull", pos_args.items, local_network, json_mode)) |p2p_args| {
+            if (try resolveP2pSyncInvocation(gpa, io, &db, ctx.wt_id, "pull", pos_args.items, local_network, json_mode, effective_home)) |p2p_args| {
                 defer {
                     for (p2p_args.items) |it| gpa.free(it);
                     gpa.free(p2p_args.items);
@@ -1551,12 +1687,36 @@ fn executeCommandInDirImpl(
         var ctx = try materializer.resolveWorkspaceContext(gpa, io, workspace_dir);
         defer ctx.deinit(gpa);
         {
+            const effective_home = if (home_opt) |h| h else try peer_defaults.rootPath(gpa);
+            defer if (home_opt == null) gpa.free(effective_home);
+
             var db = try repo_db.RepoDb.loadFromFile(gpa, io, ctx.db_path);
-            if (try resolveP2pSyncInvocation(gpa, io, &db, ctx.wt_id, "publish", pos_args.items, local_network, json_mode)) |p2p_args| {
+            if (try resolveP2pSyncInvocation(gpa, io, &db, ctx.wt_id, "publish", pos_args.items, local_network, json_mode, effective_home)) |p2p_args| {
                 defer {
                     for (p2p_args.items) |it| gpa.free(it);
                     gpa.free(p2p_args.items);
                 }
+                var saved_peer_link: ?[]u8 = null;
+                defer if (saved_peer_link) |v| gpa.free(v);
+                var saved_peer_branch: ?[]u8 = null;
+                defer if (saved_peer_branch) |v| gpa.free(v);
+                var target_branch_buf: ?[]u8 = null;
+                defer if (target_branch_buf) |v| gpa.free(v);
+
+                if (!p2p_args.is_direct_link and p2p_args.items.len >= 2) {
+                    var p_arena = std.heap.ArenaAllocator.init(gpa);
+                    defer p_arena.deinit();
+                    if (peer_local.resolve(p_arena.allocator(), &db, p2p_args.items[1])) |pv| {
+                        saved_peer_link = try gpa.dupe(u8, pv.link);
+                        saved_peer_branch = try gpa.dupe(u8, pv.branch);
+                        const explicit_br = if (p2p_args.items.len >= 3 and !std.mem.startsWith(u8, p2p_args.items[2], "-"))
+                            p2p_args.items[2]
+                        else
+                            pv.branch;
+                        target_branch_buf = try gpa.dupe(u8, explicit_br);
+                    } else |_| {}
+                }
+
                 db.deinit();
                 if (force) return error.PeerForcePushUnsupported;
                 if (p2p_args.is_direct_link) return error.UnknownNamedPeer;
@@ -1564,14 +1724,61 @@ fn executeCommandInDirImpl(
                     lf.close(io);
                     repository_lock = null;
                 }
-                _ = try peer_local.syncNamed(gpa, io, workspace_dir, p2p_args.items, stdout);
+                var retried_heal = false;
+                while (true) {
+                    _ = peer_local.syncNamed(gpa, io, workspace_dir, p2p_args.items, stdout) catch |sync_err| {
+                        const recoverable = (sync_err == error.PermissionDenied or sync_err == error.TransportReadFailure or sync_err == error.TransportFailure or sync_err == error.TransportTimeout);
+                        if (!retried_heal and recoverable and saved_peer_link != null and saved_peer_branch != null and target_branch_buf != null) {
+                            if (healPairedPeerForPush(gpa, io, workspace_dir, effective_home, p2p_args.items[1], target_branch_buf.?, saved_peer_link.?, saved_peer_branch.?, local_network, sync_err == error.PermissionDenied)) |healed| {
+                                if (healed) {
+                                    retried_heal = true;
+                                    continue;
+                                }
+                            } else |_| {}
+                        }
+                        return sync_err;
+                    };
+                    break;
+                }
                 try stdout.flush();
                 return;
             }
 
-            // Paired-server auto-create & publish (`--create`, `--server`, or zero-arg default fallback when no remotes/peers exist)
-            const effective_home = if (home_opt) |h| h else try peer_defaults.rootPath(gpa);
-            defer if (home_opt == null) gpa.free(effective_home);
+            // Positional paired server detection (`vcs push air`, `vcs push air/repo`, `vcs push server`)
+            var explicit_positional_server = false;
+            var owned_server_opt: ?[]u8 = null;
+            defer if (owned_server_opt) |s| gpa.free(s);
+            if (server_opt == null and pos_args.items.len >= 1 and db.findRemotePath(pos_args.items[0]) == null and !remotePathExists(gpa, io, pos_args.items[0])) {
+                const arg0 = pos_args.items[0];
+                if (server_control.parseServerRepoSpec(arg0)) |spec| {
+                    if (server_control.loadServer(gpa, io, effective_home, spec.server)) |srv_chk| {
+                        srv_chk.deinit(gpa);
+                        owned_server_opt = try gpa.dupe(u8, spec.server);
+                        server_opt = owned_server_opt;
+                        if (repo_name_opt == null) repo_name_opt = spec.repo;
+                        _ = pos_args.orderedRemove(0);
+                        explicit_positional_server = true;
+                    } else |_| {}
+                } else if (std.mem.eql(u8, arg0, "server") and db.findBranchByName("server") == null) {
+                    if (server_control.loadServer(gpa, io, effective_home, null)) |srv_chk| {
+                        owned_server_opt = try gpa.dupe(u8, srv_chk.name);
+                        srv_chk.deinit(gpa);
+                        server_opt = owned_server_opt;
+                        _ = pos_args.orderedRemove(0);
+                        explicit_positional_server = true;
+                    } else |_| {}
+                } else if (server_registry.validName(arg0)) {
+                    if (server_control.loadServer(gpa, io, effective_home, arg0)) |srv_chk| {
+                        owned_server_opt = try gpa.dupe(u8, arg0);
+                        srv_chk.deinit(gpa);
+                        server_opt = owned_server_opt;
+                        _ = pos_args.orderedRemove(0);
+                        explicit_positional_server = true;
+                    } else |_| {}
+                }
+            }
+
+            // Paired-server auto-create & publish (`--create`, `--server`, positional server, or zero-arg default fallback when no remotes/peers exist)
             const fallback_zero_arg = (pos_args.items.len == 0 and db.remotes.items.len == 0 and peer_local.defaultPeerName(&db) == null);
             const maybe_paired: ?server_control.SavedServer = if (create_repo or server_opt != null or fallback_zero_arg)
                 (server_control.loadServer(gpa, io, effective_home, server_opt) catch |err| blk_srv: {
@@ -1585,7 +1792,7 @@ fn executeCommandInDirImpl(
                 null;
 
             if (maybe_paired) |paired_srv| {
-                paired_srv.deinit(gpa);
+                defer paired_srv.deinit(gpa);
                 if (force) {
                     db.deinit();
                     return error.PeerForcePushUnsupported;
@@ -1608,20 +1815,19 @@ fn executeCommandInDirImpl(
                     }
                 }
 
-                var sanitized_repo_buf: std.ArrayList(u8) = .empty;
-                defer sanitized_repo_buf.deinit(gpa);
+                var owned_default_repo: ?[]u8 = null;
+                defer if (owned_default_repo) |r| gpa.free(r);
                 if (repo_name.len == 0) {
-                    const abs_wt = Io.Dir.cwd().realPathFileAlloc(io, ctx.worktree_dir, gpa) catch try gpa.dupeSentinel(u8, ctx.worktree_dir, 0);
-                    defer gpa.free(abs_wt);
-                    const base_name = std.fs.path.basename(abs_wt);
-                    for (base_name) |ch| {
-                        if (sanitized_repo_buf.items.len >= 64) break;
-                        try sanitized_repo_buf.append(gpa, if (std.ascii.isAlphanumeric(ch) or ch == '-' or ch == '_') ch else '-');
-                    }
-                    repo_name = if (sanitized_repo_buf.items.len != 0) sanitized_repo_buf.items else "project";
+                    owned_default_repo = try server_control.defaultRepoNameFromWorkspace(gpa, io, ctx.worktree_dir);
+                    repo_name = owned_default_repo.?;
                 }
 
-                const has_origin = peer_local.hasPeer(gpa, &db, "origin");
+                const git_origin_exists = db.findRemotePath("origin") != null;
+                const peer_name: []const u8 = if (!std.mem.eql(u8, paired_srv.name, "default") and (explicit_positional_server or git_origin_exists))
+                    paired_srv.name
+                else
+                    "origin";
+                const had_peer = peer_local.hasPeer(gpa, &db, peer_name);
                 db.deinit();
                 if (repository_lock) |lf| {
                     lf.close(io);
@@ -1632,24 +1838,18 @@ fn executeCommandInDirImpl(
                 defer sc_arena.deinit();
                 const sa = sc_arena.allocator();
                 const ensured = try server_control.ensureRemoteRepoForPush(sa, io, effective_home, server_opt, repo_name, push_branch, local_network);
-
-                if (has_origin) {
-                    var rm_buf: [256]u8 = undefined;
-                    var rm_w = Io.Writer.fixed(&rm_buf);
-                    try peer_cli.executeWithHome(gpa, io, workspace_dir, &.{ "remove", "origin" }, &rm_w, effective_home);
-                }
-                var add_buf: [256]u8 = undefined;
-                var add_w = Io.Writer.fixed(&add_buf);
-                try peer_cli.executeWithHome(gpa, io, workspace_dir, &.{ "add", "origin", ensured.link, ensured.server.device_file, push_branch }, &add_w, effective_home);
+                try peer_local.upsertPeerAndRefreshPending(gpa, io, workspace_dir, peer_name, ensured.link, ensured.server.device_file, push_branch);
 
                 var pub_args: std.ArrayList([]const u8) = .empty;
                 defer pub_args.deinit(gpa);
-                try pub_args.appendSlice(gpa, &.{ "publish", "origin", push_branch });
+                try pub_args.appendSlice(gpa, &.{ "publish", peer_name, push_branch });
                 if (local_network) try pub_args.append(gpa, "--local");
                 if (json_mode) try pub_args.append(gpa, "--json");
                 _ = try peer_local.syncNamed(gpa, io, workspace_dir, pub_args.items, stdout);
                 if (ensured.created and !json_mode) {
-                    try stdout.print("Created repository '{s}' on paired server '{s}' and configured 'origin'.\n", .{ repo_name, ensured.server.name });
+                    try stdout.print("Created repository '{s}' on paired server '{s}' and configured '{s}'.\n", .{ repo_name, ensured.server.name, peer_name });
+                } else if (!had_peer and !json_mode) {
+                    try stdout.print("Configured peer '{s}' -> {s}/{s}.\n", .{ peer_name, ensured.server.name, repo_name });
                 }
                 try stdout.flush();
                 return;
@@ -1745,14 +1945,14 @@ fn executeCommandInDirImpl(
             defer gpa.free(json_txt);
             try stdout.writeAll(json_txt);
         } else {
-            try printBranchList(gpa, &db, ctx.wt_id, show_all, show_internal, stdout);
+            try printBranchList(gpa, &db, ctx.wt_id, show_all, show_internal, resolveUseColor(&db, global_color_opt, is_tty), stdout);
         }
     } else if (std.mem.eql(u8, subcmd, "show")) {
         var spec: []const u8 = "HEAD";
         var has_spec = false;
         var path_filter: ?[]const u8 = null;
         var after_dashdash = false;
-        var color_opt: ?bool = null;
+        var color_opt: ?bool = global_color_opt;
         while (args_iter.next()) |arg| {
             if (after_dashdash) {
                 path_filter = arg;
@@ -1984,6 +2184,57 @@ const P2pSyncInvocation = struct {
     is_direct_link: bool,
 };
 
+fn healPairedPeerForPush(
+    gpa: Allocator,
+    io: Io,
+    workspace_dir: []const u8,
+    effective_home: []const u8,
+    peer_name: []const u8,
+    target_branch: []const u8,
+    peer_link_text: []const u8,
+    peer_default_branch: []const u8,
+    local_network: bool,
+    ensure_grant: bool,
+) !bool {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const parsed_link = collab_link.Link.parse(peer_link_text) catch return false;
+    const ep_hex = std.fmt.bytesToHex(parsed_link.endpoint, .lower);
+    const proj_hex = std.fmt.bytesToHex(parsed_link.project, .lower);
+
+    const servers = server_control.listServers(a, io, effective_home) catch return false;
+    var matched_srv: ?server_control.SavedServer = null;
+    for (servers) |srv| {
+        if (std.mem.eql(u8, srv.endpoint, &ep_hex)) {
+            matched_srv = srv;
+            break;
+        }
+    }
+    const srv = matched_srv orelse return false;
+    const p2p_proto = @import("p2p/protocol.zig");
+    const creds = peer_cli.readDevice(a, io, srv.device_file) catch return false;
+    const endpoint = p2p_proto.parseHash(srv.endpoint) catch return false;
+    const ListRes = struct {
+        items: []struct { project: []const u8, name: []const u8, enabled: bool = true, active: u32 = 0, max_active: u32 = 2 },
+    };
+    const listed = server_control.callServerResult(a, io, srv.targetAddress(), endpoint, creds, .{ .action = "repo_list" }, local_network, ListRes) catch return false;
+    var matched_repo: ?[]const u8 = null;
+    for (listed.items) |it| {
+        if (std.mem.eql(u8, it.project, &proj_hex)) {
+            matched_repo = it.name;
+            break;
+        }
+    }
+    const repo_name = matched_repo orelse return false;
+    const ensured = server_control.ensureRemoteRepoForPush(a, io, effective_home, srv.name, repo_name, target_branch, local_network) catch return false;
+    const link_changed = !std.mem.eql(u8, ensured.link, peer_link_text);
+    if (link_changed or !ensure_grant) {
+        peer_local.upsertPeerAndRefreshPending(a, io, workspace_dir, peer_name, ensured.link, ensured.server.device_file, peer_default_branch) catch return false;
+    }
+    return ensure_grant or link_changed;
+}
+
 fn resolveP2pSyncInvocation(
     gpa: Allocator,
     io: Io,
@@ -1993,12 +2244,11 @@ fn resolveP2pSyncInvocation(
     pos_args: []const []const u8,
     local_network: bool,
     json_mode: bool,
+    effective_home: []const u8,
 ) !?P2pSyncInvocation {
     const cur_branch = db.branches.items[db.worktrees.items[wt_id].branch_id].name;
 
     if (pos_args.len > 0 and std.mem.startsWith(u8, pos_args[0], "zigvcs://")) {
-        const home = try peer_defaults.rootPath(gpa);
-        defer gpa.free(home);
         const branch = if (pos_args.len > 1) pos_args[1] else cur_branch;
         var list: std.ArrayList([]const u8) = .empty;
         errdefer {
@@ -2008,7 +2258,7 @@ fn resolveP2pSyncInvocation(
         try list.append(gpa, try gpa.dupe(u8, if (std.mem.eql(u8, verb, "publish")) "sync-publish" else "sync-fetch"));
         try list.append(gpa, try gpa.dupe(u8, pos_args[0]));
         try list.append(gpa, try gpa.dupe(u8, branch));
-        const dev_file = try (peer_defaults.Defaults{ .root = home }).deviceFile(gpa, io);
+        const dev_file = try (peer_defaults.Defaults{ .root = effective_home }).deviceFile(gpa, io);
         try list.append(gpa, dev_file);
         if (local_network) try list.append(gpa, try gpa.dupe(u8, "--local"));
         return .{ .items = try list.toOwnedSlice(gpa), .is_direct_link = true };
@@ -2039,6 +2289,9 @@ fn resolveP2pSyncInvocation(
     }
 
     const peer_name = selected_peer orelse return null;
+    var p_arena = std.heap.ArenaAllocator.init(gpa);
+    defer p_arena.deinit();
+    const saved_peer_branch = if (peer_local.resolve(p_arena.allocator(), db, peer_name)) |pv| pv.branch else |_| cur_branch;
     var list: std.ArrayList([]const u8) = .empty;
     errdefer {
         for (list.items) |it| gpa.free(it);
@@ -2046,7 +2299,7 @@ fn resolveP2pSyncInvocation(
     }
     try list.append(gpa, try gpa.dupe(u8, verb));
     try list.append(gpa, try gpa.dupe(u8, peer_name));
-    if (pos_args.len >= 2 or !std.mem.eql(u8, selected_branch, cur_branch)) {
+    if (pos_args.len >= 2 or !std.mem.eql(u8, selected_branch, cur_branch) or !std.mem.eql(u8, selected_branch, saved_peer_branch)) {
         try list.append(gpa, try gpa.dupe(u8, selected_branch));
     }
     if (local_network) try list.append(gpa, try gpa.dupe(u8, "--local"));
@@ -2186,27 +2439,25 @@ fn printStatus(
     const head_tree = (try db.getTree(head_commit.root_tree_id)).*;
     const work_tree = (try db.getTree(wt.working_tree_id)).*;
 
-    const c_reset = if (use_color) "\x1b[0m" else "";
-    const c_bold_cyan = if (use_color) "\x1b[1;36m" else "";
-    const c_bold_yellow = if (use_color) "\x1b[1;33m" else "";
-    const c_green = if (use_color) "\x1b[32m" else "";
-    const c_yellow = if (use_color) "\x1b[33m" else "";
-    const c_red = if (use_color) "\x1b[31m" else "";
-    const c_bold_red = if (use_color) "\x1b[1;31m" else "";
+    const pal = Palette.init(use_color);
 
     // 1. Active Branch, Worktree & HEAD Header
-    try writer.print("On branch {s}{s}{s} (worktree '{s}')\n", .{
-        c_bold_cyan,
+    try writer.print("On branch {s}{s}{s} (worktree '{s}{s}{s}')\n", .{
+        pal.bold_cyan,
         br.name,
-        c_reset,
+        pal.reset,
+        pal.cyan,
         wt.name,
+        pal.reset,
     });
-    if (verbose_mode) try writer.print("Path: {s}\n", .{wt.fs_path});
-    try writer.print("HEAD: {s}c{d}{s} ({s}) \"{s}\"", .{
-        c_bold_yellow,
+    if (verbose_mode) try writer.print("Path: {s}{s}{s}\n", .{ pal.dim, wt.fs_path, pal.reset });
+    try writer.print("HEAD: {s}c{d}{s} {s}({s}){s} \"{s}\"", .{
+        pal.bold_yellow,
         head_commit.id,
-        c_reset,
+        pal.reset,
+        pal.dim,
         head_commit.author,
+        pal.reset,
         head_commit.message,
     });
     var has_tag = false;
@@ -2218,7 +2469,7 @@ fn printStatus(
             } else {
                 try writer.writeAll(", ");
             }
-            try writer.writeAll(t.name);
+            try writer.print("{s}{s}{s}", .{ pal.bold_yellow, t.name, pal.reset });
         }
     }
     if (has_tag) try writer.writeAll("]");
@@ -2226,22 +2477,28 @@ fn printStatus(
 
     if (db.remotes.items.len > 0) {
         const r0 = db.remotes.items[0];
-        if (verbose_mode) try writer.print("Remote: {s} -> {s}\n", .{ r0.name, r0.path }) else try writer.print("Remote: {s}\n", .{r0.name});
+        if (verbose_mode) {
+            try writer.print("Remote: {s}{s}{s} -> {s}{s}{s}\n", .{ pal.cyan, r0.name, pal.reset, pal.dim, r0.path, pal.reset });
+        } else {
+            try writer.print("Remote: {s}{s}{s}\n", .{ pal.cyan, r0.name, pal.reset });
+        }
     }
 
     const counts = computeTreeDiffCounts(head_tree, work_tree);
 
     // 2. Unresolved Algebraic Conflicts (`B + C - A`)
     if (counts.conflicted > 0) {
-        try writer.print("\n{s}Conflicts ({d} files):{s}\n", .{ c_bold_red, counts.conflicted, c_reset });
-        try writer.writeAll("  Resolve: zig_vcs resolve <path> <--ours|--theirs|--base>\n  Or edit conflict markers on disk and commit.\n");
+        try writer.print("\n{s}Conflicts ({d} files):{s}\n", .{ pal.bold_red, counts.conflicted, pal.reset });
+        try writer.print("{s}  Resolve: zig_vcs resolve <path> <--ours|--theirs|--base>\n  Or edit conflict markers on disk and commit.{s}\n", .{ pal.dim, pal.reset });
         for (work_tree.entries.items) |we| {
             if (we.sum.isConflicted()) {
-                try writer.print("    {s}conflicted: {s}{s} ({d} algebraic terms)\n", .{
-                    c_bold_red,
+                try writer.print("    {s}conflicted: {s}{s} {s}({d} algebraic terms){s}\n", .{
+                    pal.bold_red,
                     we.path,
-                    c_reset,
+                    pal.reset,
+                    pal.yellow,
                     we.sum.terms.items.len,
+                    pal.reset,
                 });
             }
         }
@@ -2250,8 +2507,8 @@ fn printStatus(
     // 3. Added / Modified / Deleted Working Tree Changes vs HEAD
     const non_conflict_changes = counts.added + counts.modified + counts.deleted;
     if (non_conflict_changes > 0) {
-        try writer.print("\nChanges ({d} {s}):\n", .{ non_conflict_changes, if (non_conflict_changes == 1) "file" else "files" });
-        try writer.writeAll("  Inspect: zig_vcs diff\n  Commit:  zig_vcs commit -m \"<msg>\" [paths...]\n  Discard: zig_vcs restore <path>\n");
+        try writer.print("\n{s}Changes ({d} {s}):{s}\n", .{ pal.bold, non_conflict_changes, if (non_conflict_changes == 1) "file" else "files", pal.reset });
+        try writer.print("{s}  Inspect: zig_vcs diff\n  Commit:  zig_vcs commit -m \"<msg>\" [paths...]\n  Discard: zig_vcs restore <path>{s}\n", .{ pal.dim, pal.reset });
 
         const head_items = head_tree.entries.items;
         const work_items = work_tree.entries.items;
@@ -2267,13 +2524,13 @@ fn printStatus(
 
             switch (ord) {
                 .lt => {
-                    try writer.print("    {s}deleted:    {s}{s}\n", .{ c_red, head_items[ih].path, c_reset });
+                    try writer.print("    {s}deleted:    {s}{s}\n", .{ pal.red, head_items[ih].path, pal.reset });
                     ih += 1;
                 },
                 .gt => {
                     const we = work_items[iw];
                     if (!we.sum.isConflicted()) {
-                        try writer.print("    {s}added:      {s}{s}{s}\n", .{ c_green, we.path, formatModeSuffix(we.mode), c_reset });
+                        try writer.print("    {s}added:      {s}{s}{s}\n", .{ pal.green, we.path, formatModeSuffix(we.mode), pal.reset });
                     }
                     iw += 1;
                 },
@@ -2282,9 +2539,9 @@ fn printStatus(
                     const we = work_items[iw];
                     if (!we.sum.isConflicted() and (he.mode != we.mode or !he.sum.eql(we.sum))) {
                         if (he.mode != we.mode) {
-                            try writer.print("    {s}modified:   {s}{s}{s}\n", .{ c_yellow, we.path, formatModeSuffix(we.mode), c_reset });
+                            try writer.print("    {s}modified:   {s}{s}{s}\n", .{ pal.yellow, we.path, formatModeSuffix(we.mode), pal.reset });
                         } else {
-                            try writer.print("    {s}modified:   {s}{s}\n", .{ c_yellow, we.path, c_reset });
+                            try writer.print("    {s}modified:   {s}{s}\n", .{ pal.yellow, we.path, pal.reset });
                         }
                     }
                     ih += 1;
@@ -2295,57 +2552,97 @@ fn printStatus(
     }
 
     if (counts.totalChanged() == 0) {
-        try writer.print("\n{s}Working tree clean{s} ({d} tracked file(s) match HEAD c{d}).\n", .{
-            c_green,
-            c_reset,
+        try writer.print("\n{s}Working tree clean{s} {s}({d} tracked file(s) match HEAD c{d}).{s}\n", .{
+            pal.bold_green,
+            pal.reset,
+            pal.dim,
             work_tree.entries.items.len,
             head_commit.id,
+            pal.reset,
         });
     } else {
-        try writer.print("\nSummary: {d} changed (", .{counts.totalChanged()});
+        try writer.print("\n{s}Summary:{s} {d} changed (", .{ pal.bold, pal.reset, counts.totalChanged() });
         var first = true;
-        inline for (.{ "added", "modified", "deleted", "conflicted" }) |label| {
-            const count = @field(counts, label);
+        const SummaryPart = struct { field: []const u8, color: []const u8 };
+        for ([_]SummaryPart{
+            .{ .field = "added", .color = pal.green },
+            .{ .field = "modified", .color = pal.yellow },
+            .{ .field = "deleted", .color = pal.red },
+            .{ .field = "conflicted", .color = pal.bold_red },
+        }) |part| {
+            const count = if (std.mem.eql(u8, part.field, "added"))
+                counts.added
+            else if (std.mem.eql(u8, part.field, "modified"))
+                counts.modified
+            else if (std.mem.eql(u8, part.field, "deleted"))
+                counts.deleted
+            else
+                counts.conflicted;
             if (count > 0) {
                 if (!first) try writer.writeAll(", ");
-                try writer.print("{d} {s}", .{ count, label });
+                try writer.print("{s}{d} {s}{s}", .{ part.color, count, part.field, pal.reset });
                 first = false;
             }
         }
         try writer.writeAll(")\n");
-        if (verbose_mode) try writer.print("Unchanged: {d} tracked files\n", .{counts.unchanged});
+        if (verbose_mode) try writer.print("{s}Unchanged: {d} tracked files{s}\n", .{ pal.dim, counts.unchanged, pal.reset });
     }
 
     // 4. Shelved Branch Drafts (Pillar 1)
     if (db.drafts.items.len > 0) {
-        try writer.writeAll("\nShelved Branch Drafts:\n");
+        try writer.print("\n{s}Shelved Branch Drafts:{s}\n", .{ pal.bold_magenta, pal.reset });
         for (db.drafts.items) |d| {
             const d_br = db.branches.items[d.branch_id];
             const d_head_tree = (try db.getTree(db.commits.items[d_br.head_commit].root_tree_id)).*;
             const d_work_tree = (try db.getTree(d.tree_id)).*;
             const d_counts = computeTreeDiffCounts(d_head_tree, d_work_tree);
             try writer.print(
-                "    branch '{s}' (wt{d}): {d} uncommitted file change(s) shelved (base c{d})\n",
-                .{ d_br.name, d.worktree_id, d_counts.totalChanged(), d_br.head_commit },
+                "    branch '{s}{s}{s}' ({s}wt{d}{s}): {s}{d} uncommitted file change(s){s} shelved (base {s}c{d}{s})\n",
+                .{
+                    pal.bold_cyan,
+                    d_br.name,
+                    pal.reset,
+                    pal.cyan,
+                    d.worktree_id,
+                    pal.reset,
+                    pal.yellow,
+                    d_counts.totalChanged(),
+                    pal.reset,
+                    pal.yellow,
+                    d_br.head_commit,
+                    pal.reset,
+                },
             );
         }
-        try writer.writeAll("  Resume:  zig_vcs switch <branch>\n  Inspect: zig_vcs draft show <branch>\n  Apply:   zig_vcs draft apply <branch>\n");
+        try writer.print("{s}  Resume:  zig_vcs switch <branch>\n  Inspect: zig_vcs draft show <branch>\n  Apply:   zig_vcs draft apply <branch>{s}\n", .{ pal.dim, pal.reset });
     }
 
     // 5. Other Linked Worktrees
     if (db.worktrees.items.len > 1) {
-        try writer.writeAll("\nLinked Worktrees:\n");
+        try writer.print("\n{s}Linked Worktrees:{s}\n", .{ pal.bold, pal.reset });
         for (db.worktrees.items) |other_wt| {
             const obr = db.branches.items[other_wt.branch_id];
             const active_marker = if (other_wt.id == active_wt_id) "*" else " ";
+            const marker_color = if (other_wt.id == active_wt_id) pal.bold_green else "";
             const state_str = if (!other_wt.is_open) "closed" else if (other_wt.is_dirty) "dirty" else "clean";
-            try writer.print("  {s} wt{d} ({s}): branch '{s}' @ c{d} [{s}] -> {s}\n", .{
+            const state_color = if (!other_wt.is_open) pal.dim else if (other_wt.is_dirty) pal.yellow else pal.green;
+            try writer.print("  {s}{s}{s} {s}wt{d}{s} ({s}): branch '{s}{s}{s}' @ {s}c{d}{s} [{s}{s}{s}] -> {s}\n", .{
+                marker_color,
                 active_marker,
+                if (other_wt.id == active_wt_id) pal.reset else "",
+                pal.cyan,
                 other_wt.id,
+                pal.reset,
                 other_wt.name,
+                pal.bold_cyan,
                 obr.name,
+                pal.reset,
+                pal.yellow,
                 obr.head_commit,
+                pal.reset,
+                state_color,
                 state_str,
+                pal.reset,
                 other_wt.fs_path,
             });
         }
@@ -2355,30 +2652,38 @@ fn printStatus(
     if (verbose_mode and db.oplog.items.len > 0) {
         const last_idx = db.oplog.items.len - 1;
         const last_op = db.oplog.items[last_idx];
-        try writer.print("\nLast operation: [{d}] {s} (run \"zig_vcs undo\" to revert)\n", .{
+        try writer.print("\nLast operation: {s}[{d}]{s} {s} {s}(run \"zig_vcs undo\" to revert){s}\n", .{
+            pal.yellow,
             last_idx,
+            pal.reset,
             last_op.command_desc,
+            pal.dim,
+            pal.reset,
         });
     }
 
     // 7. Optional Verbose Storage & Scan Diagnostics (`status -v` / `--verbose`)
     if (verbose_mode) {
         try writer.print(
-            "\n=== Single-File Repository Diagnostics (commits={d}, trees={d}, blobs={d}, oplog={d}) ===\n",
+            "\n{s}=== Single-File Repository Diagnostics (commits={d}, trees={d}, blobs={d}, oplog={d}) ==={s}\n",
             .{
+                pal.bold_cyan,
                 db.commits.items.len,
                 db.trees.items.len,
                 db.blobs.items.len,
                 db.oplog.items.len,
+                pal.reset,
             },
         );
         try writer.print(
-            "  Scan Stats: stat_cache_hits={d}, files_hashed={d}, files_deleted={d}, conflicts_resolved={d}\n",
+            "{s}  Scan Stats: stat_cache_hits={d}, files_hashed={d}, files_deleted={d}, conflicts_resolved={d}{s}\n",
             .{
+                pal.dim,
                 stats.stat_cache_hits,
                 stats.files_hashed,
                 stats.files_deleted,
                 stats.conflicts_resolved,
+                pal.reset,
             },
         );
     }
@@ -2389,24 +2694,28 @@ fn printRootOverview(
     io: Io,
     workspace_dir: []const u8,
     unknown_cmd: ?[]const u8,
+    color_opt: ?bool,
+    is_tty: bool,
     writer: *Io.Writer,
 ) !void {
+    var pal = Palette.init(resolveUseColorRaw(color_opt, null, is_tty));
+
     if (unknown_cmd) |uk| {
         if (!std.mem.eql(u8, uk, "help") and !std.mem.eql(u8, uk, "--help") and !std.mem.eql(u8, uk, "-h")) {
             if (suggestClosestCommand(uk)) |suggestion| {
-                try writer.print("Unknown command '{s}'. Did you mean '{s}'?\n\n", .{ uk, suggestion });
+                try writer.print("{s}Unknown command '{s}'. Did you mean '{s}'?{s}\n\n", .{ pal.bold_red, uk, suggestion, pal.reset });
             } else {
-                try writer.print("Unknown command '{s}'.\n\n", .{uk});
+                try writer.print("{s}Unknown command '{s}'.{s}\n\n", .{ pal.bold_red, uk, pal.reset });
             }
         }
     }
 
-    try writer.writeAll(
-        \\zig_vcs — Formally Verified, Single-File, Multi-Worktree Version Control System
-        \\
-    );
+    var workspace_banner_buf: Io.Writer.Allocating = .init(gpa);
+    defer workspace_banner_buf.deinit();
+    const bw = &workspace_banner_buf.writer;
+    var has_workspace_banner = false;
 
-    // If invoked inside an initialized workspace, show a live 3-line summary banner
+    // If invoked inside an initialized workspace, show a live summary banner (refining color.ui from DB)
     if (materializer.resolveWorkspaceContext(gpa, io, workspace_dir)) |ctx_val| {
         var ctx = ctx_val;
         defer ctx.deinit(gpa);
@@ -2419,64 +2728,81 @@ fn printRootOverview(
             const ov_lock = repo_lock.acquireShared(gpa, io, ctx.db_path) catch null;
             defer if (ov_lock) |lf| lf.close(io);
             if (repo_db.RepoDb.loadFromFileLazy(gpa, io, ctx.db_path)) |db_val| {
-            var db = db_val;
-            defer db.deinit();
-            _ = materializer.syncWorktreeFromDisk(gpa, io, &db, ctx.wt_id, ctx.worktree_dir) catch {};
-            const wt = db.worktrees.items[ctx.wt_id];
-            const br = db.branches.items[wt.branch_id];
-            const head_c = db.commits.items[br.head_commit];
-            const head_tree = (try db.getTree(head_c.root_tree_id)).*;
-            const work_tree = (try db.getTree(wt.working_tree_id)).*;
-            const counts = computeTreeDiffCounts(head_tree, work_tree);
-            try writer.print(
-                \\
-                \\Active Workspace:
-                \\  Repository : {s} ({d} commits, {d} branches, {d} worktrees)
-                \\  Branch     : {s} @ c{d} "{s}" (worktree '{s}')
-                \\
-            , .{
-                ctx.db_path,
-                db.commits.items.len,
-                db.branches.items.len,
-                db.worktrees.items.len,
-                br.name,
-                head_c.id,
-                head_c.message,
-                wt.name,
-            });
-            if (counts.totalChanged() == 0) {
-                try writer.print("  Status     : Clean ({d} tracked files, {d} shelved drafts)\n", .{
-                    work_tree.entries.items.len,
-                    db.drafts.items.len,
-                });
-            } else {
-                try writer.print(
-                    "  Status     : {d} uncommitted change(s) ({d} added, {d} modified, {d} deleted, {d} conflicted), {d} shelved draft(s)\n",
+                var db = db_val;
+                defer db.deinit();
+                pal = Palette.init(resolveUseColor(&db, color_opt, is_tty));
+                _ = materializer.syncWorktreeFromDisk(gpa, io, &db, ctx.wt_id, ctx.worktree_dir) catch {};
+                const wt = db.worktrees.items[ctx.wt_id];
+                const br = db.branches.items[wt.branch_id];
+                const head_c = db.commits.items[br.head_commit];
+                const head_tree = (try db.getTree(head_c.root_tree_id)).*;
+                const work_tree = (try db.getTree(wt.working_tree_id)).*;
+                const counts = computeTreeDiffCounts(head_tree, work_tree);
+                try bw.print(
+                    "\n{s}Active Workspace:{s}\n  Repository : {s} {s}({d} commits, {d} branches, {d} worktrees){s}\n  Branch     : {s}{s}{s} @ {s}c{d}{s} \"{s}\" (worktree '{s}{s}{s}')\n",
                     .{
-                        counts.totalChanged(),
-                        counts.added,
-                        counts.modified,
-                        counts.deleted,
-                        counts.conflicted,
-                        db.drafts.items.len,
+                        pal.bold,
+                        pal.reset,
+                        ctx.db_path,
+                        pal.dim,
+                        db.commits.items.len,
+                        db.branches.items.len,
+                        db.worktrees.items.len,
+                        pal.reset,
+                        pal.bold_cyan,
+                        br.name,
+                        pal.reset,
+                        pal.bold_yellow,
+                        head_c.id,
+                        pal.reset,
+                        head_c.message,
+                        pal.cyan,
+                        wt.name,
+                        pal.reset,
                     },
                 );
-            }
-            } else |_| {
-                try writer.writeAll(
-                    \\
-                    \\Workspace: Not inside an initialized repository (run 'zig_vcs init' or 'zig_vcs clone <src> <dst>').
-                    \\
-                );
-            }
-        } else {
-            try writer.writeAll(
-                \\
-                \\Workspace: Not inside an initialized repository (run 'zig_vcs init' or 'zig_vcs clone <src> <dst>').
-                \\
-            );
+                if (counts.totalChanged() == 0) {
+                    try bw.print("  Status     : {s}Clean{s} ({d} tracked files, {d} shelved drafts)\n", .{
+                        pal.bold_green,
+                        pal.reset,
+                        work_tree.entries.items.len,
+                        db.drafts.items.len,
+                    });
+                } else {
+                    try bw.print(
+                        "  Status     : {s}{d} uncommitted change(s){s} ({s}{d} added{s}, {s}{d} modified{s}, {s}{d} deleted{s}, {s}{d} conflicted{s}), {d} shelved draft(s)\n",
+                        .{
+                            pal.bold_yellow,
+                            counts.totalChanged(),
+                            pal.reset,
+                            pal.green,
+                            counts.added,
+                            pal.reset,
+                            pal.yellow,
+                            counts.modified,
+                            pal.reset,
+                            pal.red,
+                            counts.deleted,
+                            pal.reset,
+                            pal.bold_red,
+                            counts.conflicted,
+                            pal.reset,
+                            db.drafts.items.len,
+                        },
+                    );
+                }
+                has_workspace_banner = true;
+            } else |_| {}
         }
-    } else |_| {
+    } else |_| {}
+
+    try writer.print(
+        "{s}zig_vcs{s} — Formally Verified, Single-File, Multi-Worktree Version Control System\n",
+        .{ pal.bold_cyan, pal.reset },
+    );
+    if (has_workspace_banner) {
+        try writer.writeAll(workspace_banner_buf.written());
+    } else {
         try writer.writeAll(
             \\
             \\Workspace: Not inside an initialized repository (run 'zig_vcs init' or 'zig_vcs clone <src> <dst>').
@@ -2484,12 +2810,11 @@ fn printRootOverview(
         );
     }
 
+    try writer.print(
+        "\n{s}Usage:{s} zig_vcs <command> [args...]\n\n{s}Everyday Commands:{s}\n  {s}Start & Sync:{s}\n",
+        .{ pal.bold, pal.reset, pal.bold, pal.reset, pal.cyan, pal.reset },
+    );
     try writer.writeAll(
-        \\
-        \\Usage: zig_vcs <command> [args...]
-        \\
-        \\Everyday Commands:
-        \\  Start & Sync:
         \\    init                             Initialize single-file repository (.vcs/db.vcs)
         \\    clone <src_repo|zigvcs://> [dst] Clone local, Git, or zigvcs:// peer repo into <dst>
         \\    pull [remote|peer] [branch]      Fetch & merge from local, Git, or zigvcs:// peer
@@ -2498,23 +2823,31 @@ fn printRootOverview(
         \\    server <up|pair|repo|...>        Bootstrap a VPS server, pair owner & host repos
         \\    peer <command>                   Manage keys, grants, hosting & single-repo peers
         \\
-        \\  Working Tree (Auto-Tracked — No 'git add' Staging Area):
+    );
+    try writer.print("  {s}Working Tree (Auto-Tracked — No 'git add' Staging Area):{s}\n", .{ pal.cyan, pal.reset });
+    try writer.writeAll(
         \\    status [-s|--short] [--json]     Show working tree changes vs HEAD, conflicts & drafts
         \\    diff [--stat] [rev|A..B] [path]  Show unified diff (@@ -l,c +l,c @@) or diffstat
         \\    commit -m "<msg>" [paths...]     Commit working tree changes (or launch $EDITOR on TTY)
         \\    restore <path> [rev]             Restore file or directory prefix from HEAD or <rev>
         \\
-        \\  Branches & Merging:
+    );
+    try writer.print("  {s}Branches & Merging:{s}\n", .{ pal.cyan, pal.reset });
+    try writer.writeAll(
         \\    switch <branch>                  Switch branch (dirty state is auto-shelved & restored)
         \\    branch [-a] [list|-m|-d|<name>]  List local (or -a tracking) branches, rename, or delete
         \\    merge <b1> [b2 ...]              Merge branches or <peer>/<branch> via B + C - A algebra
         \\
-        \\  History & Instant Undo:
+    );
+    try writer.print("  {s}History & Instant Undo:{s}\n", .{ pal.cyan, pal.reset });
+    try writer.writeAll(
         \\    log [-n N] [--stat] [--oneline]  Inspect commit history DAG
         \\    undo                             Revert last operation via the repository oplog
         \\    config [list [--all]|get|set]    Get/set config (color.ui, user.name, user.email)
         \\
-        \\Further Help:
+    );
+    try writer.print("{s}Further Help:{s}\n", .{ pal.bold, pal.reset });
+    try writer.writeAll(
         \\  zig_vcs help advanced              Show advanced history rewriting, worktrees, drafts & plumbing
         \\  zig_vcs help --all                 Show all everyday and advanced commands on one page
         \\  zig_vcs help <command>             Show detailed flags, examples & guarantees for a command
@@ -2576,6 +2909,8 @@ fn printCommandHelp(
     io: Io,
     workspace_dir: []const u8,
     topic: []const u8,
+    color_opt: ?bool,
+    is_tty: bool,
     writer: *Io.Writer,
 ) !void {
     if (std.mem.eql(u8, topic, "peer")) {
@@ -2812,26 +3147,28 @@ fn printCommandHelp(
         );
     } else if (std.mem.eql(u8, topic, "clone")) {
         try writer.writeAll(
-            \\Usage: zig_vcs clone <src_repo> [dst_dir]
+            \\Usage: zig_vcs clone <src_repo|server/repo|zigvcs://> [dst_dir]
             \\
-            \\Clones a .vcs repository or native .git repository into <dst_dir> and configures 'origin'.
+            \\Clones a paired-server repository (<server>/<repo>), zigvcs:// peer link, local .vcs repository,
+            \\or native .git repository into <dst_dir> and configures 'origin'.
             \\
         );
     } else if (std.mem.eql(u8, topic, "remote")) {
         try writer.writeAll(
-            \\Usage: zig_vcs remote [list | -v | add <name> <url> | set-url <name> <url> | rm <name>]
+            \\Usage: zig_vcs remote [list | -v | add <name> <url|server/repo> | set-url <name> <url> | rm <name>]
             \\
-            \\Lists, adds, updates, or removes named remote repositories.
+            \\Lists, adds, updates, or removes named remotes and P2P peer connections.
             \\
         );
     } else if (std.mem.eql(u8, topic, "fetch") or std.mem.eql(u8, topic, "pull") or std.mem.eql(u8, topic, "push")) {
         try writer.writeAll(
             \\Usage:
-            \\  zig_vcs fetch [remote] [branch]
-            \\  zig_vcs pull  [remote] [branch]
-            \\  zig_vcs push  [remote] [branch] [--force|-f]
+            \\  zig_vcs fetch [remote|peer] [branch]
+            \\  zig_vcs pull  [remote|peer] [branch]
+            \\  zig_vcs push  [remote|server|server/repo] [branch] [--repo <name>] [--force|-f]
             \\
-            \\Synchronizes commits, trees, and blobs with a .vcs or native .git remote repository.
+            \\Synchronizes commits, trees, and blobs with a paired server (<server> or <server>/<repo>),
+            \\saved P2P peer, local .vcs repository, or native .git remote.
             \\
         );
     } else if (std.mem.eql(u8, topic, "archive")) {
@@ -2863,23 +3200,80 @@ fn printCommandHelp(
             \\
         );
     } else {
-        try printRootOverview(gpa, io, workspace_dir, topic, writer);
+        try printRootOverview(gpa, io, workspace_dir, topic, color_opt, is_tty, writer);
     }
 }
 
-pub fn parseColorFlag(arg: []const u8) ?bool {
-    if (std.mem.eql(u8, arg, "--color") or std.mem.eql(u8, arg, "--color=always") or std.mem.eql(u8, arg, "--color=true")) {
-        return true;
+pub const Palette = struct {
+    bold: []const u8 = "",
+    dim: []const u8 = "",
+    red: []const u8 = "",
+    bold_red: []const u8 = "",
+    green: []const u8 = "",
+    bold_green: []const u8 = "",
+    yellow: []const u8 = "",
+    bold_yellow: []const u8 = "",
+    magenta: []const u8 = "",
+    bold_magenta: []const u8 = "",
+    cyan: []const u8 = "",
+    bold_cyan: []const u8 = "",
+    reset: []const u8 = "",
+
+    pub fn init(enabled: bool) Palette {
+        if (!enabled) return .{};
+        return .{
+            .bold = "\x1b[1m",
+            .dim = "\x1b[2m",
+            .red = "\x1b[31m",
+            .bold_red = "\x1b[1;31m",
+            .green = "\x1b[32m",
+            .bold_green = "\x1b[1;32m",
+            .yellow = "\x1b[33m",
+            .bold_yellow = "\x1b[1;33m",
+            .magenta = "\x1b[35m",
+            .bold_magenta = "\x1b[1;35m",
+            .cyan = "\x1b[36m",
+            .bold_cyan = "\x1b[1;36m",
+            .reset = "\x1b[0m",
+        };
     }
-    if (std.mem.eql(u8, arg, "--no-color") or std.mem.eql(u8, arg, "--color=never") or std.mem.eql(u8, arg, "--color=false")) {
-        return false;
+};
+
+pub const ColorChoice = enum { always, never, auto };
+
+pub fn parseColorChoice(arg: []const u8) ?ColorChoice {
+    if (std.mem.eql(u8, arg, "--color") or
+        std.mem.eql(u8, arg, "--color=always") or
+        std.mem.eql(u8, arg, "--color=true") or
+        std.mem.eql(u8, arg, "--color=1"))
+    {
+        return .always;
+    }
+    if (std.mem.eql(u8, arg, "--no-color") or
+        std.mem.eql(u8, arg, "--color=never") or
+        std.mem.eql(u8, arg, "--color=false") or
+        std.mem.eql(u8, arg, "--color=0"))
+    {
+        return .never;
+    }
+    if (std.mem.eql(u8, arg, "--color=auto")) {
+        return .auto;
     }
     return null;
 }
 
-pub fn resolveUseColor(db: *const repo_db.RepoDb, cli_flag: ?bool, is_tty: bool) bool {
+pub fn parseColorFlag(arg: []const u8) ?bool {
+    const choice = parseColorChoice(arg) orelse return null;
+    return switch (choice) {
+        .always => true,
+        .never => false,
+        .auto => null,
+    };
+}
+
+pub fn resolveUseColorRaw(cli_flag: ?bool, cfg_color_ui: ?[]const u8, is_tty: bool) bool {
     if (cli_flag) |val| return val;
-    if (db.getConfig("color.ui")) |cfg_val| {
+    if (cfg_color_ui) |cfg_val| {
         if (std.mem.eql(u8, cfg_val, "always") or std.mem.eql(u8, cfg_val, "true") or std.mem.eql(u8, cfg_val, "1")) {
             return true;
         }
@@ -2890,10 +3284,23 @@ pub fn resolveUseColor(db: *const repo_db.RepoDb, cli_flag: ?bool, is_tty: bool)
     if (std.c.getenv("NO_COLOR")) |nc| {
         if (std.mem.span(nc).len > 0) return false;
     }
+    inline for (.{ "CLICOLOR_FORCE", "FORCE_COLOR" }) |force_var| {
+        if (std.c.getenv(force_var)) |fv| {
+            const val = std.mem.span(fv);
+            if (val.len > 0 and !std.mem.eql(u8, val, "0") and !std.mem.eql(u8, val, "false")) return true;
+        }
+    }
     if (std.c.getenv("TERM")) |term| {
         if (std.mem.eql(u8, std.mem.span(term), "dumb")) return false;
     }
+    if (std.c.getenv("CLICOLOR")) |cl| {
+        if (std.mem.eql(u8, std.mem.span(cl), "0")) return false;
+    }
     return is_tty;
+}
+
+pub fn resolveUseColor(db: *const repo_db.RepoDb, cli_flag: ?bool, is_tty: bool) bool {
+    return resolveUseColorRaw(cli_flag, db.getConfig("color.ui"), is_tty);
 }
 
 fn readCommitMessageFromEditor(gpa: Allocator, io: Io, vcs_dir: []const u8) ![]u8 {
@@ -2938,6 +3345,124 @@ fn readCommitMessageFromEditor(gpa: Allocator, io: Io, vcs_dir: []const u8) ![]u
     return out;
 }
 
+fn writeColorizedShortStatus(short_txt: []const u8, writer: *Io.Writer) !void {
+    var line_iter = std.mem.splitScalar(u8, short_txt, '\n');
+    var first = true;
+    while (line_iter.next()) |line| {
+        if (!first) try writer.writeByte('\n');
+        first = false;
+        if (line.len == 0) continue;
+        if (std.mem.startsWith(u8, line, "A  ")) {
+            try writer.print("\x1b[1;32mA\x1b[0m  {s}", .{line[3..]});
+        } else if (std.mem.startsWith(u8, line, "M  ")) {
+            try writer.print("\x1b[1;33mM\x1b[0m  {s}", .{line[3..]});
+        } else if (std.mem.startsWith(u8, line, "D  ")) {
+            try writer.print("\x1b[1;31mD\x1b[0m  {s}", .{line[3..]});
+        } else if (std.mem.startsWith(u8, line, "U  ")) {
+            try writer.print("\x1b[1;31m{s}\x1b[0m", .{line});
+        } else {
+            try writer.writeAll(line);
+        }
+    }
+}
+
+fn writeColorizedDiffStatLine(line: []const u8, writer: *Io.Writer) !bool {
+    const bar_idx = std.mem.indexOf(u8, line, " | ") orelse return false;
+    const after_bar = bar_idx + 3;
+    var graph_start = line.len;
+    for (after_bar..line.len) |idx| {
+        if (line[idx] == '+' or line[idx] == '-') {
+            graph_start = idx;
+            break;
+        }
+    }
+    if (graph_start == line.len) return false;
+    try writer.writeAll(line[0..graph_start]);
+    var i = graph_start;
+    while (i < line.len) {
+        const ch = line[i];
+        if (ch == '+' or ch == '-') {
+            const start = i;
+            i += 1;
+            while (i < line.len and (line[i] == ch or std.ascii.isDigit(line[i]))) : (i += 1) {}
+            const code = if (ch == '+') "\x1b[32m" else "\x1b[31m";
+            try writer.print("{s}{s}\x1b[0m", .{ code, line[start..i] });
+        } else {
+            try writer.writeByte(ch);
+            i += 1;
+        }
+    }
+    return true;
+}
+
+fn writeColorizedDiffStatSummaryLine(line: []const u8, writer: *Io.Writer) !bool {
+    if (std.mem.indexOf(u8, line, " file(s) changed, ") == null) return false;
+    var parts = std.mem.splitSequence(u8, line, ", ");
+    var idx: usize = 0;
+    while (parts.next()) |part| : (idx += 1) {
+        if (idx > 0) try writer.writeAll(", ");
+        if (idx > 0 and std.mem.indexOf(u8, part, "insertion") != null) {
+            try writer.print("\x1b[32m{s}\x1b[0m", .{part});
+        } else if (idx > 0 and std.mem.indexOf(u8, part, "deletion") != null) {
+            try writer.print("\x1b[31m{s}\x1b[0m", .{part});
+        } else {
+            try writer.writeAll(part);
+        }
+    }
+    return true;
+}
+
+fn writeColorizedDiffStat(stat_text: []const u8, writer: *Io.Writer) !void {
+    var line_iter = std.mem.splitScalar(u8, stat_text, '\n');
+    var first = true;
+    while (line_iter.next()) |line| {
+        if (!first) try writer.writeByte('\n');
+        first = false;
+        if (line.len == 0) continue;
+        if (try writeColorizedDiffStatLine(line, writer)) continue;
+        if (try writeColorizedDiffStatSummaryLine(line, writer)) continue;
+        try writer.writeAll(line);
+    }
+}
+
+fn writeColorizedCommitPrefixLines(text: []const u8, writer: *Io.Writer) !void {
+    var line_iter = std.mem.splitScalar(u8, text, '\n');
+    var first = true;
+    while (line_iter.next()) |line| {
+        if (!first) try writer.writeByte('\n');
+        first = false;
+        if (line.len == 0) continue;
+        if (std.mem.startsWith(u8, line, "=== ")) {
+            try writer.print("\x1b[1;31m{s}\x1b[0m", .{line});
+        } else if (std.mem.startsWith(u8, line, "--- ")) {
+            try writer.print("\x1b[1;33m{s}\x1b[0m", .{line});
+        } else if (line[0] == 'c' and line.len > 1 and std.ascii.isDigit(line[1])) {
+            var end: usize = 1;
+            while (end < line.len and std.ascii.isDigit(line[end])) : (end += 1) {}
+            try writer.print("\x1b[33m{s}\x1b[0m{s}", .{ line[0..end], line[end..] });
+        } else {
+            try writer.writeAll(line);
+        }
+    }
+}
+
+fn writeColorizedDraftList(text: []const u8, writer: *Io.Writer) !void {
+    var line_iter = std.mem.splitScalar(u8, text, '\n');
+    var first = true;
+    while (line_iter.next()) |line| {
+        if (!first) try writer.writeByte('\n');
+        first = false;
+        if (line.len == 0) continue;
+        if (std.mem.startsWith(u8, line, "wt")) {
+            if (std.mem.indexOfScalar(u8, line, ' ')) |sp| {
+                try writer.print("\x1b[36m{s}\x1b[0m{s}", .{ line[0..sp], line[sp..] });
+                continue;
+            }
+        }
+        try writer.writeAll(line);
+    }
+}
+
 fn writeColorizedUnifiedDiff(diff_text: []const u8, writer: *Io.Writer) !void {
     var line_iter = std.mem.splitScalar(u8, diff_text, '\n');
     var first = true;
@@ -2945,7 +3470,11 @@ fn writeColorizedUnifiedDiff(diff_text: []const u8, writer: *Io.Writer) !void {
         if (!first) try writer.writeByte('\n');
         first = false;
         if (line.len == 0) continue;
-        if (std.mem.startsWith(u8, line, "--- ") or std.mem.startsWith(u8, line, "+++ ") or std.mem.startsWith(u8, line, "commit ")) {
+        if (std.mem.startsWith(u8, line, "commit ")) {
+            try writer.print("\x1b[1;33m{s}\x1b[0m", .{line});
+        } else if (std.mem.startsWith(u8, line, "Author:") or std.mem.startsWith(u8, line, "Date:")) {
+            try writer.print("\x1b[2m{s}\x1b[0m", .{line});
+        } else if (std.mem.startsWith(u8, line, "--- ") or std.mem.startsWith(u8, line, "+++ ") or std.mem.startsWith(u8, line, "diff ")) {
             try writer.print("\x1b[1m{s}\x1b[0m", .{line});
         } else if (std.mem.startsWith(u8, line, "@@")) {
             try writer.print("\x1b[36m{s}\x1b[0m", .{line});
@@ -2959,6 +3488,42 @@ fn writeColorizedUnifiedDiff(diff_text: []const u8, writer: *Io.Writer) !void {
     }
 }
 
+fn writeColorizedCommitHeaderDecorations(line: []const u8, prefix_start: usize, prefix_end: usize, writer: *Io.Writer) !void {
+    if (prefix_start == 2) {
+        try writer.writeAll("\x1b[1;32m*\x1b[0m ");
+    }
+    try writer.print("\x1b[1;33m{s}\x1b[0m", .{line[prefix_start..prefix_end]});
+    var rest = line[prefix_end..];
+    if (std.mem.startsWith(u8, rest, " (")) {
+        if (std.mem.indexOfScalar(u8, rest, ')')) |close_idx| {
+            try writer.writeAll(" \x1b[1;36m(\x1b[0m");
+            var dec_it = std.mem.splitSequence(u8, rest[2..close_idx], ", ");
+            var first_item = true;
+            while (dec_it.next()) |item| {
+                if (!first_item) try writer.writeAll("\x1b[1;36m, \x1b[0m");
+                first_item = false;
+                const item_c = if (std.mem.startsWith(u8, item, "tag: ")) "\x1b[1;33m" else "\x1b[1;36m";
+                try writer.print("{s}{s}\x1b[0m", .{ item_c, item });
+            }
+            try writer.writeAll("\x1b[1;36m)\x1b[0m");
+            rest = rest[close_idx + 1 ..];
+        }
+    }
+    while (std.mem.startsWith(u8, rest, " [")) {
+        const close_br = std.mem.indexOfScalar(u8, rest, ']') orelse break;
+        const badge = rest[1 .. close_br + 1];
+        const badge_c = if (std.mem.eql(u8, badge, "[CONFLICTED]"))
+            "\x1b[1;31m"
+        else if (std.mem.startsWith(u8, badge, "[merge:"))
+            "\x1b[35m"
+        else
+            "\x1b[2m";
+        try writer.print(" {s}{s}\x1b[0m", .{ badge_c, badge });
+        rest = rest[close_br + 1 ..];
+    }
+    if (rest.len > 0) try writer.writeAll(rest);
+}
+
 fn writeColorizedCommitLog(log_text: []const u8, writer: *Io.Writer) !void {
     var line_iter = std.mem.splitScalar(u8, log_text, '\n');
     var first = true;
@@ -2966,14 +3531,29 @@ fn writeColorizedCommitLog(log_text: []const u8, writer: *Io.Writer) !void {
         if (!first) try writer.writeByte('\n');
         first = false;
         if (line.len == 0) continue;
-        if (std.mem.startsWith(u8, line, "commit ")) {
-            try writer.print("\x1b[1;33m{s}\x1b[0m", .{line});
+        if (std.mem.startsWith(u8, line, "* commit ")) {
+            var end: usize = "* commit ".len;
+            while (end < line.len and line[end] != ' ') : (end += 1) {}
+            try writeColorizedCommitHeaderDecorations(line, 2, end, writer);
+        } else if (std.mem.startsWith(u8, line, "commit ")) {
+            var end: usize = "commit ".len;
+            while (end < line.len and line[end] != ' ') : (end += 1) {}
+            try writeColorizedCommitHeaderDecorations(line, 0, end, writer);
         } else if (line[0] == 'c' and line.len > 1 and std.ascii.isDigit(line[1])) {
-            if (std.mem.indexOfScalar(u8, line, ' ')) |sp| {
-                try writer.print("\x1b[1;33m{s}\x1b[0m{s}", .{ line[0..sp], line[sp..] });
-            } else {
-                try writer.writeAll(line);
-            }
+            const sp = std.mem.indexOfScalar(u8, line, ' ') orelse line.len;
+            try writeColorizedCommitHeaderDecorations(line, 0, sp, writer);
+        } else if (std.mem.startsWith(u8, line, "| Author:") or std.mem.startsWith(u8, line, "| Date:")) {
+            try writer.print("\x1b[36m|\x1b[0m \x1b[2m{s}\x1b[0m", .{line[2..]});
+        } else if (std.mem.startsWith(u8, line, "| ")) {
+            try writer.print("\x1b[36m|\x1b[0m {s}", .{line[2..]});
+        } else if (std.mem.eql(u8, line, "|")) {
+            try writer.writeAll("\x1b[36m|\x1b[0m");
+        } else if (std.mem.startsWith(u8, line, "Author:") or std.mem.startsWith(u8, line, "Date:")) {
+            try writer.print("\x1b[2m{s}\x1b[0m", .{line});
+        } else if (try writeColorizedDiffStatLine(line, writer)) {
+            continue;
+        } else if (try writeColorizedDiffStatSummaryLine(line, writer)) {
+            continue;
         } else {
             try writer.writeAll(line);
         }
@@ -2986,14 +3566,17 @@ fn printBranchList(
     wt_id: repo_db.WorktreeId,
     show_all: bool,
     show_internal: bool,
+    use_color: bool,
     writer: *Io.Writer,
 ) !void {
+    const pal = Palette.init(use_color);
     const cur_br = db.worktrees.items[wt_id].branch_id;
     const LinkMod = @import("collab/link.zig").Link;
     for (db.branches.items) |br| {
         const is_internal = repo_db.RepoDb.isInternalTrackingBranchName(br.name);
         if (is_internal and br.id != cur_br and !show_all and !show_internal) continue;
-        const mark = if (br.id == cur_br) "* " else "  ";
+        const is_cur = (br.id == cur_br);
+        const mark = if (is_cur) "* " else "  ";
         if (is_internal and !show_internal) {
             if (std.mem.startsWith(u8, br.name, "peers/")) {
                 const rest = br.name["peers/".len..];
@@ -3013,24 +3596,28 @@ fn printBranchList(
                             break;
                         }
                     }
+                    const name_c = if (is_cur) pal.bold_green else pal.cyan;
                     if (matched_peer) |peer_name| {
-                        try writer.print("{s}{s}/{s}\tc{d}\n", .{ mark, peer_name, rem_br, br.head_commit });
+                        try writer.print("{s}{s}{s}/{s}{s}\t{s}c{d}{s}\n", .{ name_c, mark, peer_name, rem_br, pal.reset, pal.yellow, br.head_commit, pal.reset });
                     } else if (proj_hex.len >= 12) {
-                        try writer.print("{s}peers/{s}../{s}\tc{d}\n", .{ mark, proj_hex[0..12], rem_br, br.head_commit });
+                        try writer.print("{s}{s}peers/{s}../{s}{s}\t{s}c{d}{s}\n", .{ name_c, mark, proj_hex[0..12], rem_br, pal.reset, pal.yellow, br.head_commit, pal.reset });
                     } else {
-                        try writer.print("{s}{s}\tc{d}\n", .{ mark, br.name, br.head_commit });
+                        try writer.print("{s}{s}{s}{s}\t{s}c{d}{s}\n", .{ name_c, mark, br.name, pal.reset, pal.yellow, br.head_commit, pal.reset });
                     }
                     continue;
                 }
             } else if (std.mem.startsWith(u8, br.name, "reviews/")) {
                 const rest = br.name["reviews/".len..];
                 if (rest.len > 12) {
-                    try writer.print("{s}reviews/{s}..\tc{d}\n", .{ mark, rest[0..12], br.head_commit });
+                    const name_c = if (is_cur) pal.bold_green else pal.magenta;
+                    try writer.print("{s}{s}reviews/{s}..{s}\t{s}c{d}{s}\n", .{ name_c, mark, rest[0..12], pal.reset, pal.yellow, br.head_commit, pal.reset });
                     continue;
                 }
             }
         }
-        try writer.print("{s}{s}\tc{d}\n", .{ mark, br.name, br.head_commit });
+        const name_c = if (is_cur) pal.bold_green else "";
+        const name_r = if (is_cur) pal.reset else "";
+        try writer.print("{s}{s}{s}{s}\t{s}c{d}{s}\n", .{ name_c, mark, br.name, name_r, pal.yellow, br.head_commit, pal.reset });
     }
 }
 
@@ -3308,9 +3895,26 @@ fn formatCliErrorHuman(gpa: Allocator, err: anyerror, args: []const []const u8) 
         error.RemoteNotFound => {
             try w.print(
                 "error: Remote repository was not found.\n" ++
-                    "  hint: Run 'zig_vcs remote -v' to list configured remotes, or add one via 'zig_vcs remote add origin <url-or-path>'.\n",
+                    "  hint: Push directly to a paired server via 'zig_vcs push <server>' (see 'zig_vcs server paired'),\n" ++
+                    "        or inspect configured remotes/peers via 'zig_vcs peer list' and 'zig_vcs remote -v'.\n",
                 .{},
             );
+        },
+        error.TransportFailure, error.TransportTimeout, error.TransportReadFailure => {
+            if (@import("builtin").os.tag == .macos) {
+                try w.print(
+                    "error: Network connection to peer or server failed ({s}).\n" ++
+                        "  hint: Check 'zig_vcs server status', and if macOS prompted for Local Network access,\n" ++
+                        "        ensure your terminal is enabled in System Settings > Privacy & Security > Local Network.\n",
+                    .{@errorName(err)},
+                );
+            } else {
+                try w.print(
+                    "error: Network connection to peer or server failed ({s}).\n" ++
+                        "  hint: Check that the remote host is online via 'zig_vcs server status'.\n",
+                    .{@errorName(err)},
+                );
+            }
         },
         error.UnknownCommand => {
             if (args.len > 0) {
@@ -3377,13 +3981,58 @@ fn formatCliErrorHuman(gpa: Allocator, err: anyerror, args: []const []const u8) 
     return aw.toOwnedSlice();
 }
 
-pub fn printCliError(gpa: Allocator, err: anyerror, args: []const []const u8, stderr: *Io.Writer) void {
+pub fn writeColorizedCliError(msg: []const u8, writer: *Io.Writer) !void {
+    if (msg.len > 0 and msg[0] == '{') {
+        try writer.writeAll(msg);
+        return;
+    }
+    var line_iter = std.mem.splitScalar(u8, msg, '\n');
+    var first = true;
+    while (line_iter.next()) |line| {
+        if (!first) try writer.writeByte('\n');
+        first = false;
+        if (std.mem.startsWith(u8, line, "error:")) {
+            try writer.print("\x1b[1;31merror:\x1b[0m{s}", .{line["error:".len..]});
+        } else if (std.mem.startsWith(u8, line, "  hint:")) {
+            try writer.print("  \x1b[1;36mhint:\x1b[0m{s}", .{line["  hint:".len..]});
+        } else {
+            try writer.writeAll(line);
+        }
+    }
+}
+
+pub fn printCliErrorWithTty(gpa: Allocator, err: anyerror, args: []const []const u8, stderr: *Io.Writer, is_tty: bool) void {
+    var cli_color: ?bool = null;
+    for (args) |arg| {
+        if (parseColorChoice(arg)) |choice| {
+            cli_color = switch (choice) {
+                .always => true,
+                .never => false,
+                .auto => null,
+            };
+        }
+    }
+    const use_color = resolveUseColorRaw(cli_color, null, is_tty);
     if (formatCliErrorAlloc(gpa, err, args)) |msg| {
         defer gpa.free(msg);
-        stderr.writeAll(msg) catch {};
+        if (use_color) {
+            writeColorizedCliError(msg, stderr) catch {
+                stderr.writeAll(msg) catch {};
+            };
+        } else {
+            stderr.writeAll(msg) catch {};
+        }
         stderr.flush() catch {};
     } else |_| {
-        stderr.print("error: {s}\n", .{@errorName(err)}) catch {};
+        if (use_color) {
+            stderr.print("\x1b[1;31merror:\x1b[0m {s}\n", .{@errorName(err)}) catch {};
+        } else {
+            stderr.print("error: {s}\n", .{@errorName(err)}) catch {};
+        }
         stderr.flush() catch {};
     }
+}
+
+pub fn printCliError(gpa: Allocator, err: anyerror, args: []const []const u8, stderr: *Io.Writer) void {
+    printCliErrorWithTty(gpa, err, args, stderr, false);
 }

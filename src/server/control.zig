@@ -177,6 +177,80 @@ fn readSavedServerFile(a: A, io: std.Io, path: []const u8) !SavedServer {
     return try parsed.value.clone(a);
 }
 
+pub const ServerRepoSpec = struct {
+    server: []const u8,
+    repo: []const u8,
+};
+
+pub fn parseServerRepoSpec(spec: []const u8) ?ServerRepoSpec {
+    if (spec.len == 0) return null;
+    if (spec[0] == '/' or spec[0] == '~' or std.mem.startsWith(u8, spec, "./") or std.mem.startsWith(u8, spec, "../")) return null;
+    if (std.mem.indexOf(u8, spec, "://") != null or std.mem.indexOfScalar(u8, spec, '@') != null) return null;
+    const slash_idx = std.mem.indexOfScalar(u8, spec, '/');
+    const colon_idx = std.mem.indexOfScalar(u8, spec, ':');
+    const sep_idx: usize = if (slash_idx != null and colon_idx == null)
+        slash_idx.?
+    else if (colon_idx != null and slash_idx == null)
+        colon_idx.?
+    else
+        return null;
+    const left = spec[0..sep_idx];
+    const right = spec[sep_idx + 1 ..];
+    const sep_char = spec[sep_idx];
+    if (std.mem.indexOfScalar(u8, right, sep_char) != null) return null;
+    if (!validName(left) or !validName(right)) return null;
+    return .{ .server = left, .repo = right };
+}
+
+pub fn defaultRepoNameFromWorkspace(a: A, io: std.Io, workspace_dir: []const u8) ![]u8 {
+    const abs_wt: [:0]u8 = std.Io.Dir.cwd().realPathFileAlloc(io, workspace_dir, a) catch try a.dupeSentinel(u8, workspace_dir, 0);
+    defer a.free(abs_wt);
+    const trimmed = std.mem.trimEnd(u8, abs_wt, "/\\");
+    const base_name = std.fs.path.basename(if (trimmed.len != 0) trimmed else abs_wt);
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(a);
+    for (base_name) |ch| {
+        if (buf.items.len >= 64) break;
+        try buf.append(a, if (std.ascii.isAlphanumeric(ch) or ch == '-' or ch == '_') ch else '-');
+    }
+    if (!validName(buf.items)) return try a.dupe(u8, "project");
+    return buf.toOwnedSlice(a);
+}
+
+pub const petname_adjectives = [64][]const u8{
+    "amber",  "brisk",  "calm",   "clear",  "coral",  "crisp",  "dawn",   "deep",
+    "eager",  "elder",  "ember",  "fair",   "fast",   "fern",   "fine",   "firm",
+    "fresh",  "frost",  "gale",   "gentle", "glad",   "gold",   "grand",  "green",
+    "hardy",  "hazel",  "iron",   "ivory",  "jade",   "keen",   "kind",   "late",
+    "light",  "lively", "lucky",  "maple",  "mellow", "misty",  "moss",   "noble",
+    "north",  "oak",    "olive",  "opal",   "pearl",  "pine",   "plain",  "proud",
+    "quick",  "quiet",  "rapid",  "red",    "river",  "sage",   "sharp",  "silver",
+    "slate",  "solar",  "solid",  "south",  "steady", "still",  "stone",  "swift",
+};
+
+pub const petname_nouns = [64][]const u8{
+    "anchor", "arch",   "atlas",  "basin",  "beacon", "birch",  "bridge", "brook",
+    "cairn",  "canyon", "cedar",  "cliff",  "cloud",  "coast",  "comet",  "cove",
+    "crag",   "creek",  "crest",  "crown",  "delta",  "dune",   "echo",   "elm",
+    "fjord",  "forge",  "fort",   "frost",  "glade",  "grove",  "harbor", "haven",
+    "hearth", "heath",  "hill",   "horizon", "island", "knoll",  "lagoon", "larch",
+    "ledge",  "meadow", "mesa",   "mill",   "orbit",  "outpost", "pass",   "peak",
+    "pier",   "plain",  "point",  "pond",   "port",   "prairie", "prism",  "ridge",
+    "shore",  "spire",  "spring", "star",   "summit", "trail",  "vale",   "vault",
+};
+
+pub fn serverPetnameAlloc(a: A, endpoint: p.Hash) ![]u8 {
+    var hasher = std.crypto.hash.Blake3.init(.{});
+    hasher.update("zig-vcs-server-petname-v1");
+    hasher.update(&endpoint);
+    var digest: [32]u8 = undefined;
+    hasher.final(&digest);
+    return std.fmt.allocPrint(a, "{s}-{s}", .{
+        petname_adjectives[digest[0] & 63],
+        petname_nouns[digest[1] & 63],
+    });
+}
+
 pub fn loadServer(a: A, io: std.Io, home: []const u8, name_opt: ?[]const u8) !SavedServer {
     const dir_path = try serversDir(a, home);
     defer a.free(dir_path);
@@ -186,7 +260,20 @@ pub fn loadServer(a: A, io: std.Io, home: []const u8, name_opt: ?[]const u8) !Sa
         const path = try std.fmt.allocPrint(a, "{s}/{s}.json", .{ dir_path, name });
         defer a.free(path);
         return readSavedServerFile(a, io, path) catch |err| switch (err) {
-            error.FileNotFound, error.NotDir => return error.NoPairedServer,
+            error.FileNotFound, error.NotDir => {
+                const list = try listServers(a, io, home);
+                defer {
+                    for (list) |it| it.deinit(a);
+                    a.free(list);
+                }
+                for (list) |it| {
+                    const ep = p.parseHash(it.endpoint) catch continue;
+                    const pet = try serverPetnameAlloc(a, ep);
+                    defer a.free(pet);
+                    if (std.mem.eql(u8, pet, name)) return try it.clone(a);
+                }
+                return error.NoPairedServer;
+            },
             else => return err,
         };
     }
@@ -208,6 +295,29 @@ pub fn loadServer(a: A, io: std.Io, home: []const u8, name_opt: ?[]const u8) !Sa
     if (list.len == 0) return error.NoPairedServer;
     if (list.len > 1) return error.AmbiguousPairedServer;
     return try list[0].clone(a);
+}
+
+pub fn renameServer(a: A, io: std.Io, home: []const u8, old_name: []const u8, new_name_opt: ?[]const u8) !SavedServer {
+    var srv = try loadServer(a, io, home, old_name);
+    defer srv.deinit(a);
+    const ep = try p.parseHash(srv.endpoint);
+    const owned_target: []u8 = if (new_name_opt) |nn| try a.dupe(u8, nn) else try serverPetnameAlloc(a, ep);
+    defer a.free(owned_target);
+    if (!validName(owned_target)) return error.InvalidPeerName;
+    if (!std.mem.eql(u8, srv.name, owned_target)) {
+        const updated: SavedServer = .{
+            .name = owned_target,
+            .server = srv.server,
+            .endpoint = srv.endpoint,
+            .address = srv.address,
+            .device_file = srv.device_file,
+            .user = srv.user,
+        };
+        try saveServer(a, io, home, updated);
+        _ = try removeServer(a, io, home, srv.name);
+        return try updated.clone(a);
+    }
+    return try srv.clone(a);
 }
 
 pub fn listServers(a: A, io: std.Io, home: []const u8) ![]SavedServer {
@@ -340,26 +450,26 @@ fn dispatchInner(
     if (std.mem.eql(u8, cmd.action, "pair_claim")) {
         if (!validToken(cmd.token)) return error.InvalidPairToken;
         try registry.claimWithToken(cmd.token, caller_user, cmd.label, now);
-        return collab_store.json(a, .{ .claimed = true, .server = server_hex, .endpoint = endpoint_hex });
+        return collab_store.json(a, .{ .claimed = true, .server = server_hex, .endpoint = endpoint_hex, .address = endpoint_addr_text });
     }
     if (std.mem.eql(u8, cmd.action, "pair_request")) {
         if (cmd.id.len == 0 or cmd.id.len > 64) return error.InvalidPairRequest;
         for (cmd.id) |ch| if (!std.ascii.isAlphanumeric(ch) and ch != '-' and ch != '_') return error.InvalidPairRequest;
         const sas = computeSasCode(endpoint_id, caller_user, cmd.id);
         const status = try registry.submitPairRequest(cmd.id, caller_user, caller_device, cmd.label, &sas, now);
-        return collab_store.json(a, .{ .id = cmd.id, .status = status, .sas = sas, .server = server_hex, .endpoint = endpoint_hex });
+        return collab_store.json(a, .{ .id = cmd.id, .status = status, .sas = sas, .server = server_hex, .endpoint = endpoint_hex, .address = endpoint_addr_text });
     }
     if (std.mem.eql(u8, cmd.action, "pair_status")) {
         if (Registry.isClaimed(meta)) {
             if (p.eql(meta.default_owner, caller_user)) {
-                return collab_store.json(a, .{ .id = cmd.id, .status = "approved", .sas = "0000-0000", .server = server_hex, .endpoint = endpoint_hex });
+                return collab_store.json(a, .{ .id = cmd.id, .status = "approved", .sas = "0000-0000", .server = server_hex, .endpoint = endpoint_hex, .address = endpoint_addr_text });
             }
             return error.ServerAlreadyClaimed;
         }
         const req = (try registry.getPairRequest(a, cmd.id)) orelse return error.PairRequestNotFound;
         defer req.deinit(a);
         if (!p.eql(req.user, caller_user)) return error.PermissionDenied;
-        return collab_store.json(a, .{ .id = req.id, .status = req.status, .sas = req.sas, .server = server_hex, .endpoint = endpoint_hex });
+        return collab_store.json(a, .{ .id = req.id, .status = req.status, .sas = req.sas, .server = server_hex, .endpoint = endpoint_hex, .address = endpoint_addr_text });
     }
 
     // All server management operations below require the claimed server owner!
@@ -377,6 +487,7 @@ fn dispatchInner(
             .server = server_hex,
             .owner = try p.hex(a, &meta.default_owner),
             .endpoint = endpoint_hex,
+            .address = endpoint_addr_text,
             .repository_root = meta.root,
             .running = true,
             .repositories = entries.len,
@@ -438,9 +549,24 @@ fn dispatchInner(
         defer entry.deinit(a);
         const lock = try host.lockRepository(a, io, entry.path);
         defer lock.close(io);
-        var db = try db_mod.RepoDb.loadFromFileLazy(a, io, entry.path);
+        var db = if (cmd.grant.len != 0)
+            try db_mod.RepoDb.loadFromFile(a, io, entry.path)
+        else
+            try db_mod.RepoDb.loadFromFileLazy(a, io, entry.path);
         defer db.deinit();
         if (!p.eql(try adapter.projectId(&db), project)) return error.RegisteredProjectChanged;
+        const repo_owner = try adapter.ownerId(&db);
+        if (cmd.grant.len != 0) {
+            const grant_raw = try p.unhex(a, cmd.grant);
+            const g = try policy_mod.Grant.decode(grant_raw);
+            if (!p.eql(g.project, project) or !p.eql(g.user, repo_owner)) return error.InvalidGrant;
+            try g.verify(a, repo_owner);
+            const grant_key = try std.fmt.allocPrint(a, "p2p.grant.{s}.{s}.{s}", .{ try p.hex(a, &g.user), @tagName(g.role), g.branch });
+            if (db.getConfig(grant_key) == null) {
+                try db.setConfig(grant_key, cmd.grant);
+                try db.saveToFile(io, entry.path);
+            }
+        }
         const link = try (collab_link.Link{ .project = project, .endpoint = endpoint_id, .address = endpoint_addr_text }).format(a);
         return collab_store.json(a, .{
             .project = try p.hex(a, &project),
@@ -449,7 +575,7 @@ fn dispatchInner(
             .active = entry.active,
             .max_active = entry.max_active,
             .health = try db.verifyIntegrity(),
-            .owner = try p.hex(a, &try adapter.ownerId(&db)),
+            .owner = try p.hex(a, &repo_owner),
             .link = link,
         });
     } else if (std.mem.eql(u8, cmd.action, "repo_enable")) {
@@ -518,6 +644,28 @@ pub fn callServerResult(
     return parsed.result orelse return error.InvalidServerResponse;
 }
 
+fn maybeRefreshServerAddress(a: A, io: std.Io, home: []const u8, srv: *SavedServer, new_addr: []const u8) void {
+    if (new_addr.len == 0 or !validAddress(new_addr) or std.mem.eql(u8, srv.address, new_addr)) return;
+    const duped = a.dupe(u8, new_addr) catch return;
+    a.free(srv.address);
+    srv.address = duped;
+    saveServer(a, io, home, srv.*) catch {};
+}
+
+fn signOwnerMaintainerGrantHex(a: A, owner_kp: identity.KeyPair, project: p.Hash, branch: []const u8) ![]u8 {
+    var g: policy_mod.Grant = .{
+        .project = project,
+        .user = owner_kp.public_key.toBytes(),
+        .role = .maintainer,
+        .branch = branch,
+        .expires = db_mod.currentUnixTimestampSec() + 10 * 365 * 86400,
+    };
+    try g.sign(a, owner_kp);
+    const enc = try g.encode(a);
+    defer a.free(enc);
+    return try p.hex(a, enc);
+}
+
 pub fn ensureRemoteRepoForPush(
     a: A,
     io: std.Io,
@@ -528,11 +676,13 @@ pub fn ensureRemoteRepoForPush(
     local_network: bool,
 ) !struct { server: SavedServer, link: []const u8, created: bool } {
     if (!validName(repo_name)) return error.InvalidRepositoryRegistration;
-    const srv = try loadServer(a, io, home, server_opt);
+    var srv = try loadServer(a, io, home, server_opt);
+    errdefer srv.deinit(a);
     const endpoint = try p.parseHash(srv.endpoint);
     const creds = try keys.readDevice(a, io, srv.device_file);
     const owner_kp = try (defaults_mod.Defaults{ .root = home }).user(a, io);
     if (!p.eql(owner_kp.public_key.toBytes(), creds.certificate.user)) return error.PeerCredentialChanged;
+    const grant_branch = if (branch.len != 0) branch else "main";
 
     const ListRes = struct {
         items: []struct { project: []const u8, name: []const u8, enabled: bool = true, active: u32 = 0, max_active: u32 = 2 },
@@ -540,8 +690,13 @@ pub fn ensureRemoteRepoForPush(
     const listed = try callServerResult(a, io, srv.targetAddress(), endpoint, creds, .{ .action = "repo_list" }, local_network, ListRes);
     for (listed.items) |it| {
         if (std.mem.eql(u8, it.name, repo_name)) {
+            const proj_bytes = try p.parseHash(it.project);
+            const grant_hex = try signOwnerMaintainerGrantHex(a, owner_kp, proj_bytes, grant_branch);
             const InspectRes = struct { link: []const u8 };
-            const insp = try callServerResult(a, io, srv.targetAddress(), endpoint, creds, .{ .action = "repo_inspect", .name = repo_name }, local_network, InspectRes);
+            const insp = try callServerResult(a, io, srv.targetAddress(), endpoint, creds, .{ .action = "repo_inspect", .name = repo_name, .grant = grant_hex }, local_network, InspectRes);
+            if (collab_link.Link.parse(insp.link)) |plink| {
+                maybeRefreshServerAddress(a, io, home, &srv, plink.address);
+            } else |_| {}
             return .{ .server = srv, .link = insp.link, .created = false };
         }
     }
@@ -549,16 +704,7 @@ pub fn ensureRemoteRepoForPush(
     var proj_bytes: p.Hash = undefined;
     try io.randomSecure(&proj_bytes);
     const proj_hex = try p.hex(a, &proj_bytes);
-    const grant_branch = if (branch.len != 0) branch else "main";
-    var g: policy_mod.Grant = .{
-        .project = proj_bytes,
-        .user = owner_kp.public_key.toBytes(),
-        .role = .maintainer,
-        .branch = grant_branch,
-        .expires = db_mod.currentUnixTimestampSec() + 10 * 365 * 86400,
-    };
-    try g.sign(a, owner_kp);
-    const grant_hex = try p.hex(a, try g.encode(a));
+    const grant_hex = try signOwnerMaintainerGrantHex(a, owner_kp, proj_bytes, grant_branch);
 
     const CreateRes = struct { project: []const u8, name: []const u8, link: []const u8 };
     const created = try callServerResult(a, io, srv.targetAddress(), endpoint, creds, .{
@@ -567,5 +713,34 @@ pub fn ensureRemoteRepoForPush(
         .project = proj_hex,
         .grant = grant_hex,
     }, local_network, CreateRes);
+    if (collab_link.Link.parse(created.link)) |plink| {
+        maybeRefreshServerAddress(a, io, home, &srv, plink.address);
+    } else |_| {}
     return .{ .server = srv, .link = created.link, .created = true };
+}
+
+pub fn inspectRemoteRepoForClone(
+    backing: A,
+    io: std.Io,
+    home: []const u8,
+    server_name: []const u8,
+    repo_name: []const u8,
+    local_network: bool,
+) !struct { server: SavedServer, link: []u8 } {
+    if (!validName(repo_name)) return error.InvalidRepositoryRegistration;
+    var arena = std.heap.ArenaAllocator.init(backing);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var srv = try loadServer(a, io, home, server_name);
+    const endpoint = try p.parseHash(srv.endpoint);
+    const creds = try keys.readDevice(a, io, srv.device_file);
+    const InspectRes = struct { link: []const u8 };
+    const insp = try callServerResult(a, io, srv.targetAddress(), endpoint, creds, .{ .action = "repo_inspect", .name = repo_name }, local_network, InspectRes);
+    if (collab_link.Link.parse(insp.link)) |plink| {
+        maybeRefreshServerAddress(a, io, home, &srv, plink.address);
+    } else |_| {}
+    const out_srv = try srv.clone(backing);
+    errdefer out_srv.deinit(backing);
+    const out_link = try backing.dupe(u8, insp.link);
+    return .{ .server = out_srv, .link = out_link };
 }

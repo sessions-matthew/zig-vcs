@@ -3,6 +3,7 @@ const std = @import("std");
 const p = @import("../p2p/protocol.zig");
 const adapter = @import("../p2p/repo_adapter.zig");
 const keys = @import("../p2p/cli.zig");
+const client = @import("../p2p/client.zig");
 const host = @import("../p2p/host.zig");
 const objects = @import("../p2p/objects.zig");
 const db_mod = @import("../storage/repo_db.zig");
@@ -108,7 +109,16 @@ pub fn executeCertified(a: A, io: std.Io, path: []const u8, args: []const []cons
     } else try Link.parse(args[1]);
     const branch = if (seed) "project" else args[2];
     if (!p.validBranch(branch)) return error.InvalidBranch;
-    const caller: cli.Caller = .{ .a = a, .io = io, .path = path, .address = args[1], .credentials = credentials, .local_network = local_network, .json = json };
+    var session_seed: p.Hash = undefined;
+    try io.randomSecure(&session_seed);
+    defer @memset(&session_seed, 0);
+    var net_session: ?client.Session = if (!std.mem.eql(u8, args[1], "local"))
+        try client.Session.open(io, session_seed, local_network)
+    else
+        null;
+    defer if (net_session) |*s| s.deinit();
+    const session_ptr: ?*client.Session = if (net_session) |*s| s else null;
+    const caller: cli.Caller = .{ .a = a, .io = io, .path = path, .address = args[1], .credentials = credentials, .local_network = local_network, .json = json, .session = session_ptr };
     const device = try p.hex(a, &credentials.certificate.device);
     const pending_scope = try p.hex(a, &p.hash(try std.fmt.allocPrint(a, "{s}:{s}:{s}:{s}:{s}:{s}", .{ args[1], branch, device, if (upload) args[5] else "download", if (seed) args[3] else "", proposal })));
     const key = try std.fmt.allocPrint(a, "local.pending.{s}", .{pending_scope});
@@ -170,7 +180,7 @@ pub fn executeCertified(a: A, io: std.Io, path: []const u8, args: []const []cons
             while (offset < pending.size) {
                 defer _ = chunk_arena.reset(.{ .retain_with_limit = 512 * 1024 });
                 const ca = chunk_arena.allocator();
-                const chunk_caller: cli.Caller = .{ .a = ca, .io = io, .path = path, .address = args[1], .credentials = credentials, .local_network = local_network, .json = json };
+                const chunk_caller: cli.Caller = .{ .a = ca, .io = io, .path = path, .address = args[1], .credentials = credentials, .local_network = local_network, .json = json, .session = session_ptr };
                 const bytes = all[@intCast(offset)..][0..@intCast(@min(chunk_size, pending.size - offset))];
                 const Progress = struct { offset: u64, size: u64 };
                 const progress = try chunk_caller.result(.{ .action = .transfer_chunk, .id = pending.id, .offset = offset, .data = try p.hex(ca, bytes), .hash = try p.hex(ca, &p.hash(bytes)) }, derived(pending.id, "chunk", offset), Progress);
@@ -208,7 +218,7 @@ pub fn executeCertified(a: A, io: std.Io, path: []const u8, args: []const []cons
         while (offset < transfer.size) {
             defer _ = chunk_arena.reset(.{ .retain_with_limit = 512 * 1024 });
             const ca = chunk_arena.allocator();
-            const chunk_caller: cli.Caller = .{ .a = ca, .io = io, .path = path, .address = args[1], .credentials = credentials, .local_network = local_network, .json = json };
+            const chunk_caller: cli.Caller = .{ .a = ca, .io = io, .path = path, .address = args[1], .credentials = credentials, .local_network = local_network, .json = json, .session = session_ptr };
             const Chunk = struct { offset: u64, data: []const u8, hash: []const u8, size: u64 };
             const chunk = try chunk_caller.result(.{ .action = .download_chunk, .id = pending.id, .offset = offset }, null, Chunk);
             const bytes = try p.unhex(ca, chunk.data);

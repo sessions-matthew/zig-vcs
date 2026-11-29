@@ -6,7 +6,7 @@ fn command(name: []const u8, params: []const u8, summary: []const u8, notes: []c
     return .{ .name = name, .params = params, .summary = summary, .notes = notes, .example = example };
 }
 const entries = [_]Entry{
-    command("add", "<name> <link> [device-key-file] [branch] [--json]", "Save a named peer connection", "Pins the project link and credential identity in this repository. Defaults to a separate user device key and the current branch. Does not grant remote access.", "add origin '<link>'"),
+    command("add", "<name|server> [<link>|<repo>|<server>/<repo>] [device-key-file] [branch] [--local] [--json]", "Save a named peer connection", "Pins a peer link or auto-configures a repository on a paired server (<server> or <server>/<repo>). Defaults to your workstation device key and the current branch.", "add air"),
     command("remove", "<name> [--json]", "Remove a local peer connection", "Keeps remote permissions and history. Cancel unfinished transfers before removing their connection.", "remove origin"),
     command("list", "[--json]", "List named peer connections", "Prints saved links and branches. JSON includes the pinned public identities and credential paths.", "list"),
     command("status", "[--json]", "Inspect the current peer context", "Read-only: reports repository, host state, identity expiry, local permissions and pending transfers. Outside a checkout, discovers an initialized server. Does not query remote permissions or create keys.", "status"),
@@ -43,12 +43,13 @@ const entries = [_]Entry{
     command("transfer-gc", "", "Remove expired transfer staging data", "Cleans up expired or finished staging data while preserving active transfers.", "transfer-gc"),
     command("server up", "[state-directory] [--local] [--once] [--no-token] [--json]", "Bootstrap unclaimed server and start serving", "Initializes an unclaimed server if needed (keeping user.key off-host), prints a 1-step token link plus a secret-free request/approve pairing link, and serves over Iroh.", "server up ./server"),
     command("server init", "[--unclaimed] [state-directory] [repository-root] [owner-hex] [--json]", "Initialize a multi-repository server", "Defaults to the current directory, repositories underneath it, and your persistent user identity as owner (or unclaimed mode with --unclaimed).", "server init ./server"),
-    command("server pair", "<server-link> [--name <alias>] [--label <L>] [--wait] [--local] [--json]", "Pair your workstation as server owner", "Claims an unclaimed server with a one-time token link, or submits a signed pairing request with SAS verification code for 'server approve'.", "server pair '<server-link>'"),
+    command("server pair", "<server-link> [--name <alias>] [--label <L>] [--wait] [--local] [--json]", "Pair your workstation as server owner", "Claims an unclaimed server or submits a SAS-verified pairing request. Defaults to a deterministic two-word name (or --name <alias>).", "server pair '<server-link>'"),
     command("server pairs", "[state-directory] [--json]", "List pending and completed pairing requests", "Shows pairing request IDs, status, SAS verification codes, labels, and user keys.", "server pairs ./server"),
     command("server approve", "[state-directory] [request-id] [--json]", "Approve a pairing request and latch server owner", "Verifies and latches server ownership to the approved user key (auto-selects sole pending request when request-id is omitted).", "server approve ./server"),
     command("server reject", "[state-directory] <request-id> [--json]", "Reject a pending pairing request", "Marks a pending pairing request rejected without granting server ownership.", "server reject ./server pair-1234"),
     command("server paired", "[--json]", "List paired remote servers saved on workstation", "Shows saved server aliases, owner user key, endpoint ID, and address hints.", "server paired"),
-    command("server unpair", "[alias] [--json]", "Remove a saved server profile from workstation", "Deletes the local alias JSON under ~/.config/zig-vcs/servers.", "server unpair default"),
+    command("server rename", "<old-alias> [new-alias] [--json]", "Rename a paired server profile locally", "Renames a saved server alias and matching workspace peer; omits [new-alias] to reset to its deterministic two-word name.", "server rename air"),
+    command("server unpair", "[alias] [--json]", "Remove a saved server profile from workstation", "Deletes the local alias JSON under ~/.config/zig-vcs/servers.", "server unpair calm-harbor"),
     command("server serve", "[state-directory] [endpoint-key-file] [--local] [--once] [--json]", "Serve registered repositories", "Uses an explicit initialized directory or discovers it from the current directory and its parents. Never falls back to a global server. Reuses the saved endpoint key. Ctrl-C or SIGTERM drains active requests.", "server serve ./server"),
     command("server events", "[state-directory] [after-sequence] [--json]", "Read server administration events", "Prints up to 100 registry events after the optional sequence. Uses the explicit or discovered server directory.", "server events 0"),
     command("server recover", "[state-directory] [--json]", "Clear abandoned request admissions", "Uses the explicit or discovered server directory. Requires an offline server; history and grants are preserved.", "server recover"),
@@ -133,7 +134,7 @@ pub fn print(out: *Writer, words: []const []const u8) !void {
             try row(out, "up", "Bootstrap unclaimed server and start serving");
             try row(out, "pair", "Pair workstation with server (token or request)");
             try row(out, "pairs / approve / reject", "Review and approve workstation pairing requests");
-            try row(out, "paired / unpair", "Manage saved paired server profiles locally");
+            try row(out, "paired / rename / unpair", "Manage saved paired server profiles locally");
             try row(out, "repo <command>", "Create and manage repos (local or remote)");
             try row(out, "init / serve", "Explicitly initialize or serve an instance");
             try row(out, "status / config", "Inspect server status (local or paired remote)");

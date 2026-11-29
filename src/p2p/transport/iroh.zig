@@ -7,7 +7,6 @@ const timeout_ms = 15000;
 fn check(result: c.EndpointResult_t) !void {
     if (result == c.ENDPOINT_RESULT_TIMEOUT) return error.TransportTimeout;
     if (result != c.ENDPOINT_RESULT_OK) {
-        std.log.warn("Iroh transport error {d}", .{result});
         return error.TransportFailure;
     }
 }

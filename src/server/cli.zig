@@ -153,6 +153,7 @@ fn executeRemote(
     input: []const []const u8,
     local_network: bool,
     json: bool,
+    use_color: bool,
     out: *std.Io.Writer,
     home: []const u8,
 ) !void {
@@ -165,17 +166,30 @@ fn executeRemote(
             server: []const u8,
             owner: []const u8,
             endpoint: []const u8,
+            address: []const u8 = "",
             repository_root: []const u8,
             running: bool,
             repositories: usize,
         };
         const st = try control.callServerResult(a, io, addr, endpoint, creds, .{ .action = "server_status" }, local_network, StatusRes);
+        const effective_addr = if (st.address.len != 0) st.address else srv.address;
+        if (st.address.len != 0 and !std.mem.eql(u8, srv.address, st.address)) {
+            control.saveServer(a, io, home, .{
+                .name = srv.name,
+                .server = srv.server,
+                .endpoint = srv.endpoint,
+                .address = st.address,
+                .device_file = srv.device_file,
+                .user = srv.user,
+            }) catch {};
+        }
         try emit(a, out, .{
             .server_alias = srv.name,
+            .server_name = try control.serverPetnameAlloc(a, endpoint),
             .server = st.server,
             .owner = st.owner,
             .endpoint = st.endpoint,
-            .address = srv.address,
+            .address = effective_addr,
             .repository_root = st.repository_root,
             .running = st.running,
             .repositories = st.repositories,
@@ -194,11 +208,18 @@ fn executeRemote(
         if (json) {
             try out.print("{s}\n", .{try std.json.Stringify.valueAlloc(a, res.items, .{})});
         } else {
-            try out.writeAll("NAME                    STATE      REQUESTS  PROJECT\n");
+            if (use_color) {
+                try out.writeAll("\x1b[1mNAME                    STATE      REQUESTS  PROJECT\x1b[0m\n");
+            } else {
+                try out.writeAll("NAME                    STATE      REQUESTS  PROJECT\n");
+            }
             for (res.items) |entry| {
                 try out.writeAll(entry.name);
                 try out.splatByteAll(' ', 24 - @min(23, entry.name.len));
-                try out.print("{s}  {d}/{d}       {s}\n", .{ if (entry.enabled) "enabled " else "disabled", entry.active, entry.max_active, entry.project[0..@min(12, entry.project.len)] });
+                const st_txt = if (entry.enabled) "enabled " else "disabled";
+                const st_c = if (!use_color) "" else if (entry.enabled) "\x1b[32m" else "\x1b[33m";
+                const st_r = if (use_color) "\x1b[0m" else "";
+                try out.print("{s}{s}{s}  {d}/{d}       {s}\n", .{ st_c, st_txt, st_r, entry.active, entry.max_active, entry.project[0..@min(12, entry.project.len)] });
             }
             if (res.items.len == 0) try out.writeAll("No repositories registered.\n");
         }
@@ -261,6 +282,10 @@ fn executeRemote(
 }
 
 pub fn executeInDirectory(backing: A, io: std.Io, workspace: []const u8, raw: []const []const u8, out: *std.Io.Writer, home: []const u8) !void {
+    return executeInDirectoryWithColor(backing, io, workspace, raw, out, home, false);
+}
+
+pub fn executeInDirectoryWithColor(backing: A, io: std.Io, workspace: []const u8, raw: []const []const u8, out: *std.Io.Writer, home: []const u8, use_color: bool) !void {
     var arena = std.heap.ArenaAllocator.init(backing);
     defer arena.deinit();
     const a = arena.allocator();
@@ -336,7 +361,7 @@ pub fn executeInDirectory(backing: A, io: std.Io, workspace: []const u8, raw: []
 
     if (std.mem.eql(u8, input[0], "pair")) {
         var link_arg: ?[]const u8 = null;
-        var alias: []const u8 = "default";
+        var explicit_alias: ?[]const u8 = null;
         var label: []const u8 = "workstation";
         var dev_opt: ?[]const u8 = null;
         var wait_mode = false;
@@ -350,9 +375,9 @@ pub fn executeInDirectory(backing: A, io: std.Io, workspace: []const u8, raw: []
                 wait_mode = true;
             } else if (std.mem.eql(u8, arg, "--name") and i + 1 < input.len) {
                 i += 1;
-                alias = input[i];
+                explicit_alias = input[i];
             } else if (std.mem.startsWith(u8, arg, "--name=")) {
-                alias = arg["--name=".len..];
+                explicit_alias = arg["--name=".len..];
             } else if (std.mem.eql(u8, arg, "--label") and i + 1 < input.len) {
                 i += 1;
                 label = input[i];
@@ -370,8 +395,9 @@ pub fn executeInDirectory(backing: A, io: std.Io, workspace: []const u8, raw: []
             } else return error.InvalidPeerArguments;
         }
         const link_str = link_arg orelse return error.InvalidPeerArguments;
-        if (!validName(alias)) return error.InvalidPeerName;
         const slink = try control.ServerLink.parse(link_str);
+        const alias = explicit_alias orelse try control.serverPetnameAlloc(a, slink.endpoint);
+        if (!validName(alias)) return error.InvalidPeerName;
         const dev_path = if (dev_opt) |d| try std.Io.Dir.cwd().realPathFileAlloc(io, d, a) else try defaults.deviceFile(a, io);
         const creds = try keys.readDevice(a, io, dev_path);
         const target_addr = if (slink.address.len != 0) slink.address else try p.hex(a, &slink.endpoint);
@@ -379,7 +405,7 @@ pub fn executeInDirectory(backing: A, io: std.Io, workspace: []const u8, raw: []
         const endpoint_hex = try p.hex(a, &slink.endpoint);
 
         if (slink.token.len != 0) {
-            const ClaimRes = struct { claimed: bool = true, server: []const u8, endpoint: []const u8 };
+            const ClaimRes = struct { claimed: bool = true, server: []const u8, endpoint: []const u8, address: []const u8 = "" };
             const res = try control.callServerResult(a, io, target_addr, slink.endpoint, creds, .{
                 .action = "pair_claim",
                 .token = slink.token,
@@ -389,7 +415,7 @@ pub fn executeInDirectory(backing: A, io: std.Io, workspace: []const u8, raw: []
                 .name = alias,
                 .server = res.server,
                 .endpoint = res.endpoint,
-                .address = slink.address,
+                .address = if (slink.address.len != 0) slink.address else res.address,
                 .device_file = dev_path,
                 .user = user_hex,
             });
@@ -397,10 +423,14 @@ pub fn executeInDirectory(backing: A, io: std.Io, workspace: []const u8, raw: []
             return;
         }
 
-        var rnd: [4]u8 = undefined;
-        try io.randomSecure(&rnd);
-        const req_id = try std.fmt.allocPrint(a, "pair-{s}", .{std.fmt.bytesToHex(rnd, .lower)});
-        const PairRes = struct { id: []const u8, status: []const u8, sas: []const u8, server: []const u8, endpoint: []const u8 };
+        var req_hasher = std.crypto.hash.Blake3.init(.{});
+        req_hasher.update("zig-vcs-pair-req-v1");
+        req_hasher.update(&slink.endpoint);
+        req_hasher.update(&creds.certificate.user);
+        var req_digest: [32]u8 = undefined;
+        req_hasher.final(&req_digest);
+        const req_id = try std.fmt.allocPrint(a, "pair-{s}", .{std.fmt.bytesToHex(req_digest[0..4], .lower)});
+        const PairRes = struct { id: []const u8, status: []const u8, sas: []const u8, server: []const u8, endpoint: []const u8, address: []const u8 = "" };
         var res = try control.callServerResult(a, io, target_addr, slink.endpoint, creds, .{
             .action = "pair_request",
             .id = req_id,
@@ -423,7 +453,7 @@ pub fn executeInDirectory(backing: A, io: std.Io, workspace: []const u8, raw: []
                 .name = alias,
                 .server = res.server,
                 .endpoint = endpoint_hex,
-                .address = slink.address,
+                .address = if (slink.address.len != 0) slink.address else res.address,
                 .device_file = dev_path,
                 .user = user_hex,
             });
@@ -450,10 +480,21 @@ pub fn executeInDirectory(backing: A, io: std.Io, workspace: []const u8, raw: []
             for (rows) |r| try jrows.append(a, .{ .id = r.id, .status = r.status, .sas = r.sas, .label = r.label, .user = try p.hex(a, &r.user), .at = r.at });
             try out.print("{s}\n", .{try std.json.Stringify.valueAlloc(a, jrows.items, .{})});
         } else {
-            try out.writeAll("ID              STATUS    SAS        LABEL             USER\n");
+            if (use_color) {
+                try out.writeAll("\x1b[1mID              STATUS    SAS        LABEL             USER\x1b[0m\n");
+            } else {
+                try out.writeAll("ID              STATUS    SAS        LABEL             USER\n");
+            }
             for (rows) |r| {
                 const uhex = try p.hex(a, &r.user);
-                try out.print("{s: <14}  {s: <8}  {s: <9}  {s: <16}  {s}\n", .{ r.id, r.status, r.sas, r.label, uhex[0..12] });
+                const st_c = if (!use_color) "" else if (std.mem.eql(u8, r.status, "approved")) "\x1b[32m" else if (std.mem.eql(u8, r.status, "rejected")) "\x1b[31m" else "\x1b[33m";
+                const c_rst = if (use_color) "\x1b[0m" else "";
+                const sas_c = if (use_color) "\x1b[1;36m" else "";
+                try out.print("{s: <14}  {s}{s}{s}", .{ r.id, st_c, r.status, c_rst });
+                try out.splatByteAll(' ', 8 - @min(8, r.status.len));
+                try out.print("  {s}{s}{s}", .{ sas_c, r.sas, c_rst });
+                try out.splatByteAll(' ', 9 - @min(9, r.sas.len));
+                try out.print("  {s: <16}  {s}\n", .{ r.label, uhex[0..12] });
             }
             if (rows.len == 0) try out.writeAll("No pairing requests.\n");
         }
@@ -503,9 +544,17 @@ pub fn executeInDirectory(backing: A, io: std.Io, workspace: []const u8, raw: []
         if (json) {
             try out.print("{s}\n", .{try std.json.Stringify.valueAlloc(a, list, .{})});
         } else {
-            try out.writeAll("NAME            USER          ENDPOINT      ADDRESS\n");
+            if (use_color) {
+                try out.writeAll("\x1b[1mNAME            USER          ENDPOINT      ADDRESS\x1b[0m\n");
+            } else {
+                try out.writeAll("NAME            USER          ENDPOINT      ADDRESS\n");
+            }
             for (list) |s| {
-                try out.print("{s: <14}  {s}  {s}  {s}\n", .{ s.name, s.user[0..@min(12, s.user.len)], s.endpoint[0..@min(12, s.endpoint.len)], if (s.address.len != 0) s.address else "(discovery)" });
+                const name_c = if (use_color) "\x1b[1;36m" else "";
+                const c_rst = if (use_color) "\x1b[0m" else "";
+                try out.print("{s}{s}{s}", .{ name_c, s.name, c_rst });
+                try out.splatByteAll(' ', 14 - @min(14, s.name.len));
+                try out.print("  {s}  {s}  {s}\n", .{ s.user[0..@min(12, s.user.len)], s.endpoint[0..@min(12, s.endpoint.len)], if (s.address.len != 0) s.address else "(discovery)" });
             }
             if (list.len == 0) try out.writeAll("No paired servers.\n");
         }
@@ -514,9 +563,33 @@ pub fn executeInDirectory(backing: A, io: std.Io, workspace: []const u8, raw: []
 
     if (std.mem.eql(u8, input[0], "unpair")) {
         if (input.len > 2) return error.InvalidPeerArguments;
-        const alias = if (input.len == 2) input[1] else "default";
-        const removed = try control.removeServer(a, io, home, alias);
+        const alias: []const u8 = if (input.len == 2)
+            input[1]
+        else blk_def: {
+            const srv = try control.loadServer(a, io, home, null);
+            break :blk_def srv.name;
+        };
+        var removed = try control.removeServer(a, io, home, alias);
+        if (!removed and input.len == 2) {
+            if (control.loadServer(a, io, home, alias)) |srv| {
+                removed = try control.removeServer(a, io, home, srv.name);
+            } else |_| {}
+        }
         try emit(a, out, .{ .ok = removed, .name = alias }, json);
+        return;
+    }
+
+    if (std.mem.eql(u8, input[0], "rename")) {
+        if (input.len < 2 or input.len > 3) return error.InvalidPeerArguments;
+        const old_alias = input[1];
+        const new_alias_opt: ?[]const u8 = if (input.len == 3) input[2] else null;
+        const updated = try control.renameServer(a, io, home, old_alias, new_alias_opt);
+        _ = @import("../p2p/local.zig").renamePeerInWorkspace(a, io, workspace, old_alias, updated.name, updated.endpoint) catch false;
+        if (json) {
+            try emit(a, out, .{ .ok = true, .old_name = old_alias, .name = updated.name, .endpoint = updated.endpoint }, true);
+        } else {
+            try out.print("Renamed paired server '{s}' -> '{s}'.\n", .{ old_alias, updated.name });
+        }
         return;
     }
 
@@ -563,7 +636,7 @@ pub fn executeInDirectory(backing: A, io: std.Io, workspace: []const u8, raw: []
             break :blk_clean tmp_args.items;
         };
         const srv = try control.loadServer(a, io, home, server_alias_opt);
-        try executeRemote(a, io, srv, clean_args, local_hint, json, out, home);
+        try executeRemote(a, io, srv, clean_args, local_hint, json, use_color, out, home);
         return;
     }
 
@@ -575,7 +648,7 @@ pub fn executeInDirectory(backing: A, io: std.Io, workspace: []const u8, raw: []
                 break :blk_clean tmp_args.items;
             };
             if (control.loadServer(a, io, home, null)) |srv| {
-                try executeRemote(a, io, srv, clean_args, local_hint, json, out, home);
+                try executeRemote(a, io, srv, clean_args, local_hint, json, use_color, out, home);
                 return;
             } else |_| {}
         }
@@ -622,7 +695,7 @@ pub fn executeInDirectory(backing: A, io: std.Io, workspace: []const u8, raw: []
             error.FileNotFound => null,
             else => return err,
         };
-        try emit(a, out, .{ .directory = args[1], .repository_root = meta.root, .server = try p.hex(a, &meta.id), .owner = try p.hex(a, &meta.default_owner), .endpoint = if (endpoint) |key| try p.hex(a, &key.public_key.toBytes()) else null, .running = try context.lockHeld(a, io, path), .repositories = entries.len, .configuration_source = if (input.len > 1) "explicit directory" else "current directory", .networking = @import("p2p_options").iroh }, json);
+        try emit(a, out, .{ .directory = args[1], .repository_root = meta.root, .server = try p.hex(a, &meta.id), .owner = try p.hex(a, &meta.default_owner), .endpoint = if (endpoint) |key| try p.hex(a, &key.public_key.toBytes()) else null, .server_name = if (endpoint) |key| try control.serverPetnameAlloc(a, key.public_key.toBytes()) else null, .running = try context.lockHeld(a, io, path), .repositories = entries.len, .configuration_source = if (input.len > 1) "explicit directory" else "current directory", .networking = @import("p2p_options").iroh }, json);
         return;
     }
     if (std.mem.eql(u8, args[0], "recover")) {
@@ -656,11 +729,18 @@ pub fn executeInDirectory(backing: A, io: std.Io, workspace: []const u8, raw: []
             for (entries) |entry| try values.append(a, .{ .project = try p.hex(a, &entry.project), .name = entry.name, .path = entry.path, .enabled = entry.enabled, .active = entry.active, .max_active = entry.max_active });
             try out.print("{s}\n", .{try std.json.Stringify.valueAlloc(a, values.items, .{})});
         } else {
-            try out.writeAll("NAME                    STATE      REQUESTS  PATH\n");
+            if (use_color) {
+                try out.writeAll("\x1b[1mNAME                    STATE      REQUESTS  PATH\x1b[0m\n");
+            } else {
+                try out.writeAll("NAME                    STATE      REQUESTS  PATH\n");
+            }
             for (entries) |entry| {
                 try out.writeAll(entry.name);
                 try out.splatByteAll(' ', 24 - @min(23, entry.name.len));
-                try out.print("{s}  {d}/{d}       {s}\n", .{ if (entry.enabled) "enabled " else "disabled", entry.active, entry.max_active, entry.path });
+                const st_txt = if (entry.enabled) "enabled " else "disabled";
+                const st_c = if (!use_color) "" else if (entry.enabled) "\x1b[32m" else "\x1b[33m";
+                const st_r = if (use_color) "\x1b[0m" else "";
+                try out.print("{s}{s}{s}  {d}/{d}       {s}\n", .{ st_c, st_txt, st_r, entry.active, entry.max_active, entry.path });
             }
             if (entries.len == 0) try out.writeAll("No repositories registered.\n");
         }

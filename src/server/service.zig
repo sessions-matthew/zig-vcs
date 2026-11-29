@@ -40,7 +40,11 @@ pub fn render(out: *std.Io.Writer, format: []const u8, executable: []const u8, d
         try xml(out, executable);
         try out.writeAll("</string><string>peer</string><string>server</string><string>serve</string></array>\n<key>WorkingDirectory</key><string>");
         try xml(out, directory);
-        try out.writeAll("</string>\n<key>RunAtLoad</key><true/>\n<key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>\n<key>Umask</key><integer>63</integer>\n</dict></plist>\n");
+        try out.writeAll("</string>\n<key>StandardOutPath</key><string>");
+        try xml(out, directory);
+        try out.writeAll("/server.log</string>\n<key>StandardErrorPath</key><string>");
+        try xml(out, directory);
+        try out.writeAll("/server.err.log</string>\n<key>RunAtLoad</key><true/>\n<key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>\n<key>Umask</key><integer>63</integer>\n</dict></plist>\n");
     } else return error.InvalidServiceFormat;
 }
 

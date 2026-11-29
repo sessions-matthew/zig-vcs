@@ -1843,12 +1843,23 @@ test "Audit 16: Server setup UX — unclaimed 'server up', request/approve SAS p
     const fin_raw = try cli.executeCommandAllocWithHome(a, io, root, &.{ "server", "pair", s1_links.pair_link, "--local", "--json" }, owner_home);
     defer a.free(fin_raw);
     try std.testing.expect(std.mem.indexOf(u8, fin_raw, "\"paired\":true") != null);
+    const PairName = struct { name: []const u8 };
+    const fin_parsed = try std.json.parseFromSlice(PairName, a, fin_raw, .{ .ignore_unknown_fields = true });
+    defer fin_parsed.deinit();
+    try std.testing.expect(std.mem.indexOfScalar(u8, fin_parsed.value.name, '-') != null);
+    try std.testing.expect(!std.mem.eql(u8, fin_parsed.value.name, "default"));
     try std.testing.expectError(error.ServerAlreadyClaimed, cli.executeCommandAllocWithHome(a, io, root, &.{ "server", "pair", s1_links.pair_link, "--local", "--json" }, atk_home));
 
     const paired_list = try cli.executeCommandAllocWithHome(a, io, root, &.{ "server", "paired" }, owner_home);
     defer a.free(paired_list);
-    try std.testing.expect(std.mem.indexOf(u8, paired_list, "default") != null);
-    const unp_out = try cli.executeCommandAllocWithHome(a, io, root, &.{ "server", "unpair", "default" }, owner_home);
+    try std.testing.expect(std.mem.indexOf(u8, paired_list, fin_parsed.value.name) != null);
+    const ren1 = try cli.executeCommandAllocWithHome(a, io, root, &.{ "server", "rename", fin_parsed.value.name, "custom-srv" }, owner_home);
+    defer a.free(ren1);
+    try std.testing.expect(std.mem.indexOf(u8, ren1, "custom-srv") != null);
+    const ren2 = try cli.executeCommandAllocWithHome(a, io, root, &.{ "server", "rename", "custom-srv", "--json" }, owner_home);
+    defer a.free(ren2);
+    try std.testing.expect(std.mem.indexOf(u8, ren2, fin_parsed.value.name) != null);
+    const unp_out = try cli.executeCommandAllocWithHome(a, io, root, &.{ "server", "unpair" }, owner_home);
     defer a.free(unp_out);
 
     // Verify `srv1` latched `default_owner == owner_kp` cleanly and shut down Server #1
@@ -1974,6 +1985,62 @@ test "Audit 16: Server setup UX — unclaimed 'server up', request/approve SAS p
         const sp = try cli.executeCommandAllocWithHome(a, io, second_ws, &.{ "push", "--create", "--server=work", "--repo=custom-app", "--local" }, owner_home);
         defer a.free(sp);
         try std.testing.expect(std.mem.indexOf(u8, sp, "Created repository 'custom-app'") != null);
+
+        // Positional server push (`zig_vcs push work --local`) in a repo that already has a legacy `origin` remote:
+        // preserves `origin`, names the P2P peer `work`, heals owner branch grants on `feat`, and supports `clone work/third-ws` + `peer add work` without URLs.
+        const third_ws = try std.fmt.allocPrint(a, "{s}/third-ws", .{root});
+        defer a.free(third_ws);
+        try Io.Dir.cwd().createDirPath(io, third_ws);
+        a.free(try cli.executeCommandAllocWithHome(a, io, third_ws, &.{"init"}, owner_home));
+        a.free(try cli.executeCommandAllocWithHome(a, io, third_ws, &.{ "remote", "add", "origin", "./dummy-git" }, owner_home));
+        const tf = try std.fmt.allocPrint(a, "{s}/app.zig", .{third_ws});
+        defer a.free(tf);
+        try Io.Dir.cwd().writeFile(io, .{ .sub_path = tf, .data = "pub const v = 1;\n" });
+        a.free(try cli.executeCommandAllocWithHome(a, io, third_ws, &.{ "commit", "-m", "app v1" }, owner_home));
+        const p_work = try cli.executeCommandAllocWithHome(a, io, third_ws, &.{ "push", "work", "--local" }, owner_home);
+        defer a.free(p_work);
+        try std.testing.expect(std.mem.indexOf(u8, p_work, "Created repository 'third-ws'") != null);
+        try std.testing.expect(std.mem.indexOf(u8, p_work, "configured 'work'") != null);
+
+        const peer_ls = try cli.executeCommandAllocWithHome(a, io, third_ws, &.{ "peer", "list" }, owner_home);
+        defer a.free(peer_ls);
+        try std.testing.expect(std.mem.indexOf(u8, peer_ls, "work") != null);
+        const rem_ls = try cli.executeCommandAllocWithHome(a, io, third_ws, &.{ "remote", "-v" }, owner_home);
+        defer a.free(rem_ls);
+        try std.testing.expect(std.mem.indexOf(u8, rem_ls, "origin\t./dummy-git") != null);
+
+        a.free(try cli.executeCommandAllocWithHome(a, io, third_ws, &.{ "switch", "feat" }, owner_home));
+        try Io.Dir.cwd().writeFile(io, .{ .sub_path = tf, .data = "pub const v = 2;\n" });
+        a.free(try cli.executeCommandAllocWithHome(a, io, third_ws, &.{ "commit", "-m", "feat v1" }, owner_home));
+        const p_feat = try cli.executeCommandAllocWithHome(a, io, third_ws, &.{ "push", "work", "--local" }, owner_home);
+        defer a.free(p_feat);
+        const p_noop = try cli.executeCommandAllocWithHome(a, io, third_ws, &.{ "push", "work", "--local" }, owner_home);
+        defer a.free(p_noop);
+        try std.testing.expect(std.mem.indexOf(u8, p_noop, "Everything up-to-date") != null);
+        const p_srv_noop = try cli.executeCommandAllocWithHome(a, io, third_ws, &.{ "push", "--server=work", "--local" }, owner_home);
+        defer a.free(p_srv_noop);
+        try std.testing.expect(std.mem.indexOf(u8, p_srv_noop, "Everything up-to-date") != null);
+        const net_err_msg = try cli.formatCliErrorAlloc(a, error.TransportReadFailure, &.{"push"});
+        defer a.free(net_err_msg);
+        try std.testing.expect(std.mem.indexOf(u8, net_err_msg, "Network connection to peer or server failed") != null);
+
+        const cloned_ws = try std.fmt.allocPrint(a, "{s}/cloned-third", .{root});
+        defer a.free(cloned_ws);
+        const cl_out = try cli.executeCommandAllocWithHome(a, io, root, &.{ "clone", "work/third-ws", cloned_ws, "--local" }, owner_home);
+        defer a.free(cl_out);
+        const cloned_app = try std.fmt.allocPrint(a, "{s}/app.zig", .{cloned_ws});
+        defer a.free(cloned_app);
+        const cloned_bytes = try Io.Dir.cwd().readFileAlloc(io, cloned_app, a, .limited(4096));
+        defer a.free(cloned_bytes);
+        try std.testing.expectEqualStrings("pub const v = 1;\n", cloned_bytes);
+
+        const fourth_ws = try std.fmt.allocPrint(a, "{s}/fourth-ws", .{root});
+        defer a.free(fourth_ws);
+        try Io.Dir.cwd().createDirPath(io, fourth_ws);
+        a.free(try cli.executeCommandAllocWithHome(a, io, fourth_ws, &.{"init"}, owner_home));
+        const pa_out = try cli.executeCommandAllocWithHome(a, io, fourth_ws, &.{ "peer", "add", "work", "--local" }, owner_home);
+        defer a.free(pa_out);
+        try std.testing.expect(std.mem.indexOf(u8, pa_out, "Added peer 'work' -> work/fourth-ws") != null);
 
         const pd_json = try cli.executeCommandAllocWithHome(a, io, root, &.{ "server", "paired", "--json" }, owner_home);
         defer a.free(pd_json);
@@ -2155,5 +2222,255 @@ test "Audit 16: Server setup UX — unclaimed 'server up', request/approve SAS p
             defer a.free(msg);
             try std.testing.expect(msg.len > 0);
         }
+    }
+}
+
+test "Audit 17: Terminal ANSI color UX across status, status -s, overview, branch, diff --stat, log, worktree, draft, oplog, fsck, blame, search, pr/task/server & stderr errors" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    const p2p_defaults = @import("../p2p/defaults.zig");
+    const srv_cli = @import("../server/cli.zig");
+    const srv_reg = @import("../server/registry.zig");
+    const srv_ctrl = @import("../server/control.zig");
+    const p2p_prot = @import("../p2p/protocol.zig");
+
+    // 1. Unit tests for `parseColorChoice`, `resolveUseColorRaw`, `Palette`, and `printCliErrorWithTty`
+    try std.testing.expect(cli.parseColorChoice("--color") == .always);
+    try std.testing.expect(cli.parseColorChoice("--color=always") == .always);
+    try std.testing.expect(cli.parseColorChoice("--color=auto") == .auto);
+    try std.testing.expect(cli.parseColorChoice("--no-color") == .never);
+    try std.testing.expect(cli.parseColorChoice("--color=never") == .never);
+    try std.testing.expect(cli.parseColorChoice("--bogus") == null);
+
+    try std.testing.expect(cli.resolveUseColorRaw(true, "never", false) == true);
+    try std.testing.expect(cli.resolveUseColorRaw(false, "always", true) == false);
+    try std.testing.expect(cli.resolveUseColorRaw(null, "always", false) == true);
+    try std.testing.expect(cli.resolveUseColorRaw(null, "never", true) == false);
+    try std.testing.expect(cli.resolveUseColorRaw(null, "auto", false) == false);
+
+    {
+        var err_tty = Io.Writer.Allocating.init(a);
+        defer err_tty.deinit();
+        cli.printCliErrorWithTty(a, error.UnknownCommand, &.{ "stauts", "--color=always" }, &err_tty.writer, true);
+        try std.testing.expect(std.mem.indexOf(u8, err_tty.written(), "\x1b[1;31merror:\x1b[0m") != null);
+        try std.testing.expect(std.mem.indexOf(u8, err_tty.written(), "\x1b[1;36mhint:\x1b[0m") != null);
+
+        var err_nocolor = Io.Writer.Allocating.init(a);
+        defer err_nocolor.deinit();
+        cli.printCliErrorWithTty(a, error.UnknownCommand, &.{ "stauts", "--no-color" }, &err_nocolor.writer, true);
+        try std.testing.expect(std.mem.indexOf(u8, err_nocolor.written(), "\x1b[") == null);
+    }
+
+    // Put keys/servers strictly outside any `.vcs` checkout under `/private/tmp`.
+    var rnd_bytes: [6]u8 = undefined;
+    io.random(&rnd_bytes);
+    const root = try std.fmt.allocPrint(a, "/private/tmp/zig-vcs-audit17-{s}", .{&std.fmt.bytesToHex(rnd_bytes, .lower)});
+    defer a.free(root);
+    try Io.Dir.cwd().createDirPath(io, root);
+    defer Io.Dir.cwd().deleteTree(io, root) catch {};
+
+    const home = try std.fmt.allocPrint(a, "{s}/home", .{root});
+    defer a.free(home);
+    const rem_ws = try std.fmt.allocPrint(a, "{s}/remote", .{root});
+    defer a.free(rem_ws);
+    const ws = try std.fmt.allocPrint(a, "{s}/ws", .{root});
+    defer a.free(ws);
+    const wt2_dir = try std.fmt.allocPrint(a, "{s}/wt2", .{root});
+    defer a.free(wt2_dir);
+
+    try Io.Dir.cwd().createDirPath(io, home);
+    try Io.Dir.cwd().createDirPath(io, rem_ws);
+    try Io.Dir.cwd().createDirPath(io, ws);
+
+    // 2. Populate workspace with commit + tag + remote + shelved draft + linked worktree + conflict + A/M/D changes
+    {
+        const ri = try cli.executeCommandAlloc(a, io, rem_ws, &.{"init"});
+        defer a.free(ri);
+        try writeDiskFile(io, rem_ws, "rem.txt", "remote\n");
+        const rc = try cli.executeCommandAlloc(a, io, rem_ws, &.{ "commit", "-m", "remote init" });
+        defer a.free(rc);
+
+        const wi = try cli.executeCommandAlloc(a, io, ws, &.{"init"});
+        defer a.free(wi);
+        const ra = try cli.executeCommandAlloc(a, io, ws, &.{ "remote", "add", "origin", rem_ws });
+        defer a.free(ra);
+        try writeDiskFile(io, ws, "a.txt", "base line\n");
+        try writeDiskFile(io, ws, "b.txt", "hello line\n");
+        try writeDiskFile(io, ws, "c.txt", "to delete\n");
+        const c1 = try cli.executeCommandAlloc(a, io, ws, &.{ "commit", "-m", "initial" });
+        defer a.free(c1);
+        const tg = try cli.executeCommandAlloc(a, io, ws, &.{ "tag", "v0.1.0" });
+        defer a.free(tg);
+
+        // Shelved branch draft on `side`
+        const bs = try cli.executeCommandAlloc(a, io, ws, &.{ "branch", "side" });
+        defer a.free(bs);
+        const sws = try cli.executeCommandAlloc(a, io, ws, &.{ "switch", "side" });
+        defer a.free(sws);
+        try writeDiskFile(io, ws, "b.txt", "side draft edit\n");
+
+        // Switch back to `main`, diverge `a.txt` with `other` branch to produce algebraic conflict
+        const swm = try cli.executeCommandAlloc(a, io, ws, &.{ "switch", "main" });
+        defer a.free(swm);
+        const bo = try cli.executeCommandAlloc(a, io, ws, &.{ "branch", "other" });
+        defer a.free(bo);
+        const swo = try cli.executeCommandAlloc(a, io, ws, &.{ "switch", "other" });
+        defer a.free(swo);
+        try writeDiskFile(io, ws, "a.txt", "theirs line\n");
+        const co = try cli.executeCommandAlloc(a, io, ws, &.{ "commit", "-m", "other edit" });
+        defer a.free(co);
+
+        const swm2 = try cli.executeCommandAlloc(a, io, ws, &.{ "switch", "main" });
+        defer a.free(swm2);
+        try writeDiskFile(io, ws, "a.txt", "ours line\n");
+        const cm = try cli.executeCommandAlloc(a, io, ws, &.{ "commit", "-m", "main edit" });
+        defer a.free(cm);
+
+        const wta = try cli.executeCommandAlloc(a, io, ws, &.{ "worktree", "add", "wt-two", wt2_dir, "wt-two" });
+        defer a.free(wta);
+        const mrg = try cli.executeCommandAlloc(a, io, ws, &.{ "merge", "other" });
+        defer a.free(mrg);
+
+        try writeDiskFile(io, ws, "b.txt", "hello line\nadded second line\n");
+        try writeDiskFile(io, ws, "new.txt", "brand new file\n");
+        const rm_out = try cli.executeCommandAlloc(a, io, ws, &.{ "rm", "c.txt" });
+        defer a.free(rm_out);
+
+        // Commands that MUST emit ANSI codes under `--color=always` and omit them under `--no-color`
+        const colored_cmds = [_][]const []const u8{
+            &.{"--color=always"},
+            &.{ "status", "--color=always" },
+            &.{ "status", "-v", "--color=always" },
+            &.{ "status", "-s", "--color=always" },
+            &.{ "branch", "-a", "--color=always" },
+            &.{ "diff", "--stat", "--color=always" },
+            &.{ "log", "--color=always" },
+            &.{ "log", "--stat", "--color=always" },
+            &.{ "log", "--oneline", "--color=always" },
+            &.{ "fsck", "--color=always" },
+            &.{ "oplog", "-n", "3", "--color=always" },
+            &.{ "worktree", "list", "--color=always" },
+            &.{ "draft", "list", "--color=always" },
+            &.{ "draft", "show", "side", "--color=always" },
+            &.{ "tag", "--color=always" },
+            &.{ "blame", "a.txt", "--color=always" },
+            &.{ "search", "line", "--color=always" },
+        };
+        const plain_cmds = [_][]const []const u8{
+            &.{"--no-color"},
+            &.{ "status", "--no-color" },
+            &.{ "status", "-s", "--no-color" },
+            &.{ "branch", "-a", "--no-color" },
+            &.{ "diff", "--stat", "--no-color" },
+            &.{ "log", "--no-color" },
+            &.{ "log", "--stat", "--no-color" },
+            &.{ "log", "--oneline", "--no-color" },
+            &.{ "fsck", "--no-color" },
+            &.{ "oplog", "-n", "3", "--no-color" },
+            &.{ "worktree", "list", "--no-color" },
+            &.{ "draft", "list", "--no-color" },
+            &.{ "draft", "show", "side", "--no-color" },
+            &.{ "tag", "--no-color" },
+            &.{ "blame", "a.txt", "--no-color" },
+            &.{ "search", "line", "--no-color" },
+            &.{ "status", "--json", "--color=always" },
+            &.{ "branch", "--json", "--color=always" },
+            &.{ "log", "--json", "--color=always" },
+            &.{ "fsck", "--json", "--color=always" },
+        };
+
+        for (colored_cmds) |cmd_args| {
+            const out_c = try cli.executeCommandAlloc(a, io, ws, cmd_args);
+            defer a.free(out_c);
+            try std.testing.expect(std.mem.indexOf(u8, out_c, "\x1b[") != null);
+        }
+        for (plain_cmds) |cmd_args| {
+            const out_p = try cli.executeCommandAlloc(a, io, ws, cmd_args);
+            defer a.free(out_p);
+            try std.testing.expect(std.mem.indexOf(u8, out_p, "\x1b[") == null);
+        }
+
+        const log_full = try cli.executeCommandAlloc(a, io, ws, &.{ "log", "--color=always" });
+        defer a.free(log_full);
+        try std.testing.expect(std.mem.indexOf(u8, log_full, "\x1b[1;32m*\x1b[0m \x1b[1;33mcommit c") != null);
+        try std.testing.expect(std.mem.indexOf(u8, log_full, "\x1b[36m|\x1b[0m \x1b[2mAuthor:") != null);
+        try std.testing.expect(std.mem.indexOf(u8, log_full, "\x1b[35m[merge:") != null);
+        try std.testing.expect(std.mem.indexOf(u8, log_full, "\x1b[1;31m[CONFLICTED]\x1b[0m") != null);
+        try std.testing.expect(std.mem.indexOf(u8, log_full, "\x1b[1;33mtag: v0.1.0\x1b[0m") != null);
+    }
+
+    // 3. Colorized `pr`, `task`, and `server` tables
+    {
+        const owner_kp = try (p2p_defaults.Defaults{ .root = home }).user(a, io);
+        const ep_hex = try p2p_prot.hex(a, &owner_kp.public_key.toBytes());
+        defer a.free(ep_hex);
+        const owner_key_file = try std.fs.path.join(a, &.{ home, "user.key" });
+        defer a.free(owner_key_file);
+        const owner_dev_file = try std.fs.path.join(a, &.{ home, "device.json" });
+        defer a.free(owner_dev_file);
+        const dev_out = try cli.executeCommandAllocWithHome(a, io, root, &.{ "peer", "device", owner_key_file, owner_dev_file, "90d" }, home);
+        defer a.free(dev_out);
+
+        const pws = try std.fmt.allocPrint(a, "{s}/pws", .{root});
+        defer a.free(pws);
+        try Io.Dir.cwd().createDirPath(io, pws);
+        const pi = try cli.executeCommandAllocWithHome(a, io, pws, &.{"init"}, home);
+        defer a.free(pi);
+        const ppi = try cli.executeCommandAllocWithHome(a, io, pws, &.{ "peer", "init", owner_key_file }, home);
+        defer a.free(ppi);
+        try writeDiskFile(io, pws, "app.zig", "pub fn main() void {}\n");
+        const pc = try cli.executeCommandAllocWithHome(a, io, pws, &.{ "commit", "-m", "pr init" }, home);
+        defer a.free(pc);
+        const gr = try cli.executeCommandAllocWithHome(a, io, pws, &.{ "peer", "grant", owner_key_file, ep_hex, "maintainer", "proposals/pr1", "90d" }, home);
+        defer a.free(gr);
+        const pb = try cli.executeCommandAllocWithHome(a, io, pws, &.{ "branch", "proposals/pr1" }, home);
+        defer a.free(pb);
+
+        const pr_c = try cli.executeCommandAllocWithHome(a, io, pws, &.{ "pr", "create", "pr1", "-t", "Color PR", "--source", "proposals/pr1", "--target", "main", "--no-push", "--peer=local", "--device", owner_dev_file }, home);
+        defer a.free(pr_c);
+        const tk_c = try cli.executeCommandAllocWithHome(a, io, pws, &.{ "task", "create", "tk1", "Color task", "--peer=local", "--device", owner_dev_file }, home);
+        defer a.free(tk_c);
+
+        const pr_l = try cli.executeCommandAllocWithHome(a, io, pws, &.{ "pr", "list", "--peer=local", "--device", owner_dev_file, "--color=always" }, home);
+        defer a.free(pr_l);
+        try std.testing.expect(std.mem.indexOf(u8, pr_l, "\x1b[32mopen\x1b[0m") != null);
+
+        const pr_s = try cli.executeCommandAllocWithHome(a, io, pws, &.{ "pr", "show", "pr1", "--peer=local", "--device", owner_dev_file, "--color=always" }, home);
+        defer a.free(pr_s);
+        try std.testing.expect(std.mem.indexOf(u8, pr_s, "\x1b[1mProposal pr1\x1b[0m") != null);
+
+        const tk_l = try cli.executeCommandAllocWithHome(a, io, pws, &.{ "task", "list", "--peer=local", "--device", owner_dev_file, "--color=always" }, home);
+        defer a.free(tk_l);
+        try std.testing.expect(std.mem.indexOf(u8, tk_l, "\x1b[33mopen\x1b[0m") != null);
+
+        const tk_s = try cli.executeCommandAllocWithHome(a, io, pws, &.{ "task", "show", "tk1", "--peer=local", "--device", owner_dev_file, "--color=always" }, home);
+        defer a.free(tk_s);
+        try std.testing.expect(std.mem.indexOf(u8, tk_s, "\x1b[1mTask tk1\x1b[0m") != null);
+
+        const srv_dir = try std.fmt.allocPrint(a, "{s}/srv", .{root});
+        defer a.free(srv_dir);
+        const si = try cli.executeCommandAllocWithHome(a, io, root, &.{ "server", "init", "--unclaimed", srv_dir }, home);
+        defer a.free(si);
+        const reg_path = try srv_cli.databasePath(a, io, srv_dir);
+        defer a.free(reg_path);
+        const reg = try srv_reg.Registry.open(a, reg_path);
+        defer reg.close();
+        _ = try reg.submitPairRequest("p1", owner_kp.public_key.toBytes(), @splat(1), "lap", "1111-2222", 10);
+        const cr = try cli.executeCommandAllocWithHome(a, io, srv_dir, &.{ "server", "repo", "create", "demo", ep_hex }, home);
+        defer a.free(cr);
+
+        const sp_c = try cli.executeCommandAllocWithHome(a, io, srv_dir, &.{ "server", "pairs", "--color=always" }, home);
+        defer a.free(sp_c);
+        try std.testing.expect(std.mem.indexOf(u8, sp_c, "\x1b[33mpending\x1b[0m") != null);
+
+        const sr_c = try cli.executeCommandAllocWithHome(a, io, srv_dir, &.{ "server", "repo", "list", "--color=always" }, home);
+        defer a.free(sr_c);
+        try std.testing.expect(std.mem.indexOf(u8, sr_c, "\x1b[32menabled \x1b[0m") != null);
+
+        try srv_ctrl.saveServer(a, io, home, .{ .name = "prod", .server = srv_dir, .endpoint = ep_hex, .address = "", .device_file = owner_dev_file, .user = ep_hex });
+        const spd_c = try cli.executeCommandAllocWithHome(a, io, root, &.{ "server", "paired", "--color=always" }, home);
+        defer a.free(spd_c);
+        try std.testing.expect(std.mem.indexOf(u8, spd_c, "\x1b[1;36mprod\x1b[0m") != null);
     }
 }

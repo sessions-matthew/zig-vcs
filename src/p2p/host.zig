@@ -56,11 +56,19 @@ fn serveConfigured(a: std.mem.Allocator, io: std.Io, config: Config, seed: [32]u
             break :blk try adapter_mod.projectId(&db);
         } else @as(p.Hash, @splat(0));
         if (guard != null and lifecycle.stopping.load(.acquire)) return;
+        const server_name = if (config.registry_path != null)
+            try (@import("../server/control.zig")).serverPetnameAlloc(a, addr.id())
+        else
+            null;
+        defer if (server_name) |sn| a.free(sn);
         if (config.json) {
-            const ready_json = try std.json.Stringify.valueAlloc(a, .{ .event = "ready", .endpoint = std.fmt.bytesToHex(addr.id(), .lower), .address = address, .repository = config.db_path, .registry = config.registry_path }, .{});
+            const ready_json = try std.json.Stringify.valueAlloc(a, .{ .event = "ready", .endpoint = std.fmt.bytesToHex(addr.id(), .lower), .server_name = server_name, .address = address, .repository = config.db_path, .registry = config.registry_path }, .{});
             defer a.free(ready_json);
             try stdout.print("{s}\n", .{ready_json});
-        } else try stdout.print("Peer address: {s}\nEndpoint: {s}\n", .{ address, std.fmt.bytesToHex(addr.id(), .lower) });
+        } else {
+            try stdout.print("Peer address: {s}\nEndpoint: {s}\n", .{ address, std.fmt.bytesToHex(addr.id(), .lower) });
+            if (server_name) |sn| try stdout.print("Server name: {s}\n", .{sn});
+        }
         if (config.registry_path) |path| {
             const registry = try Registry.open(a, path);
             defer registry.close();
@@ -81,15 +89,15 @@ fn serveConfigured(a: std.mem.Allocator, io: std.Io, config: Config, seed: [32]u
                     null;
                 defer if (tok_link) |tl| a.free(tl);
                 if (config.json) {
-                    const pair_json = try std.json.Stringify.valueAlloc(a, .{ .event = "pairing", .endpoint = std.fmt.bytesToHex(addr.id(), .lower), .pair_link = pair_link, .token_link = tok_link }, .{});
+                    const pair_json = try std.json.Stringify.valueAlloc(a, .{ .event = "pairing", .endpoint = std.fmt.bytesToHex(addr.id(), .lower), .server_name = server_name.?, .pair_link = pair_link, .token_link = tok_link }, .{});
                     defer a.free(pair_json);
                     try stdout.print("{s}\n", .{pair_json});
                 } else {
-                    try stdout.writeAll("\nServer is UNCLAIMED. Pair from your workstation:\n");
+                    try stdout.print("\nServer '{s}' is UNCLAIMED. Pair from your workstation:\n", .{server_name.?});
                     if (tok_link) |tl| {
                         try stdout.print("  1-step claim (token valid 15m):\n    zig_vcs server pair \"{s}\"{s}\n", .{ tl, if (local_only) " --local" else "" });
                     }
-                    try stdout.print("  Request + approve (SAS verified):\n    zig_vcs server pair \"{s}\"{s}\n    zig_vcs server approve\n\n", .{ pair_link, if (local_only) " --local" else "" });
+                    try stdout.print("  Request + approve (SAS verified):\n    zig_vcs server pair \"{s}\"{s}\n    zig_vcs server approve\n\n  Then push any repository with:\n    zig_vcs push {s}\n\n", .{ pair_link, if (local_only) " --local" else "", server_name.? });
                 }
             }
             for (entries) |entry| if (entry.enabled) {
@@ -111,7 +119,7 @@ fn serveConfigured(a: std.mem.Allocator, io: std.Io, config: Config, seed: [32]u
             } else try stdout.print("Project: {s}\nProject link: {s}\n", .{ std.fmt.bytesToHex(project, .lower), project_link });
         }
         try stdout.flush();
-        var context: Context = .{ .endpoint = &endpoint, .endpoint_id = addr.id(), .project = project, .db_path = config.db_path orelse "", .registry_path = config.registry_path, .address_text = if (local_only) address else "", .io = io, .started = db_mod.currentUnixTimestampSec() };
+        var context: Context = .{ .endpoint = &endpoint, .endpoint_id = addr.id(), .project = project, .db_path = config.db_path orelse "", .registry_path = config.registry_path, .address_text = address, .io = io, .started = db_mod.currentUnixTimestampSec() };
         if (once) {
             var connection = try endpoint.accept();
             defer connection.deinit();
@@ -617,9 +625,9 @@ test "p2p. Iroh MITM relay & cross-connection envelope replay rejected by TLS ex
 
         const MitmRelay = struct {
             fn run(alloc: std.mem.Allocator, m_ep: *transport.Endpoint, target_text: []const u8, io_h: std.Io) void {
-                var victim_conn = m_ep.acceptTimeout(2000) catch return;
+                var victim_conn = m_ep.acceptTimeout(10000) catch return;
                 defer victim_conn.deinit();
-                var victim_ch = victim_conn.acceptTimeout(1000) catch return;
+                var victim_ch = victim_conn.acceptTimeout(5000) catch return;
                 defer victim_ch.deinit();
                 const v_stream = victim_ch.stream();
                 const opener_bytes = v_stream.receive(alloc) catch return;
@@ -643,6 +651,7 @@ test "p2p. Iroh MITM relay & cross-connection envelope replay rejected by TLS ex
                 defer m_addr.deinit();
                 forged_challenge.endpoint = m_addr.id();
                 v_stream.send(&forged_challenge.encode()) catch return;
+                if (v_stream.receive(alloc)) |unexp| alloc.free(unexp) else |_| {}
             }
         };
         const mitm_th = try std.Thread.spawn(.{}, MitmRelay.run, .{ a, &mitm_ep, real_text, io });

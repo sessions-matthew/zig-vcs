@@ -30,7 +30,8 @@ pub fn main(init: std.process.Init) !void {
     zig_vcs.cli.executeCommandInDirWithTty(gpa, io, ".", args_list.items, stdout, is_tty) catch |err| {
         var stderr_buffer: [4096]u8 = undefined;
         var stderr_file_writer: Io.File.Writer = .init(.stderr(), io, &stderr_buffer);
-        zig_vcs.cli.printCliError(gpa, err, args_list.items, &stderr_file_writer.interface);
+        const stderr_is_tty = Io.File.stderr().isTty(io) catch false;
+        zig_vcs.cli.printCliErrorWithTty(gpa, err, args_list.items, &stderr_file_writer.interface, stderr_is_tty);
         std.process.exit(1);
     };
 }

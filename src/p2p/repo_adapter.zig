@@ -181,6 +181,11 @@ pub const Adapter = struct {
         const current_policy = try loadPolicy(ctx, a);
         const is_admin = current_policy.admin(proof.certificate, now);
         if (count >= p.max_objects and collab.types.durableReceipt(command.action) and !is_admin) return error.ReceiptCapacityExceeded;
+        if (!collab.types.mutation(command.action)) {
+            const result = collab.service.execute(.{ .db = self.db, .allocator = a, .io = self.io, .path = self.path, .policy = current_policy, .proof = proof, .request = request, .now = now, .runtime = self.runtime }, command) catch |err|
+                return collab.store.json(a, .{ .ok = false, .err = @errorName(err) });
+            return collab.store.json(a, .{ .ok = true, .result = try std.json.parseFromSliceLeaky(std.json.Value, a, result, .{}) });
+        }
         // Execute on a private copy: every domain error discards all mutations.
         const snapshot = try self.db.serializeToBytes(a);
         var candidate = try db_mod.RepoDb.deserializeFromBytes(self.db.allocator, snapshot);

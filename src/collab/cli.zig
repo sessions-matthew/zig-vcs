@@ -52,6 +52,7 @@ pub const Caller = struct {
     credentials: identity.Credentials,
     local_network: bool,
     json: bool = false,
+    session: ?*client.Session = null,
     pub fn call(self: Caller, cmd: t.Command, id: ?[16]u8) ![]u8 {
         const payload = try sm.json(self.a, cmd);
         defer self.a.free(payload);
@@ -77,7 +78,7 @@ pub const Caller = struct {
         var seed: p.Hash = undefined;
         try self.io.randomSecure(&seed);
         defer @memset(&seed, 0);
-        const response = try client.exchangePinned(self.a, self.io, seed, if (link.address.len != 0) link.address else try p.hex(self.a, &link.endpoint), self.local_network, self.credentials, request, link.endpoint);
+        const response = try client.exchangePinnedWithSession(self.a, self.io, seed, self.session, if (link.address.len != 0) link.address else try p.hex(self.a, &link.endpoint), self.local_network, self.credentials, request, link.endpoint);
         defer self.a.free(response);
         return self.a.dupe(u8, response[1..]);
     }

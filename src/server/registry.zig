@@ -376,6 +376,19 @@ pub const Registry = struct {
             }
         }
         {
+            const usr_chk = try self.conn.prepare("SELECT status FROM pair_requests WHERE user=? ORDER BY at DESC LIMIT 1;");
+            defer usr_chk.close();
+            try usr_chk.hash(1, user);
+            if (try usr_chk.row()) {
+                const st_txt = try usr_chk.getText(self.allocator, 0);
+                defer self.allocator.free(st_txt);
+                try self.conn.exec("COMMIT;");
+                if (std.mem.eql(u8, st_txt, "approved")) return "approved";
+                if (std.mem.eql(u8, st_txt, "rejected")) return "rejected";
+                return "pending";
+            }
+        }
+        {
             const cnt = try self.conn.prepare("SELECT COUNT(*) FROM pair_requests WHERE status='pending';");
             defer cnt.close();
             if (try cnt.row() and cnt.getInt(0) >= 32) return error.PairQueueFull;

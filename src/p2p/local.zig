@@ -11,6 +11,7 @@ const adapter = @import("repo_adapter.zig");
 const objects = @import("objects.zig");
 const collab = @import("../collab/cli.zig");
 const sync = @import("../collab/sync.zig");
+const control = @import("../server/control.zig");
 const Link = @import("../collab/link.zig").Link;
 const A = std.mem.Allocator;
 const prefix = "local.peer.";
@@ -73,8 +74,9 @@ pub fn execute(backing: A, io: std.Io, workspace: []const u8, raw: []const []con
     const a = arena.allocator();
     var args: std.ArrayList([]const u8) = .empty;
     var json = false;
+    var local_network = false;
     for (raw) |arg| {
-        if (eq(arg, "--json")) json = true else try args.append(a, arg);
+        if (eq(arg, "--json")) json = true else if (eq(arg, "--local")) local_network = true else try args.append(a, arg);
     }
     var ctx = materializer.resolveWorkspaceContext(a, io, workspace) catch |err| {
         if ((eq(cmd, "status") or eq(cmd, "config")) and err == error.FileNotFound) {
@@ -89,21 +91,74 @@ pub fn execute(backing: A, io: std.Io, workspace: []const u8, raw: []const []con
     defer if (lock) |file| file.close(io);
     if (mutation) lock = try host.lockRepository(a, io, ctx.db_path);
     var db = try db_mod.RepoDb.loadFromFile(a, io, ctx.db_path);
-    defer db.deinit();
+    var db_alive = true;
+    defer if (db_alive) db.deinit();
     if (eq(cmd, "add")) {
-        if (args.items.len < 3 or args.items.len > 5) return error.InvalidPeerArguments;
-        const config_key = try key(a, args.items[1]);
+        if (args.items.len < 2 or args.items.len > 5) return error.InvalidPeerArguments;
+        const peer_name = args.items[1];
+        const config_key = try key(a, peer_name);
         if (db.getConfig(config_key) != null) return error.PeerAlreadyExists;
+        const cur_branch = try a.dupe(u8, db.branches.items[db.worktrees.items[ctx.wt_id].branch_id].name);
+
+        const is_raw_link = args.items.len >= 3 and std.mem.startsWith(u8, args.items[2], "zigvcs://");
+        if (!is_raw_link) {
+            if (args.items.len > 4) return error.InvalidPeerArguments;
+            const branch = if (args.items.len == 4) args.items[3] else cur_branch;
+            if (!p.validBranch(branch)) return error.InvalidBranch;
+
+            var server_name: []const u8 = peer_name;
+            var repo_name: []const u8 = "";
+            if (args.items.len == 2) {
+                repo_name = try control.defaultRepoNameFromWorkspace(a, io, ctx.worktree_dir);
+            } else if (control.parseServerRepoSpec(args.items[2])) |spec| {
+                server_name = spec.server;
+                repo_name = spec.repo;
+            } else {
+                repo_name = args.items[2];
+            }
+
+            db_alive = false;
+            db.deinit();
+            if (lock) |file| {
+                file.close(io);
+                lock = null;
+            }
+
+            const ensured = try control.ensureRemoteRepoForPush(a, io, home, server_name, repo_name, branch, local_network);
+            const cert = try keys.readDevice(a, io, ensured.server.device_file);
+            const value: Peer = .{
+                .link = ensured.link,
+                .device_file = ensured.server.device_file,
+                .user = try p.hex(a, &cert.certificate.user),
+                .device = try p.hex(a, &cert.certificate.device),
+                .branch = branch,
+            };
+
+            lock = try host.lockRepository(a, io, ctx.db_path);
+            db = try db_mod.RepoDb.loadFromFile(a, io, ctx.db_path);
+            db_alive = true;
+            if (db.getConfig(config_key) != null) return error.PeerAlreadyExists;
+            try db.setConfig(config_key, try std.json.Stringify.valueAlloc(a, value, .{}));
+            try db.saveToFile(io, ctx.db_path);
+            if (json) {
+                try printValue(a, out, .{ .ok = true, .name = peer_name, .server = ensured.server.name, .repository = repo_name, .created = ensured.created }, true);
+            } else {
+                try out.print("Added peer '{s}' -> {s}/{s} (branch '{s}').\n", .{ peer_name, ensured.server.name, repo_name, branch });
+            }
+            return true;
+        }
+
+        if (args.items.len < 3 or args.items.len > 5) return error.InvalidPeerArguments;
         _ = try Link.parse(args.items[2]);
         const device_path = if (args.items.len >= 4) try std.Io.Dir.cwd().realPathFileAlloc(io, args.items[3], a) else try (defaults_mod.Defaults{ .root = home }).deviceFile(a, io);
         try keys.ensureOutsideCheckout(a, io, device_path);
         const cert = try keys.readDevice(a, io, device_path);
-        const branch = if (args.items.len == 5) args.items[4] else db.branches.items[db.worktrees.items[ctx.wt_id].branch_id].name;
+        const branch = if (args.items.len == 5) args.items[4] else cur_branch;
         if (!p.validBranch(branch)) return error.InvalidBranch;
         const value: Peer = .{ .link = args.items[2], .device_file = device_path, .user = try p.hex(a, &cert.certificate.user), .device = try p.hex(a, &cert.certificate.device), .branch = branch };
         try db.setConfig(config_key, try std.json.Stringify.valueAlloc(a, value, .{}));
         try db.saveToFile(io, ctx.db_path);
-        if (json) try printValue(a, out, .{ .ok = true, .name = args.items[1] }, true) else try out.print("Added peer '{s}' for branch '{s}'.\n", .{ args.items[1], branch });
+        if (json) try printValue(a, out, .{ .ok = true, .name = peer_name }, true) else try out.print("Added peer '{s}' for branch '{s}'.\n", .{ peer_name, branch });
     } else if (eq(cmd, "remove")) {
         if (args.items.len != 2) return error.InvalidPeerArguments;
         const peer = try resolve(a, &db, args.items[1]);
@@ -124,7 +179,7 @@ pub fn execute(backing: A, io: std.Io, workspace: []const u8, raw: []const []con
                 const link = try Link.parse(entry.connection.link);
                 try out.print("{s}  {s}  {s}  {s}\n", .{ entry.name, entry.connection.branch, std.fmt.bytesToHex(link.project, .lower)[0..12], std.fmt.bytesToHex(link.endpoint, .lower)[0..12] });
             }
-            if (peers.items.len == 0) try out.writeAll("No named peers. Use 'peer add <name> <link>'.\n");
+            if (peers.items.len == 0) try out.writeAll("No named peers. Run 'zig_vcs push <server>' or 'zig_vcs peer add <server> [repo]'.\n");
         }
     } else if (eq(cmd, "config")) {
         if (args.items.len > 2) return error.InvalidPeerArguments;
@@ -173,6 +228,131 @@ pub fn execute(backing: A, io: std.Io, workspace: []const u8, raw: []const []con
     return true;
 }
 
+pub fn upsertPeerAndRefreshPending(
+    backing: A,
+    io: std.Io,
+    workspace: []const u8,
+    peer_name: []const u8,
+    new_link: []const u8,
+    device_file: []const u8,
+    branch: []const u8,
+) !void {
+    var arena = std.heap.ArenaAllocator.init(backing);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const config_key = try key(a, peer_name);
+    const new_parsed = try Link.parse(new_link);
+    const device_path = try std.Io.Dir.cwd().realPathFileAlloc(io, device_file, a);
+    try keys.ensureOutsideCheckout(a, io, device_path);
+    const cert = try keys.readDevice(a, io, device_path);
+    if (!p.validBranch(branch)) return error.InvalidBranch;
+
+    var ctx = try materializer.resolveWorkspaceContext(a, io, workspace);
+    defer ctx.deinit(a);
+    const lock = try host.lockRepository(a, io, ctx.db_path);
+    defer lock.close(io);
+    var db = try db_mod.RepoDb.loadFromFile(a, io, ctx.db_path);
+    defer db.deinit();
+
+    const PendingUpdate = struct {
+        old_key: []const u8,
+        old_scope: []const u8,
+        new_key: ?[]const u8,
+        new_scope: ?[]const u8,
+        new_json: ?[]const u8,
+        drop_noop: bool,
+    };
+    var updates: std.ArrayList(PendingUpdate) = .empty;
+    for (db.configs.items) |cfg| {
+        if (!std.mem.startsWith(u8, cfg.name, "local.pending.")) continue;
+        var pending = std.json.parseFromSliceLeaky(sync.Pending, a, cfg.path, .{ .allocate = .alloc_always }) catch continue;
+        const old_parsed = Link.parse(pending.address) catch continue;
+        if (!p.eql(old_parsed.project, new_parsed.project) or !p.eql(old_parsed.endpoint, new_parsed.endpoint)) continue;
+        const old_scope = cfg.name["local.pending.".len..];
+        if (!pending.creating and std.mem.eql(u8, pending.base, pending.head)) {
+            try updates.append(a, .{
+                .old_key = try a.dupe(u8, cfg.name),
+                .old_scope = try a.dupe(u8, old_scope),
+                .new_key = null,
+                .new_scope = null,
+                .new_json = null,
+                .drop_noop = true,
+            });
+            continue;
+        }
+        if (pending.seed or eq(pending.address, new_link)) continue;
+        pending.address = new_link;
+        const new_scope = try p.hex(a, &p.hash(try std.fmt.allocPrint(
+            a,
+            "{s}:{s}:{s}:{s}:{s}:{s}",
+            .{ new_link, pending.branch, pending.device, if (!pending.download) pending.id else "download", "", pending.proposal },
+        )));
+        try updates.append(a, .{
+            .old_key = try a.dupe(u8, cfg.name),
+            .old_scope = try a.dupe(u8, old_scope),
+            .new_key = try std.fmt.allocPrint(a, "local.pending.{s}", .{new_scope}),
+            .new_scope = new_scope,
+            .new_json = try std.json.Stringify.valueAlloc(a, pending, .{}),
+            .drop_noop = false,
+        });
+    }
+    for (updates.items) |u| {
+        const old_file = try std.fmt.allocPrint(a, "{s}.pending-{s}", .{ ctx.db_path, u.old_scope });
+        if (u.drop_noop) {
+            _ = db.unsetConfig(u.old_key);
+            std.Io.Dir.cwd().deleteFile(io, old_file) catch {};
+        } else if (u.new_key) |nk| {
+            const new_file = try std.fmt.allocPrint(a, "{s}.pending-{s}", .{ ctx.db_path, u.new_scope.? });
+            std.Io.Dir.rename(std.Io.Dir.cwd(), old_file, std.Io.Dir.cwd(), new_file, io) catch {};
+            _ = db.unsetConfig(u.old_key);
+            try db.setConfig(nk, u.new_json.?);
+        }
+    }
+
+    const value: Peer = .{
+        .link = new_link,
+        .device_file = device_path,
+        .user = try p.hex(a, &cert.certificate.user),
+        .device = try p.hex(a, &cert.certificate.device),
+        .branch = branch,
+    };
+    try db.setConfig(config_key, try std.json.Stringify.valueAlloc(a, value, .{}));
+    try db.saveToFile(io, ctx.db_path);
+}
+
+pub fn renamePeerInWorkspace(
+    backing: A,
+    io: std.Io,
+    workspace: []const u8,
+    old_name: []const u8,
+    new_name: []const u8,
+    expected_endpoint_hex: []const u8,
+) !bool {
+    if (eq(old_name, new_name)) return false;
+    var arena = std.heap.ArenaAllocator.init(backing);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const old_key = try key(a, old_name);
+    const new_key = try key(a, new_name);
+    var ctx = materializer.resolveWorkspaceContext(a, io, workspace) catch return false;
+    defer ctx.deinit(a);
+    const lock = host.lockRepository(a, io, ctx.db_path) catch return false;
+    defer lock.close(io);
+    var db = db_mod.RepoDb.loadFromFile(a, io, ctx.db_path) catch return false;
+    defer db.deinit();
+    const raw = db.getConfig(old_key) orelse return false;
+    if (db.getConfig(new_key) != null) return false;
+    const peer = resolve(a, &db, old_name) catch return false;
+    const link = Link.parse(peer.link) catch return false;
+    const ep_hex = try p.hex(a, &link.endpoint);
+    if (!eq(ep_hex, expected_endpoint_hex)) return false;
+    const saved = try a.dupe(u8, raw);
+    _ = db.unsetConfig(old_key);
+    try db.setConfig(new_key, saved);
+    try db.saveToFile(io, ctx.db_path);
+    return true;
+}
+
 /// Names select saved, pinned connections. Publication defaults never force-replace history.
 pub fn syncNamed(backing: A, io: std.Io, workspace: []const u8, args: []const []const u8, out: *std.Io.Writer) !bool {
     const is_pull = eq(args[0], "pull");
@@ -215,7 +395,7 @@ pub fn syncNamed(backing: A, io: std.Io, workspace: []const u8, args: []const []
             defer db.deinit();
             for (db.configs.items) |cfg| if (std.mem.startsWith(u8, cfg.name, "local.pending.")) {
                 const pending = try std.json.parseFromSliceLeaky(sync.Pending, a, cfg.path, .{ .allocate = .alloc_always });
-                if (!pending.download and !pending.seed and eq(pending.address, peer.link) and eq(pending.branch, branch) and eq(pending.device, try p.hex(a, &cert.certificate.device))) {
+                if (!pending.download and !pending.seed and (pending.creating or !eq(pending.base, pending.head)) and eq(pending.address, peer.link) and eq(pending.branch, branch) and eq(pending.device, try p.hex(a, &cert.certificate.device))) {
                     id = pending.id;
                     expected = if (pending.creating) "-" else pending.base;
                     break;
@@ -239,7 +419,16 @@ pub fn syncNamed(backing: A, io: std.Io, workspace: []const u8, args: []const []
                     remote = @intCast(i);
                     break;
                 };
-                if (remote == null or !db.isCommitAncestor(remote.?, db.branches.items[target].head_commit)) return error.PeerFetchRequired;
+                const head_cid = db.branches.items[target].head_commit;
+                if (remote == null or !db.isCommitAncestor(remote.?, head_cid)) return error.PeerFetchRequired;
+                if (p.eql(hashes[head_cid], try p.parseHash(expected))) {
+                    if (json) {
+                        try out.print("{s}\n", .{try std.json.Stringify.valueAlloc(a, .{ .ok = true, .operation = "publish", .head = expected, .bytes = @as(u64, 0), .up_to_date = true, .checkout_preserved = true }, .{})});
+                    } else {
+                        try out.print("Everything up-to-date on '{s}' (branch '{s}').\n", .{ args[1], branch });
+                    }
+                    return true;
+                }
             }
             var nonce: [16]u8 = undefined;
             try io.randomSecure(&nonce);

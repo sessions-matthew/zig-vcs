@@ -34,6 +34,7 @@ const CommonOpts = struct {
     json: bool = false,
     request_id: ?[16]u8 = null,
     help: bool = false,
+    color: bool = false,
 };
 
 const ResolvedEndpoint = struct {
@@ -265,13 +266,18 @@ pub fn execute(backing: A, io: std.Io, workspace: []const u8, args: []const []co
 }
 
 pub fn executeWithHome(backing: A, io: std.Io, workspace: []const u8, args: []const []const u8, out: *std.Io.Writer, home: []const u8) !void {
+    return executeWithHomeAndColor(backing, io, workspace, args, out, home, false);
+}
+
+pub fn executeWithHomeAndColor(backing: A, io: std.Io, workspace: []const u8, args: []const []const u8, out: *std.Io.Writer, home: []const u8, use_color: bool) !void {
     if (args.len == 0 or !handlesCommand(args[0])) return error.UnknownCommand;
     var arena = std.heap.ArenaAllocator.init(backing);
     defer arena.deinit();
     const a = arena.allocator();
 
     const parsed = try parseCommonAndRest(a, args[1..]);
-    const opts = parsed.opts;
+    var opts = parsed.opts;
+    opts.color = use_color;
     const rest = parsed.rest;
 
     if (opts.help) {
@@ -316,31 +322,48 @@ fn handleProposal(
             try out.writeAll("No proposals found.\n");
             return;
         }
-        try out.writeAll("ID                STATE    BRANCHES                  VER  CANDIDATE   TITLE\n");
+        if (opts.color) {
+            try out.writeAll("\x1b[1mID                STATE    BRANCHES                  VER  CANDIDATE   TITLE\x1b[0m\n");
+        } else {
+            try out.writeAll("ID                STATE    BRANCHES                  VER  CANDIDATE   TITLE\n");
+        }
         for (page.items) |pr| {
+            const state_str = @tagName(pr.state);
+            const state_color = if (!opts.color) "" else switch (pr.state) {
+                .open => "\x1b[32m",
+                .merged => "\x1b[35m",
+                .closed => "\x1b[31m",
+            };
+            const c_rst = if (opts.color) "\x1b[0m" else "";
             const cand_str: []const u8 = if (pr.conflicted)
                 "conflicted"
             else if (pr.candidate.len >= 8)
                 pr.candidate[0..8]
             else
                 "-";
+            const cand_color = if (opts.color and pr.conflicted) "\x1b[1;31m" else if (opts.color and pr.candidate.len >= 8) "\x1b[36m" else "";
             const branches = try std.fmt.allocPrint(a, "{s}->{s}", .{ pr.source, pr.target });
-            try out.print("{s: <16}  {s: <7}  {s: <24}  v{d: <2}  {s: <10}  {s}\n", .{
-                pr.id,
-                @tagName(pr.state),
-                branches,
-                pr.version,
-                cand_str,
-                pr.title,
-            });
+            try out.print("{s: <16}  {s}{s}{s}", .{ pr.id, state_color, state_str, if (state_color.len != 0) c_rst else "" });
+            try out.splatByteAll(' ', 7 - @min(7, state_str.len));
+            try out.print("  {s: <24}  v{d: <2}  {s}{s}{s}", .{ branches, pr.version, cand_color, cand_str, if (cand_color.len != 0) c_rst else "" });
+            try out.splatByteAll(' ', 10 - @min(10, cand_str.len));
+            try out.print("  {s}\n", .{pr.title});
         }
     } else if (std.mem.eql(u8, sub, "show")) {
         const id = try requireId(if (tail.len > 0) tail[0] else null);
         const pr = try caller.result(.{ .action = .proposal_show, .id = id }, null, t.Proposal);
         if (opts.json) return printJson(a, out, pr);
+        const state_str = @tagName(pr.state);
+        const state_color = if (!opts.color) "" else switch (pr.state) {
+            .open => "\x1b[32m",
+            .merged => "\x1b[35m",
+            .closed => "\x1b[31m",
+        };
+        const c_rst = if (opts.color) "\x1b[0m" else "";
+        const c_bold = if (opts.color) "\x1b[1m" else "";
         try out.print(
-            "Proposal {s} ({s}, v{d}, rev {d})\n  Title     : {s}\n  Branches  : {s} -> {s}\n  Head      : {s}\n  Candidate : {s} (conflicted={any})\n",
-            .{ pr.id, @tagName(pr.state), pr.version, pr.revision, pr.title, pr.source, pr.target, pr.head, if (pr.candidate.len != 0) pr.candidate else "(not prepared)", pr.conflicted },
+            "{s}Proposal {s}{s} ({s}{s}{s}, v{d}, rev {d})\n  Title     : {s}\n  Branches  : {s} -> {s}\n  Head      : {s}\n  Candidate : {s} (conflicted={any})\n",
+            .{ c_bold, pr.id, c_rst, state_color, state_str, if (state_color.len != 0) c_rst else "", pr.version, pr.revision, pr.title, pr.source, pr.target, pr.head, if (pr.candidate.len != 0) pr.candidate else "(not prepared)", pr.conflicted },
         );
     } else if (std.mem.eql(u8, sub, "create")) {
         var id_opt: ?[]const u8 = null;
@@ -582,15 +605,26 @@ fn handleTask(a: A, io: std.Io, caller: cli.Caller, opts: CommonOpts, rest: []co
             try out.writeAll("No tasks found.\n");
             return;
         }
-        try out.writeAll("ID                STATE   VER  BRANCH          TITLE\n");
+        if (opts.color) {
+            try out.writeAll("\x1b[1mID                STATE   VER  BRANCH          TITLE\x1b[0m\n");
+        } else {
+            try out.writeAll("ID                STATE   VER  BRANCH          TITLE\n");
+        }
         for (page.items) |tk| {
-            try out.print("{s: <16}  {s: <6}  v{d: <2}  {s: <14}  {s}\n", .{ tk.id, tk.state, tk.version, tk.branch, tk.title });
+            const st_c = if (!opts.color) "" else if (std.mem.eql(u8, tk.state, "open")) "\x1b[33m" else if (std.mem.eql(u8, tk.state, "done") or std.mem.eql(u8, tk.state, "closed")) "\x1b[32m" else "\x1b[36m";
+            const c_rst = if (opts.color and st_c.len != 0) "\x1b[0m" else "";
+            try out.print("{s: <16}  {s}{s}{s}", .{ tk.id, st_c, tk.state, c_rst });
+            try out.splatByteAll(' ', 6 - @min(6, tk.state.len));
+            try out.print("  v{d: <2}  {s: <14}  {s}\n", .{ tk.version, tk.branch, tk.title });
         }
     } else if (std.mem.eql(u8, sub, "show")) {
         const id = try requireId(if (tail.len > 0) tail[0] else null);
         const tk = try caller.result(.{ .action = .task_show, .id = id }, null, t.Task);
         if (opts.json) return printJson(a, out, tk);
-        try out.print("Task {s} ({s}, v{d})\n  Title    : {s}\n  Branch   : {s}\n  Assignee : {s}\n", .{ tk.id, tk.state, tk.version, tk.title, tk.branch, tk.assignee });
+        const st_c = if (!opts.color) "" else if (std.mem.eql(u8, tk.state, "open")) "\x1b[33m" else if (std.mem.eql(u8, tk.state, "done") or std.mem.eql(u8, tk.state, "closed")) "\x1b[32m" else "\x1b[36m";
+        const c_rst = if (opts.color and st_c.len != 0) "\x1b[0m" else "";
+        const c_bold = if (opts.color) "\x1b[1m" else "";
+        try out.print("{s}Task {s}{s} ({s}{s}{s}, v{d})\n  Title    : {s}\n  Branch   : {s}\n  Assignee : {s}\n", .{ c_bold, tk.id, if (opts.color) "\x1b[0m" else "", st_c, tk.state, c_rst, tk.version, tk.title, tk.branch, tk.assignee });
     } else if (std.mem.eql(u8, sub, "create")) {
         const id = try requireId(if (tail.len > 0) tail[0] else null);
         const title = if (tail.len > 1) tail[1] else return error.InvalidPeerArguments;

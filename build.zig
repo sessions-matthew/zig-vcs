@@ -32,10 +32,15 @@ pub fn build(b: *std.Build) void {
         else => "libiroh_c_ffi.so",
     };
     const cached_library = b.pathJoin(&.{ cached_iroh_dir, iroh_filename });
-    // Reconfigure when one-time dependency setup adds or replaces the library.
-    b.dependOnFileMetadata(.{ .cwd_relative = cached_library });
+    const installed_iroh_dir = (b.root.joinString(b.allocator, "zig-out/lib") catch @panic("OOM"));
+    const installed_library = b.pathJoin(&.{ installed_iroh_dir, iroh_filename });
     const cached_iroh = if (std.Io.Dir.cwd().access(b.graph.io, cached_library, .{})) |_| true else |_| false;
-    const iroh_dir = supplied_iroh_dir orelse if (cached_iroh) cached_iroh_dir else null;
+    if (cached_iroh) {
+        // Reconfigure when one-time dependency setup replaces the library.
+        b.dependOnFileMetadata(.{ .cwd_relative = cached_library });
+    }
+    const installed_iroh = if (!cached_iroh) (if (std.Io.Dir.cwd().access(b.graph.io, installed_library, .{})) |_| true else |_| false) else false;
+    const iroh_dir = supplied_iroh_dir orelse if (cached_iroh) cached_iroh_dir else if (installed_iroh) installed_iroh_dir else null;
     const iroh = b.option(bool, "iroh", "Enable Iroh (auto-enabled when the library is available)") orelse (iroh_dir != null);
     p2p_options.addOption(bool, "iroh", iroh);
 
@@ -58,6 +63,17 @@ pub fn build(b: *std.Build) void {
                     m.addLibraryPath(.{ .cwd_relative = path });
                     m.addRPath(.{ .cwd_relative = path });
                 }
+                if (m.resolved_target) |rt| switch (rt.result.os.tag) {
+                    .macos => {
+                        m.addRPathSpecial("@executable_path");
+                        m.addRPathSpecial("@executable_path/../lib");
+                    },
+                    .linux => {
+                        m.addRPathSpecial("$ORIGIN");
+                        m.addRPathSpecial("$ORIGIN/../lib");
+                    },
+                    else => {},
+                };
                 m.linkSystemLibrary("iroh_c_ffi", .{});
             }
         }
@@ -111,6 +127,13 @@ pub fn build(b: *std.Build) void {
     // step). By default the install prefix is `zig-out/` but can be overridden
     // by passing `--prefix` or `-p`.
     b.installArtifact(exe);
+    if (iroh) {
+        if (iroh_dir) |dir| {
+            if (!std.mem.eql(u8, dir, installed_iroh_dir)) {
+                b.getInstallStep().dependOn(&b.addInstallLibFile(.{ .cwd_relative = b.pathJoin(&.{ dir, iroh_filename }) }, iroh_filename).step);
+            }
+        }
+    }
 
     // This creates a top level step. Top level steps have a name and can be
     // invoked by name when running `zig build` (e.g. `zig build run`).
