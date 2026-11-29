@@ -19,7 +19,7 @@ pub fn rootPath(a: A) ![]u8 {
     if (!std.fs.path.isAbsolute(path)) return error.InvalidPeerHome;
     return path;
 }
-pub fn privateDirectory(a: A, io: std.Io, path: []const u8) ![]u8 {
+pub fn privateDirectory(a: A, io: std.Io, path: []const u8) ![:0]u8 {
     _ = try std.Io.Dir.cwd().createDirPathStatus(io, path, .fromMode(0o700));
     return std.Io.Dir.cwd().realPathFileAlloc(io, path, a);
 }

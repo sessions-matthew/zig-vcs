@@ -25,15 +25,18 @@ pub fn serveManager(a: std.mem.Allocator, io: std.Io, registry_path: []const u8,
     return serveManagerOutput(a, io, registry_path, seed, local_only, once, stdout, false);
 }
 pub fn serveManagerOutput(a: std.mem.Allocator, io: std.Io, registry_path: []const u8, seed: [32]u8, local_only: bool, once: bool, stdout: *std.Io.Writer, json: bool) !void {
+    return serveManagerWithPairing(a, io, registry_path, seed, local_only, once, stdout, json, null);
+}
+pub fn serveManagerWithPairing(a: std.mem.Allocator, io: std.Io, registry_path: []const u8, seed: [32]u8, local_only: bool, once: bool, stdout: *std.Io.Writer, json: bool, pair_token: ?[]const u8) !void {
     if (comptime !options.iroh) return error.IrohDisabled;
     const lock = try lockRepository(a, io, registry_path);
     defer lock.close(io);
     const registry = try Registry.open(a, registry_path);
     defer registry.close();
     try registry.recover();
-    return serveConfigured(a, io, .{ .registry_path = registry_path, .json = json }, seed, local_only, once, stdout);
+    return serveConfigured(a, io, .{ .registry_path = registry_path, .json = json, .pair_token = pair_token }, seed, local_only, once, stdout);
 }
-const Config = struct { db_path: ?[]const u8 = null, registry_path: ?[]const u8 = null, json: bool = false };
+const Config = struct { db_path: ?[]const u8 = null, registry_path: ?[]const u8 = null, json: bool = false, pair_token: ?[]const u8 = null };
 fn serveConfigured(a: std.mem.Allocator, io: std.Io, config: Config, seed: [32]u8, local_only: bool, once: bool, stdout: *std.Io.Writer) !void {
     if (comptime !options.iroh) return error.IrohDisabled else {
         var guard: ?lifecycle.Guard = if (!once) try lifecycle.Guard.install() else null;
@@ -61,10 +64,33 @@ fn serveConfigured(a: std.mem.Allocator, io: std.Io, config: Config, seed: [32]u
         if (config.registry_path) |path| {
             const registry = try Registry.open(a, path);
             defer registry.close();
+            const meta = try registry.meta(a);
+            defer meta.deinit(a);
             const entries = try registry.list(a);
             defer {
                 for (entries) |entry| entry.deinit(a);
                 a.free(entries);
+            }
+            if (!Registry.isClaimed(meta)) {
+                const control = @import("../server/control.zig");
+                const pair_link = try (control.ServerLink{ .endpoint = addr.id(), .address = if (local_only) address else "" }).format(a);
+                defer a.free(pair_link);
+                const tok_link: ?[]u8 = if (config.pair_token) |tok|
+                    try (control.ServerLink{ .endpoint = addr.id(), .token = tok, .address = if (local_only) address else "" }).format(a)
+                else
+                    null;
+                defer if (tok_link) |tl| a.free(tl);
+                if (config.json) {
+                    const pair_json = try std.json.Stringify.valueAlloc(a, .{ .event = "pairing", .endpoint = std.fmt.bytesToHex(addr.id(), .lower), .pair_link = pair_link, .token_link = tok_link }, .{});
+                    defer a.free(pair_json);
+                    try stdout.print("{s}\n", .{pair_json});
+                } else {
+                    try stdout.writeAll("\nServer is UNCLAIMED. Pair from your workstation:\n");
+                    if (tok_link) |tl| {
+                        try stdout.print("  1-step claim (token valid 15m):\n    zig_vcs server pair \"{s}\"{s}\n", .{ tl, if (local_only) " --local" else "" });
+                    }
+                    try stdout.print("  Request + approve (SAS verified):\n    zig_vcs server pair \"{s}\"{s}\n    zig_vcs server approve\n\n", .{ pair_link, if (local_only) " --local" else "" });
+                }
             }
             for (entries) |entry| if (entry.enabled) {
                 const link = try (@import("../collab/link.zig").Link{ .project = entry.project, .endpoint = addr.id(), .address = if (local_only) address else "" }).format(a);
@@ -85,7 +111,7 @@ fn serveConfigured(a: std.mem.Allocator, io: std.Io, config: Config, seed: [32]u
             } else try stdout.print("Project: {s}\nProject link: {s}\n", .{ std.fmt.bytesToHex(project, .lower), project_link });
         }
         try stdout.flush();
-        var context: Context = .{ .endpoint = &endpoint, .endpoint_id = addr.id(), .project = project, .db_path = config.db_path orelse "", .registry_path = config.registry_path, .io = io, .started = db_mod.currentUnixTimestampSec() };
+        var context: Context = .{ .endpoint = &endpoint, .endpoint_id = addr.id(), .project = project, .db_path = config.db_path orelse "", .registry_path = config.registry_path, .address_text = if (local_only) address else "", .io = io, .started = db_mod.currentUnixTimestampSec() };
         if (once) {
             var connection = try endpoint.accept();
             defer connection.deinit();
@@ -113,6 +139,7 @@ const Context = if (options.iroh) struct {
     project: p.Hash,
     db_path: []const u8,
     registry_path: ?[]const u8 = null,
+    address_text: []const u8 = "",
     io: std.Io,
     active: std.atomic.Value(u64) = .init(0),
     requests: std.atomic.Value(u64) = .init(0),
@@ -169,6 +196,13 @@ const Context = if (options.iroh) struct {
                 entry.deinit(a);
             };
             const db_path = if (self.registry_path) |path| routed: {
+                if (p.eql(verified.request.project, @splat(0))) {
+                    if (verified.request.operation != .rpc) break :blk try a.dupe(u8, &.{@backingInt(p.Status.invalid_request)});
+                    break :blk @import("../server/control.zig").dispatch(a, self.io, path, self.endpoint_id, self.address_text, verified, now) catch |err| {
+                        std.log.warn("server control: {s}", .{@errorName(err)});
+                        break :blk try a.dupe(u8, &.{@backingInt(p.Status.invalid_request)});
+                    };
+                }
                 const reg = try Registry.open(a, path);
                 defer reg.close();
                 route = reg.admit(a, verified.request.project) catch |err| switch (err) {

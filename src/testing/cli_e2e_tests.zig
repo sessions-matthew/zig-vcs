@@ -89,7 +89,7 @@ test "CLI E2E Matrix 1: init, status (default/-s/--short/--json), fsck (default/
             "bisect",      "search",   "log",      "diff",       "draft",   "worktree",
             "undo",        "redo",     "oplog",    "fsck",       "gc",      "clone",
             "remote",      "fetch",    "pull",     "push",       "archive", "git-export",
-            "git-import",  "pr",       "task",     "join",       "invite",
+            "git-import",  "pr",       "task",     "join",       "invite",    "server",
         };
         for (help_topics) |t_name| {
             const h_txt = try cli.executeCommandAlloc(gpa, io, ws, &.{ "help", t_name });

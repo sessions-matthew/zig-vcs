@@ -1700,3 +1700,460 @@ test "Audit 15: Unified CLI UX — zigvcs:// clone/pull/push, origin/main refs, 
     srv_stopped = true;
     if (srv_err) |e| return e;
 }
+
+test "Audit 16: Server setup UX — unclaimed 'server up', request/approve SAS pairing, 1-step token claim, remote lifecycle, push auto-create & service install" {
+    if (comptime !@import("p2p_options").iroh) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const srv_cli = @import("../server/cli.zig");
+    const srv_reg = @import("../server/registry.zig").Registry;
+    const srv_ctrl = @import("../server/control.zig");
+    const p2p_life = @import("../p2p/lifecycle.zig");
+    const p2p_def = @import("../p2p/defaults.zig");
+    const p2p_prot = @import("../p2p/protocol.zig");
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+
+    var nonce: [12]u8 = undefined;
+    try io.randomSecure(&nonce);
+    const key_dir = try std.fmt.allocPrint(a, "/private/tmp/zig-vcs-audit16-{s}", .{std.fmt.bytesToHex(nonce, .lower)});
+    defer a.free(key_dir);
+    try Io.Dir.cwd().createDirPath(io, key_dir);
+    defer Io.Dir.cwd().deleteTree(io, key_dir) catch {};
+
+    const owner_home = try std.fmt.allocPrint(a, "{s}/owner_home", .{key_dir});
+    defer a.free(owner_home);
+    const atk_home = try std.fmt.allocPrint(a, "{s}/atk_home", .{key_dir});
+    defer a.free(atk_home);
+    const srv1_dir = try std.fmt.allocPrint(a, "{s}/srv1", .{key_dir});
+    defer a.free(srv1_dir);
+    const srv1_log = try std.fmt.allocPrint(a, "{s}/srv1.jsonl", .{key_dir});
+    defer a.free(srv1_log);
+    const srv2_dir = try std.fmt.allocPrint(a, "{s}/srv2", .{key_dir});
+    defer a.free(srv2_dir);
+    const srv2_log = try std.fmt.allocPrint(a, "{s}/srv2.jsonl", .{key_dir});
+    defer a.free(srv2_log);
+    const laptop_ws = try std.fmt.allocPrint(a, "{s}/my-app", .{root});
+    defer a.free(laptop_ws);
+    try Io.Dir.cwd().createDirPath(io, owner_home);
+    try Io.Dir.cwd().createDirPath(io, atk_home);
+    try Io.Dir.cwd().createDirPath(io, laptop_ws);
+
+    // Ensure distinct laptop and attacker identities exist outside checkouts
+    const owner_kp = try (p2p_def.Defaults{ .root = owner_home }).user(a, io);
+    const atk_kp = try (p2p_def.Defaults{ .root = atk_home }).user(a, io);
+    _ = atk_kp;
+
+    const ServerUpThread = struct {
+        fn run(alloc: std.mem.Allocator, io_h: std.Io, state_d: []const u8, log_p: []const u8, no_tok: bool, home_d: []const u8, err_out: *?anyerror) void {
+            var f = Io.Dir.cwd().createFile(io_h, log_p, .{}) catch |e| {
+                err_out.* = e;
+                return;
+            };
+            defer f.close(io_h);
+            var wbuf: [4096]u8 = undefined;
+            var fw = f.writer(io_h, &wbuf);
+            if (no_tok) {
+                srv_cli.executeInDirectory(alloc, io_h, state_d, &.{ "up", state_d, "--local", "--no-token", "--json" }, &fw.interface, home_d) catch |e| {
+                    err_out.* = e;
+                    return;
+                };
+            } else {
+                srv_cli.executeInDirectory(alloc, io_h, state_d, &.{ "up", state_d, "--local", "--json" }, &fw.interface, home_d) catch |e| {
+                    err_out.* = e;
+                    return;
+                };
+            }
+            fw.interface.flush() catch {};
+        }
+    };
+
+    const waitPairingEvt = struct {
+        const Links = struct { pair_link: []u8, token_link: ?[]u8 };
+        fn poll(alloc: std.mem.Allocator, io_h: std.Io, log_p: []const u8) !Links {
+            const Evt = struct { event: []const u8 = "", pair_link: []const u8 = "", token_link: ?[]const u8 = null };
+            for (0..300) |_| {
+                if (Io.Dir.cwd().readFileAlloc(io_h, log_p, alloc, .limited(65536))) |bytes| {
+                    defer alloc.free(bytes);
+                    var lines = std.mem.splitScalar(u8, bytes, '\n');
+                    while (lines.next()) |line| {
+                        if (std.mem.indexOf(u8, line, "\"event\":\"pairing\"") != null) {
+                            const parsed = try std.json.parseFromSlice(Evt, alloc, line, .{ .ignore_unknown_fields = true });
+                            defer parsed.deinit();
+                            return .{
+                                .pair_link = try alloc.dupe(u8, parsed.value.pair_link),
+                                .token_link = if (parsed.value.token_link) |tl| try alloc.dupe(u8, tl) else null,
+                            };
+                        }
+                    }
+                } else |_| {}
+                io_h.sleep(.fromMilliseconds(15), .awake) catch {};
+            }
+            return error.TimeoutWaitingForPairing;
+        }
+    }.poll;
+
+    // 1. Server #1: Unclaimed `server up --no-token` -> `request -> reject bogus -> zero-ID approve -> pair complete`!
+    var s1_err: ?anyerror = null;
+    const s1_th = try std.Thread.spawn(.{}, ServerUpThread.run, .{ a, io, srv1_dir, srv1_log, true, owner_home, &s1_err });
+    var s1_stopped = false;
+    defer if (!s1_stopped) {
+        p2p_life.stopping.store(true, .release);
+        s1_th.join();
+    };
+
+    const s1_links = try waitPairingEvt(a, io, srv1_log);
+    defer {
+        a.free(s1_links.pair_link);
+        if (s1_links.token_link) |tl| a.free(tl);
+    }
+    try std.testing.expect(s1_links.token_link == null);
+    try std.testing.expect(std.mem.startsWith(u8, s1_links.pair_link, "zigvcs-server://"));
+
+    // Owner submits pair request (pending + SAS code) and rogue user submits a second request
+    const PairResp = struct { id: []const u8 = "", status: []const u8 = "", sas: []const u8 = "", paired: bool = false };
+    const req1_raw = try cli.executeCommandAllocWithHome(a, io, root, &.{ "server", "pair", s1_links.pair_link, "--label", "macbook", "--local", "--json" }, owner_home);
+    defer a.free(req1_raw);
+    const req1 = try std.json.parseFromSlice(PairResp, a, req1_raw, .{ .ignore_unknown_fields = true });
+    defer req1.deinit();
+    try std.testing.expectEqualStrings("pending", req1.value.status);
+    try std.testing.expectEqual(@as(usize, 9), req1.value.sas.len);
+
+    const req2_raw = try cli.executeCommandAllocWithHome(a, io, root, &.{ "server", "pair", s1_links.pair_link, "--label", "rogue", "--local", "--json" }, atk_home);
+    defer a.free(req2_raw);
+    const req2 = try std.json.parseFromSlice(PairResp, a, req2_raw, .{ .ignore_unknown_fields = true });
+    defer req2.deinit();
+
+    // Operator lists requests (`pairs`), rejects the rogue request, then runs zero-ID `approve`!
+    const pairs_txt = try cli.executeCommandAllocWithHome(a, io, srv1_dir, &.{ "server", "pairs" }, owner_home);
+    defer a.free(pairs_txt);
+    try std.testing.expect(std.mem.indexOf(u8, pairs_txt, req1.value.sas) != null);
+    try std.testing.expect(std.mem.indexOf(u8, pairs_txt, "rogue") != null);
+
+    const rej_out = try cli.executeCommandAllocWithHome(a, io, srv1_dir, &.{ "server", "reject", req2.value.id, "--json" }, owner_home);
+    defer a.free(rej_out);
+    const app_out = try cli.executeCommandAllocWithHome(a, io, srv1_dir, &.{ "server", "approve", "--json" }, owner_home);
+    defer a.free(app_out);
+    try std.testing.expect(std.mem.indexOf(u8, app_out, "\"status\":\"approved\"") != null);
+
+    // Owner finishes pairing & saves profile; rogue identity is rejected with `ServerAlreadyClaimed`!
+    const fin_raw = try cli.executeCommandAllocWithHome(a, io, root, &.{ "server", "pair", s1_links.pair_link, "--local", "--json" }, owner_home);
+    defer a.free(fin_raw);
+    try std.testing.expect(std.mem.indexOf(u8, fin_raw, "\"paired\":true") != null);
+    try std.testing.expectError(error.ServerAlreadyClaimed, cli.executeCommandAllocWithHome(a, io, root, &.{ "server", "pair", s1_links.pair_link, "--local", "--json" }, atk_home));
+
+    const paired_list = try cli.executeCommandAllocWithHome(a, io, root, &.{ "server", "paired" }, owner_home);
+    defer a.free(paired_list);
+    try std.testing.expect(std.mem.indexOf(u8, paired_list, "default") != null);
+    const unp_out = try cli.executeCommandAllocWithHome(a, io, root, &.{ "server", "unpair", "default" }, owner_home);
+    defer a.free(unp_out);
+
+    // Verify `srv1` latched `default_owner == owner_kp` cleanly and shut down Server #1
+    {
+        const reg1_path = try srv_cli.databasePath(a, io, srv1_dir);
+        defer a.free(reg1_path);
+        const reg1 = try srv_reg.open(a, reg1_path);
+        defer reg1.close();
+        const m1 = try reg1.meta(a);
+        defer m1.deinit(a);
+        try std.testing.expect(p2p_prot.eql(m1.default_owner, owner_kp.public_key.toBytes()));
+    }
+    p2p_life.stopping.store(true, .release);
+    s1_th.join();
+    s1_stopped = true;
+    if (s1_err) |e| return e;
+
+    // 2. Server #2: Unclaimed `server up` with 15m token -> 1-step `server pair <token_link>` ->
+    //    `zig_vcs init` + `commit` + zero-arg `zig_vcs push --local` auto-create + remote repo lifecycle!
+    var s2_err: ?anyerror = null;
+    const s2_th = try std.Thread.spawn(.{}, ServerUpThread.run, .{ a, io, srv2_dir, srv2_log, false, owner_home, &s2_err });
+    var s2_stopped = false;
+    defer if (!s2_stopped) {
+        p2p_life.stopping.store(true, .release);
+        s2_th.join();
+    };
+
+    const s2_links = try waitPairingEvt(a, io, srv2_log);
+    defer {
+        a.free(s2_links.pair_link);
+        if (s2_links.token_link) |tl| a.free(tl);
+    }
+    try std.testing.expect(s2_links.token_link != null);
+
+    const tok_claim = try cli.executeCommandAllocWithHome(a, io, root, &.{ "server", "pair", s2_links.token_link.?, "--local", "--json" }, owner_home);
+    defer a.free(tok_claim);
+    try std.testing.expect(std.mem.indexOf(u8, tok_claim, "\"paired\":true") != null);
+    // Token replay by rogue fails cleanly
+    try std.testing.expectError(error.ServerAlreadyClaimed, cli.executeCommandAllocWithHome(a, io, root, &.{ "server", "pair", s2_links.token_link.?, "--local", "--json" }, atk_home));
+
+    // Zero-arg `zig_vcs push --local` from a brand new repo auto-creates `my-app` on Server #2 and pushes `main`!
+    {
+        const i_out = try cli.executeCommandAllocWithHome(a, io, laptop_ws, &.{"init"}, owner_home);
+        defer a.free(i_out);
+        const fpath = try std.fmt.allocPrint(a, "{s}/main.zig", .{laptop_ws});
+        defer a.free(fpath);
+        try Io.Dir.cwd().writeFile(io, .{ .sub_path = fpath, .data = "pub fn main() void {}\n" });
+        const c_out = try cli.executeCommandAllocWithHome(a, io, laptop_ws, &.{ "commit", "-m", "initial server push" }, owner_home);
+        defer a.free(c_out);
+        const p_out = try cli.executeCommandAllocWithHome(a, io, laptop_ws, &.{ "push", "--local" }, owner_home);
+        defer a.free(p_out);
+        try std.testing.expect(std.mem.indexOf(u8, p_out, "Created repository 'my-app'") != null);
+    }
+
+    // Off-host remote management (no SSH, no server dir argument!)
+    {
+        const st_rem = try cli.executeCommandAllocWithHome(a, io, root, &.{ "server", "status", "--local" }, owner_home);
+        defer a.free(st_rem);
+        try std.testing.expect(std.mem.indexOf(u8, st_rem, "remote paired server") != null);
+
+        const ls_rem = try cli.executeCommandAllocWithHome(a, io, root, &.{ "server", "repo", "list", "--local" }, owner_home);
+        defer a.free(ls_rem);
+        try std.testing.expect(std.mem.indexOf(u8, ls_rem, "my-app") != null);
+
+        const cr_rem = try cli.executeCommandAllocWithHome(a, io, root, &.{ "server", "repo", "create", "extra", "--local", "--json" }, owner_home);
+        defer a.free(cr_rem);
+        try std.testing.expect(std.mem.indexOf(u8, cr_rem, "zigvcs://") != null);
+
+        const insp_rem = try cli.executeCommandAllocWithHome(a, io, root, &.{ "server", "repo", "inspect", "extra", "--local" }, owner_home);
+        defer a.free(insp_rem);
+        try std.testing.expect(std.mem.indexOf(u8, insp_rem, "health") != null);
+
+        const lim_rem = try cli.executeCommandAllocWithHome(a, io, root, &.{ "server", "repo", "limit", "extra", "3", "--local" }, owner_home);
+        defer a.free(lim_rem);
+        const dis_rem = try cli.executeCommandAllocWithHome(a, io, root, &.{ "server", "repo", "disable", "extra", "--local" }, owner_home);
+        defer a.free(dis_rem);
+        const en_rem = try cli.executeCommandAllocWithHome(a, io, root, &.{ "server", "repo", "enable", "extra", "--local" }, owner_home);
+        defer a.free(en_rem);
+        const dis2_rem = try cli.executeCommandAllocWithHome(a, io, root, &.{ "server", "repo", "disable", "extra", "--local" }, owner_home);
+        defer a.free(dis2_rem);
+        const unreg_rem = try cli.executeCommandAllocWithHome(a, io, root, &.{ "server", "repo", "unregister", "extra", "--local" }, owner_home);
+        defer a.free(unreg_rem);
+
+        // Exercise non-JSON remote creation, `--json` remote lifecycle, named `--server` alias + `push --create --server --repo`
+        const cr2_human = try cli.executeCommandAllocWithHome(a, io, root, &.{ "server", "repo", "create", "extra2", "--local" }, owner_home);
+        defer a.free(cr2_human);
+        try std.testing.expect(std.mem.indexOf(u8, cr2_human, "zigvcs://") != null);
+
+        const rl_json = try cli.executeCommandAllocWithHome(a, io, root, &.{ "server", "repo", "list", "--local", "--json" }, owner_home);
+        defer a.free(rl_json);
+        const insp_json = try cli.executeCommandAllocWithHome(a, io, root, &.{ "server", "repo", "inspect", "extra2", "--local", "--json" }, owner_home);
+        defer a.free(insp_json);
+        const lim_json = try cli.executeCommandAllocWithHome(a, io, root, &.{ "server", "repo", "limit", "extra2", "4", "--local", "--json" }, owner_home);
+        defer a.free(lim_json);
+        const dis_json = try cli.executeCommandAllocWithHome(a, io, root, &.{ "server", "repo", "disable", "extra2", "--local", "--json" }, owner_home);
+        defer a.free(dis_json);
+        const en_json = try cli.executeCommandAllocWithHome(a, io, root, &.{ "server", "repo", "enable", "extra2", "--local", "--json" }, owner_home);
+        defer a.free(en_json);
+        const dis2_json = try cli.executeCommandAllocWithHome(a, io, root, &.{ "server", "repo", "disable", "extra2", "--local", "--json" }, owner_home);
+        defer a.free(dis2_json);
+        const unreg_json = try cli.executeCommandAllocWithHome(a, io, root, &.{ "server", "repo", "unregister", "extra2", "--local", "--json" }, owner_home);
+        defer a.free(unreg_json);
+
+        const pair_work = try cli.executeCommandAllocWithHome(a, io, root, &.{ "server", "pair", s2_links.pair_link, "--name", "work", "--local" }, owner_home);
+        defer a.free(pair_work);
+        try std.testing.expect(std.mem.indexOf(u8, pair_work, "paired:") != null);
+
+        const st_work = try cli.executeCommandAllocWithHome(a, io, root, &.{ "server", "status", "--server", "work", "--local" }, owner_home);
+        defer a.free(st_work);
+        try std.testing.expect(std.mem.indexOf(u8, st_work, "work") != null);
+
+        const second_ws = try std.fmt.allocPrint(a, "{s}/second-ws", .{root});
+        defer a.free(second_ws);
+        try Io.Dir.cwd().createDirPath(io, second_ws);
+        const si = try cli.executeCommandAllocWithHome(a, io, second_ws, &.{"init"}, owner_home);
+        defer a.free(si);
+        const sf = try std.fmt.allocPrint(a, "{s}/lib.zig", .{second_ws});
+        defer a.free(sf);
+        try Io.Dir.cwd().writeFile(io, .{ .sub_path = sf, .data = "pub const x = 42;\n" });
+        const sc = try cli.executeCommandAllocWithHome(a, io, second_ws, &.{ "commit", "-m", "lib v1" }, owner_home);
+        defer a.free(sc);
+        try std.testing.expectError(error.NoPairedServer, cli.executeCommandAllocWithHome(a, io, second_ws, &.{ "push", "--create", "--local" }, atk_home));
+        const sp = try cli.executeCommandAllocWithHome(a, io, second_ws, &.{ "push", "--create", "--server=work", "--repo=custom-app", "--local" }, owner_home);
+        defer a.free(sp);
+        try std.testing.expect(std.mem.indexOf(u8, sp, "Created repository 'custom-app'") != null);
+
+        const pd_json = try cli.executeCommandAllocWithHome(a, io, root, &.{ "server", "paired", "--json" }, owner_home);
+        defer a.free(pd_json);
+        const unp_work = try cli.executeCommandAllocWithHome(a, io, root, &.{ "server", "unpair", "work", "--json" }, owner_home);
+        defer a.free(unp_work);
+    }
+
+    p2p_life.stopping.store(true, .release);
+    s2_th.join();
+    s2_stopped = true;
+    if (s2_err) |e| return e;
+
+    // 3. `server init --unclaimed`, empty `pairs`, `InvalidPairToken`, `server service install` & help/error paths
+    {
+        const srv3_dir = try std.fmt.allocPrint(a, "{s}/srv3", .{key_dir});
+        defer a.free(srv3_dir);
+        const unclaimed_init = try cli.executeCommandAllocWithHome(a, io, root, &.{ "server", "init", "--unclaimed", srv3_dir, "--json" }, owner_home);
+        defer a.free(unclaimed_init);
+        const empty_pairs = try cli.executeCommandAllocWithHome(a, io, srv3_dir, &.{ "server", "pairs" }, owner_home);
+        defer a.free(empty_pairs);
+        try std.testing.expect(std.mem.indexOf(u8, empty_pairs, "No pairing requests.") != null);
+        try std.testing.expectError(error.PairRequestNotFound, cli.executeCommandAllocWithHome(a, io, srv3_dir, &.{ "server", "approve" }, owner_home));
+
+        const reg3_path = try srv_cli.databasePath(a, io, srv3_dir);
+        defer a.free(reg3_path);
+        const reg3 = try srv_reg.open(a, reg3_path);
+        defer reg3.close();
+        try std.testing.expectError(error.InvalidPairToken, reg3.createPairToken("short", 9999999999));
+        try std.testing.expectError(error.InvalidPairToken, reg3.claimWithToken("missing-token", owner_kp.public_key.toBytes(), "x", 100));
+        try reg3.createPairToken("expiredtok123456", 50);
+        try std.testing.expectError(error.InvalidPairToken, reg3.claimWithToken("expiredtok123456", owner_kp.public_key.toBytes(), "x", 100));
+
+        const dev_a: [32]u8 = @splat(11);
+        const user_b: [32]u8 = @splat(22);
+        const dev_b: [32]u8 = @splat(33);
+        try std.testing.expectEqualStrings("pending", try reg3.submitPairRequest("req-1", owner_kp.public_key.toBytes(), dev_a, "laptop", "1111-2222", 10));
+        try std.testing.expectEqualStrings("pending", try reg3.submitPairRequest("req-1", owner_kp.public_key.toBytes(), dev_a, "laptop", "1111-2222", 10));
+        try std.testing.expectError(error.AlreadyExists, reg3.submitPairRequest("req-1", user_b, dev_b, "other", "3333-4444", 11));
+        const gp = (try reg3.getPairRequest(a, "req-1")).?;
+        defer gp.deinit(a);
+        try std.testing.expectEqualStrings("laptop", gp.label);
+        try std.testing.expect((try reg3.getPairRequest(a, "missing-req")) == null);
+
+        try std.testing.expectEqualStrings("pending", try reg3.submitPairRequest("req-2", user_b, dev_b, "desktop", "3333-4444", 12));
+        try std.testing.expectError(error.AmbiguousPairRequest, cli.executeCommandAllocWithHome(a, io, srv3_dir, &.{ "server", "approve" }, owner_home));
+
+        const pairs_json = try cli.executeCommandAllocWithHome(a, io, srv3_dir, &.{ "server", "pairs", "--json" }, owner_home);
+        defer a.free(pairs_json);
+        try std.testing.expect(std.mem.indexOf(u8, pairs_json, "req-1") != null);
+
+        const pairs3_txt = try cli.executeCommandAllocWithHome(a, io, srv3_dir, &.{ "server", "pairs" }, owner_home);
+        defer a.free(pairs3_txt);
+        try std.testing.expect(std.mem.indexOf(u8, pairs3_txt, "req-2") != null);
+
+        try std.testing.expectError(error.PairRequestNotFound, cli.executeCommandAllocWithHome(a, io, srv3_dir, &.{ "server", "reject", "missing-id" }, owner_home));
+        const rej2 = try cli.executeCommandAllocWithHome(a, io, srv3_dir, &.{ "server", "reject", "req-2" }, owner_home);
+        defer a.free(rej2);
+        try std.testing.expect(std.mem.indexOf(u8, rej2, "rejected") != null);
+        try std.testing.expectEqualStrings("rejected", try reg3.submitPairRequest("req-2", user_b, dev_b, "desktop", "3333-4444", 12));
+
+        const app1 = try cli.executeCommandAllocWithHome(a, io, srv3_dir, &.{ "server", "approve", "req-1" }, owner_home);
+        defer a.free(app1);
+        try std.testing.expect(std.mem.indexOf(u8, app1, "approved") != null);
+        try std.testing.expectError(error.ServerAlreadyClaimed, reg3.submitPairRequest("req-3", user_b, dev_b, "x", "0000-0000", 13));
+        try std.testing.expectEqualStrings("approved", try reg3.submitPairRequest("req-4", owner_kp.public_key.toBytes(), dev_a, "laptop", "1111-2222", 14));
+        try std.testing.expectError(error.ServerAlreadyClaimed, reg3.approvePairRequest(a, "req-2"));
+        const re_app = try reg3.approvePairRequest(a, "req-1");
+        defer re_app.deinit(a);
+
+        const srv4_dir = try std.fmt.allocPrint(a, "{s}/srv4", .{key_dir});
+        defer a.free(srv4_dir);
+        const srv4_init = try cli.executeCommandAllocWithHome(a, io, root, &.{ "server", "init", "--unclaimed", srv4_dir }, owner_home);
+        defer a.free(srv4_init);
+        const reg4_path = try srv_cli.databasePath(a, io, srv4_dir);
+        defer a.free(reg4_path);
+        const reg4 = try srv_reg.open(a, reg4_path);
+        defer reg4.close();
+        try reg4.createPairToken("goodtoken1234567", 9999999999);
+        try reg4.claimWithToken("goodtoken1234567", owner_kp.public_key.toBytes(), "dev1", 100);
+        try reg4.claimWithToken("goodtoken1234567", owner_kp.public_key.toBytes(), "dev1", 101);
+        try std.testing.expectError(error.ServerAlreadyClaimed, reg4.claimWithToken("goodtoken1234567", user_b, "dev2", 102));
+
+        const h1 = try cli.executeCommandAlloc(a, io, root, &.{ "server", "--help" });
+        defer a.free(h1);
+        const h2 = try cli.executeCommandAlloc(a, io, root, &.{ "help", "server" });
+        defer a.free(h2);
+        const h3 = try cli.executeCommandAlloc(a, io, root, &.{ "help", "server", "pair" });
+        defer a.free(h3);
+        const h4 = try cli.executeCommandAlloc(a, io, root, &.{"peer"});
+        defer a.free(h4);
+        const h5 = try cli.executeCommandAlloc(a, io, root, &.{ "server", "repo" });
+        defer a.free(h5);
+        const h6 = try cli.executeCommandAlloc(a, io, root, &.{ "peer", "serve", "--help" });
+        defer a.free(h6);
+        try std.testing.expect(std.mem.indexOf(u8, h1, "zig_vcs server") != null);
+        try std.testing.expect(std.mem.indexOf(u8, h3, "pair") != null);
+        try std.testing.expect(std.mem.indexOf(u8, h4, "Peer Collaboration Commands:") != null);
+        try std.testing.expect(std.mem.indexOf(u8, h5, "Repository Management Commands:") != null);
+        try std.testing.expect(std.mem.indexOf(u8, h6, "Flags:") != null);
+
+        const out_launchd = try std.fmt.allocPrint(a, "{s}/launchd_agents", .{root});
+        defer a.free(out_launchd);
+        const out_systemd = try std.fmt.allocPrint(a, "{s}/systemd_units", .{root});
+        defer a.free(out_systemd);
+
+        const inst_l = try cli.executeCommandAllocWithHome(a, io, srv2_dir, &.{ "server", "service", "install", srv2_dir, "--format=launchd", "--out-dir", out_launchd, "--json" }, owner_home);
+        defer a.free(inst_l);
+        try std.testing.expect(std.mem.indexOf(u8, inst_l, ".plist") != null);
+
+        const inst_s = try cli.executeCommandAllocWithHome(a, io, srv2_dir, &.{ "server", "service", "install", srv2_dir, "--format", "systemd", "--out-dir", out_systemd, "--json" }, owner_home);
+        defer a.free(inst_s);
+        try std.testing.expect(std.mem.indexOf(u8, inst_s, ".service") != null);
+        try std.testing.expectError(error.InvalidServiceFormat, cli.executeCommandAllocWithHome(a, io, srv2_dir, &.{ "server", "service", "install", srv2_dir, "--format=openrc" }, owner_home));
+
+        const parsed_sl = try srv_ctrl.ServerLink.parse(s2_links.pair_link);
+        const ep_hex = try p2p_prot.hex(a, &parsed_sl.endpoint);
+        defer a.free(ep_hex);
+        const parsed_bare = try srv_ctrl.ServerLink.parse(ep_hex);
+        try std.testing.expect(p2p_prot.eql(parsed_bare.endpoint, parsed_sl.endpoint));
+        const zlink = try std.fmt.allocPrint(a, "zigvcs://0000000000000000000000000000000000000000000000000000000000000000/{s}?invite=abcd1234", .{ep_hex});
+        defer a.free(zlink);
+        const parsed_zl = try srv_ctrl.ServerLink.parse(zlink);
+        try std.testing.expectEqualStrings("abcd1234", parsed_zl.token);
+        try std.testing.expectError(error.InvalidServerLink, srv_ctrl.ServerLink.parse("zigvcs-server://bad"));
+        try std.testing.expectError(error.InvalidServerLink, srv_ctrl.ServerLink.parse("https://example.com"));
+        try std.testing.expectError(error.InvalidServerLink, srv_ctrl.ServerLink.parse("zigvcs-server://00?badquery"));
+
+        const empty_paired = try cli.executeCommandAllocWithHome(a, io, root, &.{ "server", "paired" }, atk_home);
+        defer a.free(empty_paired);
+        try std.testing.expect(std.mem.indexOf(u8, empty_paired, "No paired servers.") != null);
+
+        try srv_ctrl.saveServer(a, io, atk_home, .{ .name = "s1", .server = "/tmp/srv1", .endpoint = ep_hex, .address = "", .device_file = "/tmp/d1", .user = ep_hex });
+        try srv_ctrl.saveServer(a, io, atk_home, .{ .name = "s2", .server = "/tmp/srv2", .endpoint = ep_hex, .address = "", .device_file = "/tmp/d2", .user = ep_hex });
+        try std.testing.expectError(error.AmbiguousPairedServer, srv_ctrl.loadServer(a, io, atk_home, null));
+        try std.testing.expectError(error.NoPairedServer, srv_ctrl.loadServer(a, io, atk_home, "missing"));
+        try std.testing.expect(try srv_ctrl.removeServer(a, io, atk_home, "s1"));
+        try std.testing.expect(!(try srv_ctrl.removeServer(a, io, atk_home, "s1")));
+        const s2_loaded = try srv_ctrl.loadServer(a, io, atk_home, null);
+        defer s2_loaded.deinit(a);
+        try std.testing.expectEqualStrings("s2", s2_loaded.name);
+        const non_empty_paired = try cli.executeCommandAllocWithHome(a, io, root, &.{ "server", "paired" }, atk_home);
+        defer a.free(non_empty_paired);
+        try std.testing.expect(std.mem.indexOf(u8, non_empty_paired, "s2") != null);
+        const unp_miss = try cli.executeCommandAllocWithHome(a, io, root, &.{ "server", "unpair", "nope" }, atk_home);
+        defer a.free(unp_miss);
+        try std.testing.expect(std.mem.indexOf(u8, unp_miss, "nope") != null);
+
+        try std.testing.expectEqual(error.RemoteRejectedRequest, srv_ctrl.mapControlError(null));
+        try std.testing.expectEqual(error.RemoteRejectedRequest, srv_ctrl.mapControlError("UnknownErrorCode"));
+        for ([_][]const u8{
+            "ServerAlreadyClaimed",
+            "InvalidPairToken",
+            "InvalidPairRequest",
+            "PairQueueFull",
+            "PairRequestNotFound",
+            "PairingRejected",
+            "PermissionDenied",
+            "PathAlreadyExists",
+            "InvalidRepositoryRegistration",
+            "RepositoryBusyOrUnregistered",
+            "RepositoryMustBeDisabledAndIdle",
+            "InvalidRepositoryLimit",
+            "InvalidGrant",
+            "InvalidBranch",
+        }) |code| {
+            try std.testing.expect(srv_ctrl.mapControlError(code) != error.RemoteRejectedRequest);
+        }
+
+        for ([_]anyerror{
+            error.ServerAlreadyClaimed,
+            error.InvalidPairToken,
+            error.PairingRejected,
+            error.PairRequestNotFound,
+            error.AmbiguousPairRequest,
+            error.NoPairedServer,
+            error.AmbiguousPairedServer,
+        }) |ce| {
+            const msg = try cli.formatCliErrorAlloc(a, ce, &.{"server"});
+            defer a.free(msg);
+            try std.testing.expect(msg.len > 0);
+        }
+    }
+}

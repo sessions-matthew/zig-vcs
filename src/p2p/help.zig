@@ -11,9 +11,9 @@ const entries = [_]Entry{
     command("list", "[--json]", "List named peer connections", "Prints saved links and branches. JSON includes the pinned public identities and credential paths.", "list"),
     command("status", "[--json]", "Inspect the current peer context", "Read-only: reports repository, host state, identity expiry, local permissions and pending transfers. Outside a checkout, discovers an initialized server. Does not query remote permissions or create keys.", "status"),
     command("config", "[name] [--json]", "Inspect effective peer settings", "Reports selected paths and their sources. Explicit command arguments override the saved repository connection, then user defaults. No global server fallback.", "config origin"),
-    command("server status", "[state-directory] [--json]", "Inspect server context and running state", "Read-only. Shows the selected instance, registry, endpoint identity, repository count and serving lock. Does not create keys or locks.", "server status ./server"),
+    command("server status", "[state-directory] [--server <alias>] [--local] [--json]", "Inspect server context and running state", "Read-only. Shows local server status, or queries your paired remote server when run off-host.", "server status ./server"),
     command("server config", "[state-directory] [--json]", "Inspect effective server settings", "Reports the selected directory and source, registry, repository root and endpoint identity. Uses explicit or discovered context.", "server config"),
-    command("server service", "<systemd|launchd> [state-directory]", "Generate a foreground service definition", "Writes a definition to stdout for review and installation. Pins the executable and server working directory. Does not install or start services.", "server service launchd ./server"),
+    command("server service", "<systemd|launchd|install> [state-directory] [--format F] [--out-dir D] [--start]", "Generate or install a background service unit", "Writes a systemd or launchd unit to stdout for review, or installs it with 'service install'.", "server service install ./server"),
     command("identity", "[user-key-file]", "Show or create your user identity", "Uses the persistent user key under ~/.config/zig-vcs by default. Creates a private key only if missing; existing identities are reused. An explicit file creates a separate identity outside checkouts.", "identity"),
     command("device", "<user-key-file> <device-key-file> <expires-unix>", "Authorize a device for your user", "Signs a device certificate with your user key. Expiry is a future Unix timestamp in seconds. Store both key files outside checkouts.", "device <user-key-file> <device-key-file> <expires-unix>"),
     command("init", "[owner-key-file]", "Enable collaboration for this repository", "Uses your persistent user identity by default. Creates a project ID with that owner. You can also run peer serve directly; it initializes collaboration when needed.", "init"),
@@ -41,7 +41,14 @@ const entries = [_]Entry{
     command("device-renew", "<user-key-file> <device-key-file> <new-device-key-file> <expires-unix>", "Renew a device certificate", "Keeps the device identity and signs a new certificate with a future Unix expiry. Existing device revocations still apply. The destination must be a new file.", "device-renew <user-key-file> <device-key-file> <new-device-key-file> <expires-unix>"),
     command("owner-rotate", "<old-owner-key-file> <new-owner-key-file>", "Transfer ownership to a new identity", "Re-signs current grants, revokes the old owner, and invalidates outstanding invitations.", "owner-rotate <old-owner-key-file> <new-owner-key-file>"),
     command("transfer-gc", "", "Remove expired transfer staging data", "Cleans up expired or finished staging data while preserving active transfers.", "transfer-gc"),
-    command("server init", "[state-directory] [repository-root] [owner-public-key-hex] [--json]", "Initialize a multi-repository server", "Defaults to the current directory, repositories underneath it, and your persistent user identity as owner. Initialization is explicit and refuses an existing registry.", "server init ./server"),
+    command("server up", "[state-directory] [--local] [--once] [--no-token] [--json]", "Bootstrap unclaimed server and start serving", "Initializes an unclaimed server if needed (keeping user.key off-host), prints a 1-step token link plus a secret-free request/approve pairing link, and serves over Iroh.", "server up ./server"),
+    command("server init", "[--unclaimed] [state-directory] [repository-root] [owner-hex] [--json]", "Initialize a multi-repository server", "Defaults to the current directory, repositories underneath it, and your persistent user identity as owner (or unclaimed mode with --unclaimed).", "server init ./server"),
+    command("server pair", "<server-link> [--name <alias>] [--label <L>] [--wait] [--local] [--json]", "Pair your workstation as server owner", "Claims an unclaimed server with a one-time token link, or submits a signed pairing request with SAS verification code for 'server approve'.", "server pair '<server-link>'"),
+    command("server pairs", "[state-directory] [--json]", "List pending and completed pairing requests", "Shows pairing request IDs, status, SAS verification codes, labels, and user keys.", "server pairs ./server"),
+    command("server approve", "[state-directory] [request-id] [--json]", "Approve a pairing request and latch server owner", "Verifies and latches server ownership to the approved user key (auto-selects sole pending request when request-id is omitted).", "server approve ./server"),
+    command("server reject", "[state-directory] <request-id> [--json]", "Reject a pending pairing request", "Marks a pending pairing request rejected without granting server ownership.", "server reject ./server pair-1234"),
+    command("server paired", "[--json]", "List paired remote servers saved on workstation", "Shows saved server aliases, owner user key, endpoint ID, and address hints.", "server paired"),
+    command("server unpair", "[alias] [--json]", "Remove a saved server profile from workstation", "Deletes the local alias JSON under ~/.config/zig-vcs/servers.", "server unpair default"),
     command("server serve", "[state-directory] [endpoint-key-file] [--local] [--once] [--json]", "Serve registered repositories", "Uses an explicit initialized directory or discovers it from the current directory and its parents. Never falls back to a global server. Reuses the saved endpoint key. Ctrl-C or SIGTERM drains active requests.", "server serve ./server"),
     command("server events", "[state-directory] [after-sequence] [--json]", "Read server administration events", "Prints up to 100 registry events after the optional sequence. Uses the explicit or discovered server directory.", "server events 0"),
     command("server recover", "[state-directory] [--json]", "Clear abandoned request admissions", "Uses the explicit or discovered server directory. Requires an offline server; history and grants are preserved.", "server recover"),
@@ -122,16 +129,17 @@ pub fn print(out: *Writer, words: []const []const u8) !void {
             try row(out, "server <command>", "Host and manage multiple repositories");
             try out.writeAll("\nQuick Start:\n  zig_vcs peer serve\n  zig_vcs peer server init ./server\n  zig_vcs peer server repo create ./server project\n  zig_vcs peer server serve ./server\n\nFurther Help:\n  zig_vcs peer <command> --help\n  zig_vcs peer server --help\n  zig_vcs help peer <command>\n");
         } else if (words.len == 1) {
-            try out.writeAll("Usage: zig_vcs peer server <command> [args...]\n\nMulti-Repository Server Commands:\n");
-            try row(out, "init", "Initialize the server registry and repository root");
-            try row(out, "serve", "Serve enabled repositories over one endpoint");
-            try row(out, "repo <command>", "Create, register and manage repositories");
-            try row(out, "status", "Inspect the selected instance and running state");
-            try row(out, "config", "Show effective paths and identity");
-            try row(out, "service", "Generate a systemd or launchd definition");
-            try row(out, "events", "Read server administration events");
-            try row(out, "recover", "Clear abandoned request admissions while offline");
-            try out.writeAll("\nAdministration runs locally on the server host. Collaborator access is\ncontrolled separately by each repository's grants.\n\nExamples:\n  zig_vcs peer server init ./server\n  zig_vcs peer server repo create ./server project\n  zig_vcs peer server serve ./server\n  zig_vcs peer server repo --help\n\nFurther Help:\n  zig_vcs peer server <command> --help\n");
+            try out.writeAll("Usage: zig_vcs server <command> [args...]\n  (alias: zig_vcs peer server <command>)\n\nMulti-Repository Server Commands:\n");
+            try row(out, "up", "Bootstrap unclaimed server and start serving");
+            try row(out, "pair", "Pair workstation with server (token or request)");
+            try row(out, "pairs / approve / reject", "Review and approve workstation pairing requests");
+            try row(out, "paired / unpair", "Manage saved paired server profiles locally");
+            try row(out, "repo <command>", "Create and manage repos (local or remote)");
+            try row(out, "init / serve", "Explicitly initialize or serve an instance");
+            try row(out, "status / config", "Inspect server status (local or paired remote)");
+            try row(out, "service", "Generate or install systemd/launchd service");
+            try row(out, "events / recover", "Read audit events or clear offline locks");
+            try out.writeAll("\nWorkstation user.key never leaves your machine. Pair once, then push or\nmanage repos remotely without SSH.\n\nExamples:\n  zig_vcs server up ./server\n  zig_vcs server pair '<zigvcs-server://...>'\n  zig_vcs server repo create myproj\n  zig_vcs server repo --help\n\nFurther Help:\n  zig_vcs server <command> --help\n");
         } else {
             try out.writeAll("Usage: zig_vcs peer server repo <command> [args...]\n\nRepository Management Commands:\n");
             for (entries) |entry| if (std.mem.startsWith(u8, entry.name, "server repo ")) try row(out, entry.name[12..], entry.summary);

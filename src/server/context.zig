@@ -1,7 +1,7 @@
 //! Server selection is directory-scoped. Discovery never crosses a VCS checkout.
 const std = @import("std");
 const A = std.mem.Allocator;
-pub fn databasePath(a: A, io: std.Io, state: []const u8) ![]u8 {
+pub fn databasePath(a: A, io: std.Io, state: []const u8) ![:0]u8 {
     const directory = try std.Io.Dir.cwd().realPathFileAlloc(io, state, a);
     defer a.free(directory);
     const candidate = try std.fs.path.join(a, &.{ directory, "manager.sqlite" });

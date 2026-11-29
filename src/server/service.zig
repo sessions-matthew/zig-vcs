@@ -1,5 +1,6 @@
-//! Emit reviewable service definitions; installation stays with the operator.
+//! Emit and optionally install reviewable systemd/launchd service definitions.
 const std = @import("std");
+const builtin = @import("builtin");
 fn systemdPath(out: *std.Io.Writer, value: []const u8) !void {
     if (!std.unicode.utf8ValidateSlice(value)) return error.InvalidServicePath;
     try out.writeByte('"');
@@ -41,6 +42,90 @@ pub fn render(out: *std.Io.Writer, format: []const u8, executable: []const u8, d
         try xml(out, directory);
         try out.writeAll("</string>\n<key>RunAtLoad</key><true/>\n<key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>\n<key>Umask</key><integer>63</integer>\n</dict></plist>\n");
     } else return error.InvalidServiceFormat;
+}
+
+pub const InstallResult = struct {
+    format: []const u8,
+    path: []const u8,
+    started: bool,
+};
+
+fn envStr(name: [:0]const u8) ?[]const u8 {
+    const val = std.c.getenv(name) orelse return null;
+    const s = std.mem.span(val);
+    return if (s.len != 0) s else null;
+}
+
+pub fn install(
+    a: std.mem.Allocator,
+    io: std.Io,
+    executable: []const u8,
+    directory: []const u8,
+    format_opt: ?[]const u8,
+    out_dir_opt: ?[]const u8,
+    start: bool,
+    home: []const u8,
+) !InstallResult {
+    const format: []const u8 = format_opt orelse if (builtin.os.tag == .macos) "launchd" else "systemd";
+    const is_launchd = std.mem.eql(u8, format, "launchd");
+    const is_systemd = std.mem.eql(u8, format, "systemd");
+    if (!is_launchd and !is_systemd) return error.InvalidServiceFormat;
+
+    var rendered = std.Io.Writer.Allocating.init(a);
+    defer rendered.deinit();
+    try render(&rendered.writer, format, executable, directory);
+
+    const out_dir: []u8 = if (out_dir_opt) |d|
+        try a.dupe(u8, d)
+    else if (is_launchd) blk_l: {
+        if (envStr("HOME")) |h| break :blk_l try std.fs.path.join(a, &.{ h, "Library", "LaunchAgents" });
+        break :blk_l try std.fs.path.join(a, &.{ home, "LaunchAgents" });
+    } else blk_s: {
+        if (envStr("XDG_CONFIG_HOME")) |xdg| break :blk_s try std.fs.path.join(a, &.{ xdg, "systemd", "user" });
+        if (envStr("HOME")) |h| break :blk_s try std.fs.path.join(a, &.{ h, ".config", "systemd", "user" });
+        break :blk_s try std.fs.path.join(a, &.{ home, "systemd", "user" });
+    };
+    defer a.free(out_dir);
+
+    try std.Io.Dir.cwd().createDirPath(io, out_dir);
+    const id_hash = std.hash.Wyhash.hash(0, directory);
+    const filename = if (is_launchd)
+        try std.fmt.allocPrint(a, "dev.zig-vcs.peer-server-{x}.plist", .{id_hash})
+    else
+        try std.fmt.allocPrint(a, "zig-vcs-server-{x}.service", .{id_hash});
+    defer a.free(filename);
+
+    const unit_path = try std.fs.path.join(a, &.{ out_dir, filename });
+    errdefer a.free(unit_path);
+
+    std.Io.Dir.cwd().deleteFile(io, unit_path) catch {};
+    const file = try std.Io.Dir.cwd().createFile(io, unit_path, .{ .exclusive = true, .permissions = .fromMode(0o644) });
+    defer file.close(io);
+    try file.writeStreamingAll(io, rendered.written());
+    try file.sync(io);
+
+    if (start) {
+        if (is_launchd) {
+            const unl = try std.process.run(a, io, .{ .argv = &.{ "launchctl", "unload", unit_path } });
+            a.free(unl.stdout);
+            a.free(unl.stderr);
+            const ld = try std.process.run(a, io, .{ .argv = &.{ "launchctl", "load", "-w", unit_path } });
+            defer a.free(ld.stdout);
+            defer a.free(ld.stderr);
+            if (ld.term != .exited or ld.term.exited != 0) return error.ServiceManagerFailed;
+        } else {
+            const dr = try std.process.run(a, io, .{ .argv = &.{ "systemctl", "--user", "daemon-reload" } });
+            defer a.free(dr.stdout);
+            defer a.free(dr.stderr);
+            if (dr.term != .exited or dr.term.exited != 0) return error.ServiceManagerFailed;
+            const en = try std.process.run(a, io, .{ .argv = &.{ "systemctl", "--user", "enable", "--now", filename } });
+            defer a.free(en.stdout);
+            defer a.free(en.stderr);
+            if (en.term != .exited or en.term.exited != 0) return error.ServiceManagerFailed;
+        }
+    }
+
+    return .{ .format = format, .path = unit_path, .started = start };
 }
 test "p2p. service definitions escape paths and select an explicit working directory" {
     const a = std.testing.allocator;

@@ -20,6 +20,8 @@ const collab_cli = @import("collab/cli.zig");
 const collab_link = @import("collab/link.zig");
 const collab_types = @import("collab/types.zig");
 const human_cli = @import("collab/human_cli.zig");
+const server_cli = @import("server/cli.zig");
+const server_control = @import("server/control.zig");
 const repo_lock = @import("storage/repo_lock.zig");
 
 const SliceArgIter = struct {
@@ -60,6 +62,19 @@ pub fn executeCommandAlloc(
     return aw.toOwnedSlice();
 }
 
+pub fn executeCommandAllocWithHome(
+    gpa: Allocator,
+    io: Io,
+    workspace_dir: []const u8,
+    args: []const []const u8,
+    home: []const u8,
+) ![]u8 {
+    var aw: Io.Writer.Allocating = .init(gpa);
+    errdefer aw.deinit();
+    try executeCommandInDirImpl(gpa, io, workspace_dir, args, &aw.writer, false, home);
+    return aw.toOwnedSlice();
+}
+
 /// Execute a CLI command with `args` rooted at `workspace_dir`, streaming output to `stdout`.
 pub fn executeCommandInDir(
     gpa: Allocator,
@@ -79,6 +94,18 @@ pub fn executeCommandInDirWithTty(
     stdout: *Io.Writer,
     is_tty: bool,
 ) !void {
+    return executeCommandInDirImpl(gpa, io, workspace_dir, args, stdout, is_tty, null);
+}
+
+fn executeCommandInDirImpl(
+    gpa: Allocator,
+    io: Io,
+    workspace_dir: []const u8,
+    args: []const []const u8,
+    stdout: *Io.Writer,
+    is_tty: bool,
+    home_opt: ?[]const u8,
+) !void {
     var args_iter = SliceArgIter{ .args = args };
     const subcmd_opt = args_iter.next();
     if (subcmd_opt == null) {
@@ -89,18 +116,37 @@ pub fn executeCommandInDirWithTty(
     const raw_subcmd = subcmd_opt.?;
     const subcmd = resolveCommandAlias(raw_subcmd);
     if (std.mem.eql(u8, subcmd, "peer")) {
-        try peer_cli.execute(gpa, io, workspace_dir, args[1..], stdout);
+        if (home_opt) |h| {
+            try peer_cli.executeWithHome(gpa, io, workspace_dir, args[1..], stdout, h);
+        } else {
+            try peer_cli.execute(gpa, io, workspace_dir, args[1..], stdout);
+        }
+        try stdout.flush();
+        return;
+    }
+    if (std.mem.eql(u8, subcmd, "server")) {
+        const home = if (home_opt) |h| h else try peer_defaults.rootPath(gpa);
+        defer if (home_opt == null) gpa.free(home);
+        try server_cli.executeInDirectory(gpa, io, workspace_dir, args[1..], stdout, home);
         try stdout.flush();
         return;
     }
     if (human_cli.handlesCommand(subcmd)) {
-        try human_cli.execute(gpa, io, workspace_dir, args, stdout);
+        if (home_opt) |h| {
+            try human_cli.executeWithHome(gpa, io, workspace_dir, args, stdout, h);
+        } else {
+            try human_cli.execute(gpa, io, workspace_dir, args, stdout);
+        }
         try stdout.flush();
         return;
     }
 
-    if ((std.mem.eql(u8, subcmd, "help") or std.mem.eql(u8, subcmd, "--help") or std.mem.eql(u8, subcmd, "-h")) and args.len >= 2 and std.mem.eql(u8, args[1], "peer")) {
-        try peer_cli.help.print(stdout, args[2..]);
+    if ((std.mem.eql(u8, subcmd, "help") or std.mem.eql(u8, subcmd, "--help") or std.mem.eql(u8, subcmd, "-h")) and args.len >= 2 and (std.mem.eql(u8, args[1], "peer") or std.mem.eql(u8, args[1], "server"))) {
+        if (std.mem.eql(u8, args[1], "server")) {
+            try peer_cli.help.print(stdout, args[1..]);
+        } else {
+            try peer_cli.help.print(stdout, args[2..]);
+        }
         try stdout.flush();
         return;
     }
@@ -1470,6 +1516,9 @@ pub fn executeCommandInDirWithTty(
         var force = false;
         var local_network = false;
         var json_mode = false;
+        var create_repo = false;
+        var server_opt: ?[]const u8 = null;
+        var repo_name_opt: ?[]const u8 = null;
         var pos_args: std.ArrayList([]const u8) = .empty;
         defer pos_args.deinit(gpa);
         var after_dashdash = false;
@@ -1482,6 +1531,16 @@ pub fn executeCommandInDirWithTty(
                 local_network = true;
             } else if (!after_dashdash and std.mem.eql(u8, arg, "--json")) {
                 json_mode = true;
+            } else if (!after_dashdash and std.mem.eql(u8, arg, "--create")) {
+                create_repo = true;
+            } else if (!after_dashdash and (std.mem.eql(u8, arg, "--server") or std.mem.eql(u8, arg, "-S"))) {
+                server_opt = args_iter.next() orelse return error.InvalidPeerArguments;
+            } else if (!after_dashdash and std.mem.startsWith(u8, arg, "--server=")) {
+                server_opt = arg["--server=".len..];
+            } else if (!after_dashdash and std.mem.eql(u8, arg, "--repo")) {
+                repo_name_opt = args_iter.next() orelse return error.InvalidPeerArguments;
+            } else if (!after_dashdash and std.mem.startsWith(u8, arg, "--repo=")) {
+                repo_name_opt = arg["--repo=".len..];
             } else if (!after_dashdash and std.mem.startsWith(u8, arg, "-")) {
                 return error.UnknownFlag;
             } else {
@@ -1506,6 +1565,92 @@ pub fn executeCommandInDirWithTty(
                     repository_lock = null;
                 }
                 _ = try peer_local.syncNamed(gpa, io, workspace_dir, p2p_args.items, stdout);
+                try stdout.flush();
+                return;
+            }
+
+            // Paired-server auto-create & publish (`--create`, `--server`, or zero-arg default fallback when no remotes/peers exist)
+            const effective_home = if (home_opt) |h| h else try peer_defaults.rootPath(gpa);
+            defer if (home_opt == null) gpa.free(effective_home);
+            const fallback_zero_arg = (pos_args.items.len == 0 and db.remotes.items.len == 0 and peer_local.defaultPeerName(&db) == null);
+            const maybe_paired: ?server_control.SavedServer = if (create_repo or server_opt != null or fallback_zero_arg)
+                (server_control.loadServer(gpa, io, effective_home, server_opt) catch |err| blk_srv: {
+                    if (create_repo or server_opt != null) {
+                        db.deinit();
+                        return err;
+                    }
+                    break :blk_srv null;
+                })
+            else
+                null;
+
+            if (maybe_paired) |paired_srv| {
+                paired_srv.deinit(gpa);
+                if (force) {
+                    db.deinit();
+                    return error.PeerForcePushUnsupported;
+                }
+                const cur_branch = try gpa.dupe(u8, db.branches.items[db.worktrees.items[ctx.wt_id].branch_id].name);
+                defer gpa.free(cur_branch);
+
+                var push_branch: []const u8 = cur_branch;
+                var repo_name: []const u8 = repo_name_opt orelse "";
+                if (pos_args.items.len >= 2) {
+                    if (repo_name.len == 0) repo_name = pos_args.items[0];
+                    push_branch = pos_args.items[1];
+                } else if (pos_args.items.len == 1) {
+                    if (db.findBranchByName(pos_args.items[0]) != null) {
+                        push_branch = pos_args.items[0];
+                    } else if (repo_name.len == 0) {
+                        repo_name = pos_args.items[0];
+                    } else {
+                        push_branch = pos_args.items[0];
+                    }
+                }
+
+                var sanitized_repo_buf: std.ArrayList(u8) = .empty;
+                defer sanitized_repo_buf.deinit(gpa);
+                if (repo_name.len == 0) {
+                    const abs_wt = Io.Dir.cwd().realPathFileAlloc(io, ctx.worktree_dir, gpa) catch try gpa.dupeSentinel(u8, ctx.worktree_dir, 0);
+                    defer gpa.free(abs_wt);
+                    const base_name = std.fs.path.basename(abs_wt);
+                    for (base_name) |ch| {
+                        if (sanitized_repo_buf.items.len >= 64) break;
+                        try sanitized_repo_buf.append(gpa, if (std.ascii.isAlphanumeric(ch) or ch == '-' or ch == '_') ch else '-');
+                    }
+                    repo_name = if (sanitized_repo_buf.items.len != 0) sanitized_repo_buf.items else "project";
+                }
+
+                const has_origin = peer_local.hasPeer(gpa, &db, "origin");
+                db.deinit();
+                if (repository_lock) |lf| {
+                    lf.close(io);
+                    repository_lock = null;
+                }
+
+                var sc_arena = std.heap.ArenaAllocator.init(gpa);
+                defer sc_arena.deinit();
+                const sa = sc_arena.allocator();
+                const ensured = try server_control.ensureRemoteRepoForPush(sa, io, effective_home, server_opt, repo_name, push_branch, local_network);
+
+                if (has_origin) {
+                    var rm_buf: [256]u8 = undefined;
+                    var rm_w = Io.Writer.fixed(&rm_buf);
+                    try peer_cli.executeWithHome(gpa, io, workspace_dir, &.{ "remove", "origin" }, &rm_w, effective_home);
+                }
+                var add_buf: [256]u8 = undefined;
+                var add_w = Io.Writer.fixed(&add_buf);
+                try peer_cli.executeWithHome(gpa, io, workspace_dir, &.{ "add", "origin", ensured.link, ensured.server.device_file, push_branch }, &add_w, effective_home);
+
+                var pub_args: std.ArrayList([]const u8) = .empty;
+                defer pub_args.deinit(gpa);
+                try pub_args.appendSlice(gpa, &.{ "publish", "origin", push_branch });
+                if (local_network) try pub_args.append(gpa, "--local");
+                if (json_mode) try pub_args.append(gpa, "--json");
+                _ = try peer_local.syncNamed(gpa, io, workspace_dir, pub_args.items, stdout);
+                if (ensured.created and !json_mode) {
+                    try stdout.print("Created repository '{s}' on paired server '{s}' and configured 'origin'.\n", .{ repo_name, ensured.server.name });
+                }
                 try stdout.flush();
                 return;
             }
@@ -2350,7 +2495,8 @@ fn printRootOverview(
         \\    pull [remote|peer] [branch]      Fetch & merge from local, Git, or zigvcs:// peer
         \\    push [remote|peer] [branch] [-f] Publish branch commits to remote or zigvcs:// peer
         \\    pr / task / join / invite        Review proposals, tasks & onboarding via saved peer
-        \\    peer <command>                   Manage keys, grants, hosting & multi-tenant servers
+        \\    server <up|pair|repo|...>        Bootstrap a VPS server, pair owner & host repos
+        \\    peer <command>                   Manage keys, grants, hosting & single-repo peers
         \\
         \\  Working Tree (Auto-Tracked — No 'git add' Staging Area):
         \\    status [-s|--short] [--json]     Show working tree changes vs HEAD, conflicts & drafts
@@ -2434,6 +2580,8 @@ fn printCommandHelp(
 ) !void {
     if (std.mem.eql(u8, topic, "peer")) {
         try peer_cli.help.print(writer, &.{});
+    } else if (std.mem.eql(u8, topic, "server")) {
+        try peer_cli.help.print(writer, &.{"server"});
     } else if (human_cli.handlesCommand(topic)) {
         try human_cli.printHelp(writer, topic);
     } else if (std.mem.eql(u8, topic, "status")) {
@@ -2958,6 +3106,12 @@ pub fn suggestClosestCommand(unknown: []const u8) ?[]const u8 {
         "config",
         "git-export",
         "git-import",
+        "server",
+        "peer",
+        "pr",
+        "task",
+        "join",
+        "invite",
         "help",
         "version",
     };
@@ -2995,8 +3149,15 @@ fn formatCliErrorHuman(gpa: Allocator, err: anyerror, args: []const []const u8) 
     const w = &aw.writer;
 
     switch (err) {
-        error.ServerNotInitialized => try w.writeAll("error: No initialized server directory selected.\n  hint: Run 'peer server init <directory>', enter that directory, or pass it explicitly. No global server is selected automatically.\n"),
-        error.ServerAlreadyInitialized => try w.writeAll("error: This directory already contains a server. Use 'peer server status' or 'peer server serve'.\n"),
+        error.ServerNotInitialized => try w.writeAll("error: No initialized server directory or paired remote server found.\n  hint: Run 'zig_vcs server up ./server' on the host, or 'zig_vcs server pair <link>' on your workstation.\n"),
+        error.ServerAlreadyInitialized => try w.writeAll("error: This directory already contains a server. Use 'zig_vcs server status' or 'zig_vcs server serve'.\n"),
+        error.ServerAlreadyClaimed => try w.writeAll("error: This server is already claimed by another owner.\n"),
+        error.InvalidPairToken => try w.writeAll("error: Invalid, already-used, or expired pairing token.\n  hint: Use 'zig_vcs server pair <link-without-token>' + 'zig_vcs server approve' on the server.\n"),
+        error.PairingRejected => try w.writeAll("error: Server pairing request was rejected on the host.\n"),
+        error.PairRequestNotFound => try w.writeAll("error: Pairing request not found (or no pending requests exist).\n  hint: Run 'zig_vcs server pairs' to inspect pending requests.\n"),
+        error.AmbiguousPairRequest => try w.writeAll("error: Multiple pending pairing requests exist.\n  hint: Run 'zig_vcs server pairs' and pass the exact ID: 'zig_vcs server approve <id>'.\n"),
+        error.NoPairedServer => try w.writeAll("error: No paired server profile found.\n  hint: Pair your workstation with 'zig_vcs server pair <zigvcs-server://...>'.\n"),
+        error.AmbiguousPairedServer => try w.writeAll("error: Multiple paired servers exist and none is named 'default'.\n  hint: Pass '--server <alias>' (see 'zig_vcs server paired').\n"),
         error.UnknownNamedPeer => try w.writeAll("error: Unknown named peer. Run 'peer list' or 'peer add <name> <link>'.\n"),
         error.PeerCredentialChanged => try w.writeAll("error: The saved peer's device identity changed. Review the connection before replacing it.\n"),
         error.PeerFetchRequired => try w.writeAll("error: Publication would replace unseen or divergent remote history. Fetch and reconcile before publishing.\n"),

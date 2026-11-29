@@ -36,6 +36,21 @@ pub const Event = struct {
         a.free(self.detail);
     }
 };
+pub const PairRequest = struct {
+    id: []u8,
+    user: p.Hash,
+    device: p.Hash,
+    label: []u8,
+    sas: []u8,
+    at: i64,
+    status: []u8,
+    pub fn deinit(self: PairRequest, a: A) void {
+        a.free(self.id);
+        a.free(self.label);
+        a.free(self.sas);
+        a.free(self.status);
+    }
+};
 pub const Registry = struct {
     conn: sql.Connection,
     base: []u8,
@@ -66,6 +81,8 @@ pub const Registry = struct {
             \\CREATE TABLE server(id INTEGER PRIMARY KEY CHECK(id=1),server_id BLOB NOT NULL CHECK(length(server_id)=32),default_owner BLOB NOT NULL CHECK(length(default_owner)=32),root TEXT NOT NULL);
             \\CREATE TABLE repositories(project BLOB PRIMARY KEY CHECK(length(project)=32),name TEXT NOT NULL UNIQUE CHECK(length(name) BETWEEN 1 AND 64),path TEXT NOT NULL UNIQUE,enabled INTEGER NOT NULL DEFAULT 1 CHECK(enabled IN(0,1)),max_active INTEGER NOT NULL DEFAULT 2 CHECK(max_active BETWEEN 1 AND 4),active INTEGER NOT NULL DEFAULT 0 CHECK(active BETWEEN 0 AND max_active));
             \\CREATE TABLE events(sequence INTEGER PRIMARY KEY AUTOINCREMENT,at INTEGER NOT NULL,action TEXT NOT NULL,project TEXT NOT NULL,detail TEXT NOT NULL);
+            \\CREATE TABLE pair_tokens(token TEXT PRIMARY KEY,expires INTEGER NOT NULL,used INTEGER NOT NULL DEFAULT 0 CHECK(used IN(0,1)));
+            \\CREATE TABLE pair_requests(id TEXT PRIMARY KEY,user BLOB NOT NULL CHECK(length(user)=32),device BLOB NOT NULL CHECK(length(device)=32),label TEXT NOT NULL,sas TEXT NOT NULL,at INTEGER NOT NULL,status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN('pending','approved','rejected')));
         );
         const stmt = try conn.prepare("INSERT INTO server VALUES(1,?,?,?);");
         defer stmt.close();
@@ -270,6 +287,209 @@ pub const Registry = struct {
             try list_.append(a, .{ .sequence = stmt.getInt(0), .at = stmt.getInt(1), .action = action, .project = project, .detail = detail });
         }
         return list_.toOwnedSlice(a);
+    }
+    pub fn isClaimed(meta_val: Meta) bool {
+        return !p.eql(meta_val.default_owner, @splat(0));
+    }
+    pub fn createPairToken(self: Registry, token: []const u8, expires: i64) !void {
+        if (token.len < 8 or token.len > 128) return error.InvalidPairToken;
+        try self.conn.exec("BEGIN IMMEDIATE;");
+        errdefer self.conn.exec("ROLLBACK;") catch {};
+        {
+            const stmt = try self.conn.prepare("INSERT INTO pair_tokens(token,expires,used) VALUES(?,?,0);");
+            defer stmt.close();
+            try stmt.text(1, token);
+            try stmt.int(2, expires);
+            try stmt.done();
+        }
+        try self.conn.exec("COMMIT;");
+    }
+    fn readOwnerLocked(self: Registry) !p.Hash {
+        const stmt = try self.conn.prepare("SELECT default_owner FROM server WHERE id=1;");
+        defer stmt.close();
+        if (!try stmt.row()) return error.InvalidServerDatabase;
+        return stmt.getHash(0);
+    }
+    pub fn claimWithToken(self: Registry, token: []const u8, user: p.Hash, label: []const u8, now: i64) !void {
+        try self.conn.exec("BEGIN IMMEDIATE;");
+        errdefer self.conn.exec("ROLLBACK;") catch {};
+        const cur_owner = try self.readOwnerLocked();
+        const zero: p.Hash = @splat(0);
+        if (!p.eql(cur_owner, zero)) {
+            if (p.eql(cur_owner, user)) {
+                try self.conn.exec("COMMIT;");
+                return;
+            }
+            return error.ServerAlreadyClaimed;
+        }
+        {
+            const stmt = try self.conn.prepare("SELECT expires,used FROM pair_tokens WHERE token=?;");
+            defer stmt.close();
+            try stmt.text(1, token);
+            if (!try stmt.row()) return error.InvalidPairToken;
+            const expires = stmt.getInt(0);
+            const used = stmt.getInt(1);
+            if (used != 0 or expires < now) return error.InvalidPairToken;
+        }
+        {
+            const upd_tok = try self.conn.prepare("UPDATE pair_tokens SET used=1 WHERE token=?;");
+            defer upd_tok.close();
+            try upd_tok.text(1, token);
+            try upd_tok.done();
+        }
+        {
+            const upd_srv = try self.conn.prepare("UPDATE server SET default_owner=? WHERE id=1;");
+            defer upd_srv.close();
+            try upd_srv.hash(1, user);
+            try upd_srv.done();
+        }
+        try self.conn.exec("UPDATE pair_requests SET status='rejected' WHERE status='pending';");
+        try self.event("pair_claim", &std.fmt.bytesToHex(user, .lower), label);
+        try self.conn.exec("COMMIT;");
+    }
+    pub fn submitPairRequest(self: Registry, id: []const u8, user: p.Hash, device: p.Hash, label: []const u8, sas: []const u8, now: i64) ![]const u8 {
+        if (id.len == 0 or id.len > 64) return error.InvalidPairRequest;
+        try self.conn.exec("BEGIN IMMEDIATE;");
+        errdefer self.conn.exec("ROLLBACK;") catch {};
+        const cur_owner = try self.readOwnerLocked();
+        const zero: p.Hash = @splat(0);
+        if (!p.eql(cur_owner, zero)) {
+            if (p.eql(cur_owner, user)) {
+                try self.conn.exec("COMMIT;");
+                return "approved";
+            }
+            return error.ServerAlreadyClaimed;
+        }
+        {
+            const chk = try self.conn.prepare("SELECT user,status FROM pair_requests WHERE id=?;");
+            defer chk.close();
+            try chk.text(1, id);
+            if (try chk.row()) {
+                const existing_user = try chk.getHash(0);
+                if (!p.eql(existing_user, user)) return error.AlreadyExists;
+                const st_txt = try chk.getText(self.allocator, 1);
+                defer self.allocator.free(st_txt);
+                try self.conn.exec("COMMIT;");
+                if (std.mem.eql(u8, st_txt, "approved")) return "approved";
+                if (std.mem.eql(u8, st_txt, "rejected")) return "rejected";
+                return "pending";
+            }
+        }
+        {
+            const cnt = try self.conn.prepare("SELECT COUNT(*) FROM pair_requests WHERE status='pending';");
+            defer cnt.close();
+            if (try cnt.row() and cnt.getInt(0) >= 32) return error.PairQueueFull;
+        }
+        {
+            const ins = try self.conn.prepare("INSERT INTO pair_requests(id,user,device,label,sas,at,status) VALUES(?,?,?,?,?,?,'pending');");
+            defer ins.close();
+            try ins.text(1, id);
+            try ins.hash(2, user);
+            try ins.hash(3, device);
+            try ins.text(4, label);
+            try ins.text(5, sas);
+            try ins.int(6, now);
+            try ins.done();
+        }
+        try self.event("pair_request", &std.fmt.bytesToHex(user, .lower), id);
+        try self.conn.exec("COMMIT;");
+        return "pending";
+    }
+    fn readPairRow(stmt: sql.Stmt, a: A) !PairRequest {
+        const id_txt = try stmt.getText(a, 0);
+        errdefer a.free(id_txt);
+        const user = try stmt.getHash(1);
+        const device = try stmt.getHash(2);
+        const label = try stmt.getText(a, 3);
+        errdefer a.free(label);
+        const sas = try stmt.getText(a, 4);
+        errdefer a.free(sas);
+        const at = stmt.getInt(5);
+        const status = try stmt.getText(a, 6);
+        return .{ .id = id_txt, .user = user, .device = device, .label = label, .sas = sas, .at = at, .status = status };
+    }
+    pub fn getPairRequest(self: Registry, a: A, id: []const u8) !?PairRequest {
+        const stmt = try self.conn.prepare("SELECT id,user,device,label,sas,at,status FROM pair_requests WHERE id=?;");
+        defer stmt.close();
+        try stmt.text(1, id);
+        if (!try stmt.row()) return null;
+        return try readPairRow(stmt, a);
+    }
+    pub fn listPairRequests(self: Registry, a: A) ![]PairRequest {
+        const stmt = try self.conn.prepare("SELECT id,user,device,label,sas,at,status FROM pair_requests ORDER BY at DESC, id ASC;");
+        defer stmt.close();
+        var list_: std.ArrayList(PairRequest) = .empty;
+        errdefer {
+            for (list_.items) |v| v.deinit(a);
+            list_.deinit(a);
+        }
+        while (try stmt.row()) {
+            const item = try readPairRow(stmt, a);
+            errdefer item.deinit(a);
+            try list_.append(a, item);
+        }
+        return list_.toOwnedSlice(a);
+    }
+    pub fn approvePairRequest(self: Registry, a: A, id_opt: ?[]const u8) !PairRequest {
+        try self.conn.exec("BEGIN IMMEDIATE;");
+        errdefer self.conn.exec("ROLLBACK;") catch {};
+        const cur_owner = try self.readOwnerLocked();
+        var target: PairRequest = blk: {
+            if (id_opt) |wanted_id| {
+                const stmt = try self.conn.prepare("SELECT id,user,device,label,sas,at,status FROM pair_requests WHERE id=?;");
+                defer stmt.close();
+                try stmt.text(1, wanted_id);
+                if (!try stmt.row()) return error.PairRequestNotFound;
+                break :blk try readPairRow(stmt, a);
+            } else {
+                const stmt = try self.conn.prepare("SELECT id,user,device,label,sas,at,status FROM pair_requests WHERE status='pending' ORDER BY at DESC, id ASC;");
+                defer stmt.close();
+                if (!try stmt.row()) return error.PairRequestNotFound;
+                const first = try readPairRow(stmt, a);
+                errdefer first.deinit(a);
+                if (try stmt.row()) return error.AmbiguousPairRequest;
+                break :blk first;
+            }
+        };
+        errdefer target.deinit(a);
+        const zero: p.Hash = @splat(0);
+        if (!p.eql(cur_owner, zero) and !p.eql(cur_owner, target.user)) return error.ServerAlreadyClaimed;
+        {
+            const upd_srv = try self.conn.prepare("UPDATE server SET default_owner=? WHERE id=1;");
+            defer upd_srv.close();
+            try upd_srv.hash(1, target.user);
+            try upd_srv.done();
+        }
+        {
+            const upd_ok = try self.conn.prepare("UPDATE pair_requests SET status='approved' WHERE id=?;");
+            defer upd_ok.close();
+            try upd_ok.text(1, target.id);
+            try upd_ok.done();
+        }
+        {
+            const rej = try self.conn.prepare("UPDATE pair_requests SET status='rejected' WHERE status='pending' AND id!=?;");
+            defer rej.close();
+            try rej.text(1, target.id);
+            try rej.done();
+        }
+        try self.event("pair_approve", &std.fmt.bytesToHex(target.user, .lower), target.id);
+        try self.conn.exec("COMMIT;");
+        a.free(target.status);
+        target.status = try a.dupe(u8, "approved");
+        return target;
+    }
+    pub fn rejectPairRequest(self: Registry, id: []const u8) !void {
+        try self.conn.exec("BEGIN IMMEDIATE;");
+        errdefer self.conn.exec("ROLLBACK;") catch {};
+        {
+            const stmt = try self.conn.prepare("UPDATE pair_requests SET status='rejected' WHERE id=? AND status='pending';");
+            defer stmt.close();
+            try stmt.text(1, id);
+            try stmt.done();
+        }
+        if (self.conn.changes() != 1) return error.PairRequestNotFound;
+        try self.event("pair_reject", "", id);
+        try self.conn.exec("COMMIT;");
     }
 };
 pub fn validName(name: []const u8) bool {
