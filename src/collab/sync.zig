@@ -28,6 +28,28 @@ pub const Pending = struct {
     known: []const []const u8 = &.{},
     proposal: []const u8 = "",
 };
+fn updateMatchingPeerHeads(a: A, db: *db_mod.RepoDb, project: p.Hash, branch: []const u8, cid: u32) !void {
+    const peer_prefix = "local.peer.";
+    const PeerMeta = struct { link: []const u8 = "" };
+    var matched_names: std.ArrayList([]u8) = .empty;
+    defer {
+        for (matched_names.items) |n| a.free(n);
+        matched_names.deinit(a);
+    }
+    for (db.configs.items) |cfg| {
+        if (!std.mem.startsWith(u8, cfg.name, peer_prefix)) continue;
+        const parsed = std.json.parseFromSlice(PeerMeta, a, cfg.path, .{ .ignore_unknown_fields = true }) catch continue;
+        defer parsed.deinit();
+        const peer_link = Link.parse(parsed.value.link) catch continue;
+        if (p.eql(peer_link.project, project)) {
+            try matched_names.append(a, try a.dupe(u8, cfg.name[peer_prefix.len..]));
+        }
+    }
+    for (matched_names.items) |pname| {
+        try db.setRemoteTrackingHead(pname, branch, cid);
+    }
+}
+
 fn derived(id: []const u8, action: []const u8, offset: u64) [16]u8 {
     var h = std.crypto.hash.Blake3.init(.{});
     h.update(id);
@@ -262,6 +284,9 @@ pub fn executeCertified(a: A, io: std.Io, path: []const u8, args: []const []cons
             const tracking = try std.fmt.allocPrint(a, "peers/{s}/{s}", .{ try p.hex(a, &link.project), tracked_branch });
             const old = if (db.findBranchByName(tracking)) |b| db.branches.items[b].head_commit else null;
             if (!try db.compareAndSwapBranchHead(tracking, old, cid)) return error.StaleHead;
+            if (pending.proposal.len == 0) {
+                try updateMatchingPeerHeads(a, &db, link.project, branch, cid);
+            }
             try db.saveToFile(io, path);
         }
     }
@@ -271,6 +296,34 @@ pub fn executeCertified(a: A, io: std.Io, path: []const u8, args: []const []cons
     var db = try db_mod.RepoDb.loadFromFile(a, io, path);
     defer db.deinit();
     _ = db.unsetConfig(key);
+    if (upload and pending.proposal.len == 0) {
+        var pub_cid_opt: ?u32 = null;
+        if (p.parseHash(pending.head)) |target_hash| {
+            const hashes = try db.computeAllCommitStructuralHashes(a);
+            defer a.free(hashes);
+            for (hashes, 0..) |h, i| {
+                if (p.eql(h, target_hash)) {
+                    pub_cid_opt = @intCast(i);
+                    break;
+                }
+            }
+        } else |_| {}
+        if (pub_cid_opt == null) {
+            if (db.findBranchByName(branch)) |b_id| {
+                pub_cid_opt = db.branches.items[b_id].head_commit;
+            }
+        }
+        if (pub_cid_opt) |pub_cid| {
+            try updateMatchingPeerHeads(a, &db, link.project, branch, pub_cid);
+            const proj_hex = try p.hex(a, &link.project);
+            defer a.free(proj_hex);
+            const tracking = try std.fmt.allocPrint(a, "peers/{s}/{s}", .{ proj_hex, branch });
+            defer a.free(tracking);
+            if (db.findBranchByName(tracking)) |t_bid| {
+                db.branches.items[t_bid].head_commit = pub_cid;
+            }
+        }
+    }
     try db.saveToFile(io, path);
     std.Io.Dir.cwd().deleteFile(io, file_path) catch {};
     if (json) try out.print("{s}\n", .{try std.json.Stringify.valueAlloc(a, .{ .ok = true, .operation = if (upload) "publish" else if (seed) "seed" else "fetch", .head = transfer.proposed, .bytes = transfer.size, .checkout_preserved = true }, .{})}) else try out.print("{s}: {s} ({d} bytes); checkout preserved\n", .{ if (upload) "Published" else if (seed) "Seed created" else "Fetched", transfer.proposed, transfer.size });

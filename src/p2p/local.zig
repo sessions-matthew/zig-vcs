@@ -167,6 +167,7 @@ pub fn execute(backing: A, io: std.Io, workspace: []const u8, raw: []const []con
             if (eq(pending.address, peer.link)) return error.PendingPeerTransfer;
         };
         _ = db.unsetConfig(try key(a, args.items[1]));
+        db.removeRemoteTrackingHeads(args.items[1]);
         try db.saveToFile(io, ctx.db_path);
         if (json) try printValue(a, out, .{ .ok = true }, true) else try out.print("Removed local connection '{s}'; remote access grants are unchanged.\n", .{args.items[1]});
     } else if (eq(cmd, "list")) {
@@ -349,6 +350,7 @@ pub fn renamePeerInWorkspace(
     const saved = try a.dupe(u8, raw);
     _ = db.unsetConfig(old_key);
     try db.setConfig(new_key, saved);
+    try db.renameRemoteTrackingHeads(old_name, new_name);
     try db.saveToFile(io, ctx.db_path);
     return true;
 }
@@ -410,18 +412,42 @@ pub fn syncNamed(backing: A, io: std.Io, workspace: []const u8, args: []const []
                 break;
             };
             if (!eq(expected, "-") and !p.eql(try p.parseHash(expected), @splat(0))) {
-                var db = try db_mod.RepoDb.loadFromFile(a, io, ctx.db_path);
-                defer db.deinit();
-                const target = db.findBranchByName(branch) orelse return error.BranchNotFound;
-                const hashes = try db.computeAllCommitStructuralHashes(a);
-                var remote: ?u32 = null;
-                for (hashes, 0..) |hash, i| if (p.eql(hash, try p.parseHash(expected))) {
-                    remote = @intCast(i);
-                    break;
+                const obs_res = blk_obs: {
+                    var db = try db_mod.RepoDb.loadFromFile(a, io, ctx.db_path);
+                    defer db.deinit();
+                    const target = db.findBranchByName(branch) orelse return error.BranchNotFound;
+                    const hashes = try db.computeAllCommitStructuralHashes(a);
+                    var remote: ?u32 = null;
+                    for (hashes, 0..) |hash, i| if (p.eql(hash, try p.parseHash(expected))) {
+                        remote = @intCast(i);
+                        break;
+                    };
+                    const head_cid = db.branches.items[target].head_commit;
+                    const up_to_date = if (remote != null) p.eql(hashes[head_cid], try p.parseHash(expected)) else false;
+                    const ancestor_ok = if (remote) |rem_cid| db.isCommitAncestor(rem_cid, head_cid) else false;
+                    var needs_record = false;
+                    if (remote) |rem_cid| {
+                        const tracking_spec = try std.fmt.allocPrint(a, "{s}/{s}", .{ args[1], branch });
+                        const already = db.resolveRemoteTrackingCommit(tracking_spec);
+                        needs_record = (already == null or already.? != rem_cid);
+                    }
+                    break :blk_obs .{
+                        .remote = remote,
+                        .ancestor_ok = ancestor_ok,
+                        .up_to_date = up_to_date,
+                        .needs_record = needs_record,
+                    };
                 };
-                const head_cid = db.branches.items[target].head_commit;
-                if (remote == null or !db.isCommitAncestor(remote.?, head_cid)) return error.PeerFetchRequired;
-                if (p.eql(hashes[head_cid], try p.parseHash(expected))) {
+                if (obs_res.needs_record) {
+                    const lock_obs = try host.lockRepository(a, io, ctx.db_path);
+                    defer lock_obs.close(io);
+                    var db_obs = try db_mod.RepoDb.loadFromFile(a, io, ctx.db_path);
+                    defer db_obs.deinit();
+                    try db_obs.setRemoteTrackingHead(args[1], branch, obs_res.remote.?);
+                    try db_obs.saveToFile(io, ctx.db_path);
+                }
+                if (obs_res.remote == null or !obs_res.ancestor_ok) return error.PeerFetchRequired;
+                if (obs_res.up_to_date) {
                     if (json) {
                         try out.print("{s}\n", .{try std.json.Stringify.valueAlloc(a, .{ .ok = true, .operation = "publish", .head = expected, .bytes = @as(u64, 0), .up_to_date = true, .checkout_preserved = true }, .{})});
                     } else {

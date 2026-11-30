@@ -803,6 +803,8 @@ fn executeCommandInDirImpl(
         defer ctx.deinit(gpa);
         var db = try repo_db.RepoDb.loadFromFileLazy(gpa, io, ctx.db_path);
         defer db.deinit();
+        maybeBootstrapGitCacheTracking(gpa, io, ctx.db_path, &repository_lock, &db);
+        const active_branch = db.branches.items[db.worktrees.items[ctx.wt_id].branch_id].name;
         var base_cid: ?repo_db.CommitId = null;
         var start_cid: ?repo_db.CommitId = db.branches.items[db.worktrees.items[ctx.wt_id].branch_id].head_commit;
         var max_count: ?usize = null;
@@ -851,7 +853,7 @@ fn executeCommandInDirImpl(
             try db.formatCommitLogRange(gpa, base_cid, start_cid, max_count, include_stat, path_filter);
         defer gpa.free(log_text);
         if (!json_mode and resolveUseColor(&db, color_opt, is_tty)) {
-            try writeColorizedCommitLog(log_text, stdout);
+            try writeColorizedCommitLog(&db, active_branch, log_text, stdout);
         } else {
             try stdout.writeAll(log_text);
         }
@@ -1369,6 +1371,7 @@ fn executeCommandInDirImpl(
                 cloned_db.worktrees.items[0].branch_id = main_bid;
                 cloned_db.worktrees.items[0].working_tree_id = cloned_db.commits.items[fetched_cid].root_tree_id;
                 cloned_db.worktrees.items[0].is_dirty = false;
+                try cloned_db.setRemoteTrackingHead("origin", "main", fetched_cid);
                 try materializer.materializeWorktreeToDir(gpa, io, &cloned_db, 0, dst_dir);
                 try cloned_db.saveToFile(io, dst_db_path);
             }
@@ -1566,6 +1569,9 @@ fn executeCommandInDirImpl(
             defer remote_db.deinit();
 
             const fetched_cid = try db.fetchFromRemote(&remote_db, target.branch_name);
+            if (db.findRemotePath(target.remote_arg) != null) {
+                try db.recordRemoteTrackingFromSnap(target.remote_arg, &remote_db);
+            }
             try db.saveToFile(io, ctx.db_path);
             try stdout.print("Fetched '{s}' from {s} -> local commit c{d}\n", .{ target.branch_name, target.remote_arg, fetched_cid });
         }
@@ -1644,6 +1650,9 @@ fn executeCommandInDirImpl(
             const author = try db.resolveCommitAuthorAlloc(gpa, null);
             defer gpa.free(author);
             const pulled_cid = try db.pullFromRemote(ctx.wt_id, &remote_db, target.branch_name, author);
+            if (db.findRemotePath(target.remote_arg) != null) {
+                try db.recordRemoteTrackingFromSnap(target.remote_arg, &remote_db);
+            }
             try materializer.materializeWorktreeToDir(gpa, io, &db, ctx.wt_id, ctx.worktree_dir);
             try db.saveToFile(io, ctx.db_path);
             try stdout.print("Pulled '{s}' from {s} -> commit c{d}\n", .{ target.branch_name, target.remote_arg, pulled_cid });
@@ -1884,6 +1893,10 @@ fn executeCommandInDirImpl(
                 defer gpa.free(remote_db_path);
                 try remote_db.saveToFile(io, remote_db_path);
             }
+            if (db.findRemotePath(target.remote_arg) != null) {
+                try db.recordRemoteTrackingFromSnap(target.remote_arg, &remote_db);
+                try db.saveToFile(io, ctx.db_path);
+            }
             try stdout.print("Pushed '{s}' to {s} -> remote commit c{d}\n", .{ target.branch_name, target.remote_arg, pushed_cid });
         }
     } else if (std.mem.eql(u8, subcmd, "branch")) {
@@ -1941,10 +1954,14 @@ fn executeCommandInDirImpl(
             try db.saveToFile(io, ctx.db_path);
             try stdout.print("Created branch '{s}' at c{d}\n", .{ pos_args.items[0], cur_head });
         } else if (json_mode) {
+            if (show_all) maybeBootstrapGitCacheTracking(gpa, io, ctx.db_path, &repository_lock, &db);
             const json_txt = try db.formatBranchesJson(gpa, ctx.wt_id);
             defer gpa.free(json_txt);
             try stdout.writeAll(json_txt);
         } else {
+            if (show_all and !show_internal) {
+                maybeBootstrapGitCacheTracking(gpa, io, ctx.db_path, &repository_lock, &db);
+            }
             try printBranchList(gpa, &db, ctx.wt_id, show_all, show_internal, resolveUseColor(&db, global_color_opt, is_tty), stdout);
         }
     } else if (std.mem.eql(u8, subcmd, "show")) {
@@ -3488,7 +3505,84 @@ fn writeColorizedUnifiedDiff(diff_text: []const u8, writer: *Io.Writer) !void {
     }
 }
 
-fn writeColorizedCommitHeaderDecorations(line: []const u8, prefix_start: usize, prefix_end: usize, writer: *Io.Writer) !void {
+fn maybeBootstrapGitCacheTracking(
+    gpa: Allocator,
+    io: Io,
+    db_path: []const u8,
+    repository_lock: *?Io.File,
+    db: *repo_db.RepoDb,
+) void {
+    if (db.findRemotePath("origin") == null) return;
+    for (db.configs.items) |cfg| {
+        if (std.mem.startsWith(u8, cfg.name, repo_db.RepoDb.REMOTE_HEAD_PREFIX ++ "origin/")) return;
+    }
+
+    const vcs_dir = std.fs.path.dirname(db_path) orelse ".vcs";
+    const cache_dir = std.fmt.allocPrint(gpa, "{s}/git-remote-cache", .{vcs_dir}) catch return;
+    defer gpa.free(cache_dir);
+    const cache_head = std.fmt.allocPrint(gpa, "{s}/HEAD", .{cache_dir}) catch return;
+    defer gpa.free(cache_head);
+
+    _ = Io.Dir.cwd().statFile(io, cache_head, .{}) catch return;
+
+    var cached_db = git_interop.loadRepoDbFromNativeGit(gpa, io, cache_dir) catch return;
+    defer cached_db.deinit();
+
+    db.recordRemoteTrackingFromSnap("origin", &cached_db) catch return;
+
+    const SavedPair = struct { key: []u8, val: []u8 };
+    var pairs: std.ArrayList(SavedPair) = .empty;
+    defer {
+        for (pairs.items) |p_item| {
+            gpa.free(p_item.key);
+            gpa.free(p_item.val);
+        }
+        pairs.deinit(gpa);
+    }
+    for (db.configs.items) |cfg| {
+        if (!std.mem.startsWith(u8, cfg.name, repo_db.RepoDb.REMOTE_HEAD_PREFIX ++ "origin/")) continue;
+        const k_dup = gpa.dupe(u8, cfg.name) catch return;
+        const v_dup = gpa.dupe(u8, cfg.path) catch {
+            gpa.free(k_dup);
+            return;
+        };
+        pairs.append(gpa, .{ .key = k_dup, .val = v_dup }) catch {
+            gpa.free(k_dup);
+            gpa.free(v_dup);
+            return;
+        };
+    }
+    if (pairs.items.len == 0) return;
+
+    // Release shared lock cleanly before acquiring exclusive lock to avoid upgrading in-place.
+    const was_locked = (repository_lock.* != null);
+    if (repository_lock.*) |lf| {
+        lf.close(io);
+        repository_lock.* = null;
+    }
+    defer if (was_locked and repository_lock.* == null) {
+        repository_lock.* = repo_lock.acquireShared(gpa, io, db_path) catch null;
+    };
+
+    const ex_lock = repo_lock.acquire(gpa, io, db_path) catch return;
+    defer ex_lock.close(io);
+
+    var db_w = repo_db.RepoDb.loadFromFileLazy(gpa, io, db_path) catch return;
+    defer db_w.deinit();
+    for (pairs.items) |p_item| {
+        db_w.setConfig(p_item.key, p_item.val) catch return;
+    }
+    db_w.saveToFile(io, db_path) catch {};
+}
+
+fn writeColorizedCommitHeaderDecorations(
+    db: *const repo_db.RepoDb,
+    active_branch: []const u8,
+    line: []const u8,
+    prefix_start: usize,
+    prefix_end: usize,
+    writer: *Io.Writer,
+) !void {
     if (prefix_start == 2) {
         try writer.writeAll("\x1b[1;32m*\x1b[0m ");
     }
@@ -3502,7 +3596,17 @@ fn writeColorizedCommitHeaderDecorations(line: []const u8, prefix_start: usize, 
             while (dec_it.next()) |item| {
                 if (!first_item) try writer.writeAll("\x1b[1;36m, \x1b[0m");
                 first_item = false;
-                const item_c = if (std.mem.startsWith(u8, item, "tag: ")) "\x1b[1;33m" else "\x1b[1;36m";
+                const is_remote_ref = !std.mem.startsWith(u8, item, "tag: ") and
+                    db.findBranchByName(item) == null and
+                    std.mem.indexOfScalar(u8, item, '/') != null;
+                const item_c = if (std.mem.startsWith(u8, item, "tag: "))
+                    "\x1b[1;33m"
+                else if (std.mem.eql(u8, item, active_branch))
+                    "\x1b[1;32m"
+                else if (is_remote_ref or std.mem.startsWith(u8, item, "peers/") or std.mem.startsWith(u8, item, "reviews/"))
+                    "\x1b[1;31m"
+                else
+                    "\x1b[1;36m";
                 try writer.print("{s}{s}\x1b[0m", .{ item_c, item });
             }
             try writer.writeAll("\x1b[1;36m)\x1b[0m");
@@ -3524,7 +3628,7 @@ fn writeColorizedCommitHeaderDecorations(line: []const u8, prefix_start: usize, 
     if (rest.len > 0) try writer.writeAll(rest);
 }
 
-fn writeColorizedCommitLog(log_text: []const u8, writer: *Io.Writer) !void {
+fn writeColorizedCommitLog(db: *const repo_db.RepoDb, active_branch: []const u8, log_text: []const u8, writer: *Io.Writer) !void {
     var line_iter = std.mem.splitScalar(u8, log_text, '\n');
     var first = true;
     while (line_iter.next()) |line| {
@@ -3534,14 +3638,14 @@ fn writeColorizedCommitLog(log_text: []const u8, writer: *Io.Writer) !void {
         if (std.mem.startsWith(u8, line, "* commit ")) {
             var end: usize = "* commit ".len;
             while (end < line.len and line[end] != ' ') : (end += 1) {}
-            try writeColorizedCommitHeaderDecorations(line, 2, end, writer);
+            try writeColorizedCommitHeaderDecorations(db, active_branch, line, 2, end, writer);
         } else if (std.mem.startsWith(u8, line, "commit ")) {
             var end: usize = "commit ".len;
             while (end < line.len and line[end] != ' ') : (end += 1) {}
-            try writeColorizedCommitHeaderDecorations(line, 0, end, writer);
+            try writeColorizedCommitHeaderDecorations(db, active_branch, line, 0, end, writer);
         } else if (line[0] == 'c' and line.len > 1 and std.ascii.isDigit(line[1])) {
             const sp = std.mem.indexOfScalar(u8, line, ' ') orelse line.len;
-            try writeColorizedCommitHeaderDecorations(line, 0, sp, writer);
+            try writeColorizedCommitHeaderDecorations(db, active_branch, line, 0, sp, writer);
         } else if (std.mem.startsWith(u8, line, "| Author:") or std.mem.startsWith(u8, line, "| Date:")) {
             try writer.print("\x1b[36m|\x1b[0m \x1b[2m{s}\x1b[0m", .{line[2..]});
         } else if (std.mem.startsWith(u8, line, "| ")) {
@@ -3560,6 +3664,13 @@ fn writeColorizedCommitLog(log_text: []const u8, writer: *Io.Writer) !void {
     }
 }
 
+fn containsStringSlice(haystack: []const []const u8, needle: []const u8) bool {
+    for (haystack) |item| {
+        if (std.mem.eql(u8, item, needle)) return true;
+    }
+    return false;
+}
+
 fn printBranchList(
     gpa: Allocator,
     db: *const repo_db.RepoDb,
@@ -3572,52 +3683,94 @@ fn printBranchList(
     const pal = Palette.init(use_color);
     const cur_br = db.worktrees.items[wt_id].branch_id;
     const LinkMod = @import("collab/link.zig").Link;
+
+    var emitted_remote_refs: std.ArrayList([]u8) = .empty;
+    defer {
+        for (emitted_remote_refs.items) |s| gpa.free(s);
+        emitted_remote_refs.deinit(gpa);
+    }
+
+    // 1. Local branches (and internal branches when `--internal` or currently checked out).
     for (db.branches.items) |br| {
         const is_internal = repo_db.RepoDb.isInternalTrackingBranchName(br.name);
-        if (is_internal and br.id != cur_br and !show_all and !show_internal) continue;
+        if (is_internal and (br.id != cur_br or (show_all and !show_internal)) and !show_internal) continue;
         const is_cur = (br.id == cur_br);
         const mark = if (is_cur) "* " else "  ";
-        if (is_internal and !show_internal) {
-            if (std.mem.startsWith(u8, br.name, "peers/")) {
-                const rest = br.name["peers/".len..];
-                if (std.mem.indexOfScalar(u8, rest, '/')) |slash| {
-                    const proj_hex = rest[0..slash];
-                    const rem_br = rest[slash + 1 ..];
-                    var matched_peer: ?[]const u8 = null;
-                    for (db.configs.items) |cfg| {
-                        if (!std.mem.startsWith(u8, cfg.name, "local.peer.")) continue;
-                        const PeerMeta = struct { link: []const u8 = "" };
-                        const parsed = std.json.parseFromSlice(PeerMeta, gpa, cfg.path, .{ .ignore_unknown_fields = true }) catch continue;
-                        defer parsed.deinit();
-                        const link = LinkMod.parse(parsed.value.link) catch continue;
-                        const hex = std.fmt.bytesToHex(link.project, .lower);
-                        if (std.mem.eql(u8, &hex, proj_hex)) {
-                            matched_peer = cfg.name["local.peer.".len..];
-                            break;
-                        }
+        const name_c = if (is_cur) pal.bold_green else "";
+        const name_r = if (is_cur) pal.reset else "";
+        try writer.print("{s}{s}{s}{s}\t{s}c{d}{s}\n", .{ name_c, mark, br.name, name_r, pal.yellow, br.head_commit, pal.reset });
+    }
+
+    if (!show_all or show_internal) return;
+
+    // 2. Recorded remote & peer tracking heads (`local.remote_head.<remote>/<branch>`).
+    for (db.configs.items) |cfg| {
+        if (!std.mem.startsWith(u8, cfg.name, repo_db.RepoDb.REMOTE_HEAD_PREFIX)) continue;
+        const ref_spec = cfg.name[repo_db.RepoDb.REMOTE_HEAD_PREFIX.len..];
+        const slash = std.mem.indexOfScalar(u8, ref_spec, '/') orelse continue;
+        const rem_name = ref_spec[0..slash];
+        const rem_br = ref_spec[slash + 1 ..];
+        if (rem_name.len == 0 or rem_br.len == 0) continue;
+        if (!db.hasConfiguredRemoteOrPeer(rem_name)) continue;
+        const cid = std.fmt.parseInt(repo_db.CommitId, cfg.path, 10) catch continue;
+        if (cid >= db.commits.items.len) continue;
+        if (!containsStringSlice(emitted_remote_refs.items, ref_spec)) {
+            try emitted_remote_refs.append(gpa, try gpa.dupe(u8, ref_spec));
+            try writer.print("{s}  {s}{s}\t{s}c{d}{s}\n", .{ pal.red, ref_spec, pal.reset, pal.yellow, cid, pal.reset });
+        }
+    }
+
+    // 3. Remaining internal `peers/<hex>/<br>` and `reviews/<id>` branches.
+    for (db.branches.items) |br| {
+        const is_internal = repo_db.RepoDb.isInternalTrackingBranchName(br.name);
+        if (!is_internal) continue;
+        const is_cur = (br.id == cur_br);
+        const mark = if (is_cur) "* " else "  ";
+        if (std.mem.startsWith(u8, br.name, "peers/")) {
+            const rest = br.name["peers/".len..];
+            if (std.mem.indexOfScalar(u8, rest, '/')) |slash| {
+                const proj_hex = rest[0..slash];
+                const rem_br = rest[slash + 1 ..];
+                var matched_peer: ?[]const u8 = null;
+                for (db.configs.items) |cfg| {
+                    if (!std.mem.startsWith(u8, cfg.name, "local.peer.")) continue;
+                    const PeerMeta = struct { link: []const u8 = "" };
+                    const parsed = std.json.parseFromSlice(PeerMeta, gpa, cfg.path, .{ .ignore_unknown_fields = true }) catch continue;
+                    defer parsed.deinit();
+                    const link = LinkMod.parse(parsed.value.link) catch continue;
+                    const hex = std.fmt.bytesToHex(link.project, .lower);
+                    if (std.mem.eql(u8, &hex, proj_hex)) {
+                        matched_peer = cfg.name["local.peer.".len..];
+                        break;
                     }
-                    const name_c = if (is_cur) pal.bold_green else pal.cyan;
-                    if (matched_peer) |peer_name| {
-                        try writer.print("{s}{s}{s}/{s}{s}\t{s}c{d}{s}\n", .{ name_c, mark, peer_name, rem_br, pal.reset, pal.yellow, br.head_commit, pal.reset });
-                    } else if (proj_hex.len >= 12) {
+                }
+                if (matched_peer) |peer_name| {
+                    const label = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ peer_name, rem_br });
+                    defer gpa.free(label);
+                    if (!containsStringSlice(emitted_remote_refs.items, label)) {
+                        try emitted_remote_refs.append(gpa, try gpa.dupe(u8, label));
+                        const name_c = if (is_cur) pal.bold_green else pal.red;
+                        try writer.print("{s}{s}{s}{s}\t{s}c{d}{s}\n", .{ name_c, mark, label, pal.reset, pal.yellow, br.head_commit, pal.reset });
+                    }
+                } else {
+                    const name_c = if (is_cur) pal.bold_green else pal.red;
+                    if (proj_hex.len >= 12) {
                         try writer.print("{s}{s}peers/{s}../{s}{s}\t{s}c{d}{s}\n", .{ name_c, mark, proj_hex[0..12], rem_br, pal.reset, pal.yellow, br.head_commit, pal.reset });
                     } else {
                         try writer.print("{s}{s}{s}{s}\t{s}c{d}{s}\n", .{ name_c, mark, br.name, pal.reset, pal.yellow, br.head_commit, pal.reset });
                     }
-                    continue;
                 }
-            } else if (std.mem.startsWith(u8, br.name, "reviews/")) {
-                const rest = br.name["reviews/".len..];
-                if (rest.len > 12) {
-                    const name_c = if (is_cur) pal.bold_green else pal.magenta;
-                    try writer.print("{s}{s}reviews/{s}..{s}\t{s}c{d}{s}\n", .{ name_c, mark, rest[0..12], pal.reset, pal.yellow, br.head_commit, pal.reset });
-                    continue;
-                }
+                continue;
+            }
+        } else if (std.mem.startsWith(u8, br.name, "reviews/")) {
+            const rest = br.name["reviews/".len..];
+            const name_c = if (is_cur) pal.bold_green else pal.magenta;
+            if (rest.len > 12) {
+                try writer.print("{s}{s}reviews/{s}..{s}\t{s}c{d}{s}\n", .{ name_c, mark, rest[0..12], pal.reset, pal.yellow, br.head_commit, pal.reset });
+            } else {
+                try writer.print("{s}{s}{s}{s}\t{s}c{d}{s}\n", .{ name_c, mark, br.name, pal.reset, pal.yellow, br.head_commit, pal.reset });
             }
         }
-        const name_c = if (is_cur) pal.bold_green else "";
-        const name_r = if (is_cur) pal.reset else "";
-        try writer.print("{s}{s}{s}{s}\t{s}c{d}{s}\n", .{ name_c, mark, br.name, name_r, pal.yellow, br.head_commit, pal.reset });
     }
 }
 

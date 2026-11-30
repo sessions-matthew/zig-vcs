@@ -2251,6 +2251,133 @@ pub const RepoDb = struct {
         return null;
     }
 
+    pub const REMOTE_HEAD_PREFIX = "local.remote_head.";
+
+    pub fn hasConfiguredRemoteOrPeer(self: *const RepoDb, remote_name: []const u8) bool {
+        if (remote_name.len == 0) return false;
+        if (self.findRemotePath(remote_name) != null) return true;
+        var key_buf: [192]u8 = undefined;
+        if (std.fmt.bufPrint(&key_buf, "local.peer.{s}", .{remote_name})) |k| {
+            return self.getConfig(k) != null;
+        } else |_| {
+            const k = std.fmt.allocPrint(self.allocator, "local.peer.{s}", .{remote_name}) catch return false;
+            defer self.allocator.free(k);
+            return self.getConfig(k) != null;
+        }
+    }
+
+    pub fn setRemoteTrackingHead(self: *RepoDb, remote_name: []const u8, branch_name: []const u8, cid: CommitId) !void {
+        if (remote_name.len == 0 or branch_name.len == 0 or
+            std.mem.indexOfScalar(u8, remote_name, '/') != null or
+            cid >= self.commits.items.len) return;
+        const cfg_key = try std.fmt.allocPrint(self.allocator, REMOTE_HEAD_PREFIX ++ "{s}/{s}", .{ remote_name, branch_name });
+        defer self.allocator.free(cfg_key);
+        var val_buf: [32]u8 = undefined;
+        const val = try std.fmt.bufPrint(&val_buf, "{d}", .{cid});
+        try self.setConfig(cfg_key, val);
+    }
+
+    pub fn removeRemoteTrackingHeads(self: *RepoDb, remote_name: []const u8) void {
+        if (remote_name.len == 0) return;
+        const prefix = std.fmt.allocPrint(self.allocator, REMOTE_HEAD_PREFIX ++ "{s}/", .{remote_name}) catch return;
+        defer self.allocator.free(prefix);
+        var idx = self.configs.items.len;
+        while (idx > 0) {
+            idx -= 1;
+            if (std.mem.startsWith(u8, self.configs.items[idx].name, prefix)) {
+                var removed = self.configs.orderedRemove(idx);
+                removed.deinit(self.allocator);
+            }
+        }
+    }
+
+    pub fn renameRemoteTrackingHeads(self: *RepoDb, old_name: []const u8, new_name: []const u8) !void {
+        if (old_name.len == 0 or new_name.len == 0 or std.mem.eql(u8, old_name, new_name)) return;
+        if (std.mem.indexOfScalar(u8, new_name, '/') != null) return;
+        const old_prefix = try std.fmt.allocPrint(self.allocator, REMOTE_HEAD_PREFIX ++ "{s}/", .{old_name});
+        defer self.allocator.free(old_prefix);
+
+        const Entry = struct { br: []u8, val: []u8 };
+        var saved: std.ArrayList(Entry) = .empty;
+        defer {
+            for (saved.items) |it| {
+                self.allocator.free(it.br);
+                self.allocator.free(it.val);
+            }
+            saved.deinit(self.allocator);
+        }
+
+        for (self.configs.items) |cfg| {
+            if (!std.mem.startsWith(u8, cfg.name, old_prefix)) continue;
+            const br_dup = try self.allocator.dupe(u8, cfg.name[old_prefix.len..]);
+            errdefer self.allocator.free(br_dup);
+            const val_dup = try self.allocator.dupe(u8, cfg.path);
+            errdefer self.allocator.free(val_dup);
+            try saved.append(self.allocator, .{ .br = br_dup, .val = val_dup });
+        }
+
+        self.removeRemoteTrackingHeads(old_name);
+        for (saved.items) |it| {
+            const new_key = try std.fmt.allocPrint(self.allocator, REMOTE_HEAD_PREFIX ++ "{s}/{s}", .{ new_name, it.br });
+            defer self.allocator.free(new_key);
+            try self.setConfig(new_key, it.val);
+        }
+    }
+
+    pub fn recordRemoteTrackingFromSnap(self: *RepoDb, remote_name: []const u8, remote: *const RepoDb) !void {
+        if (remote_name.len == 0 or std.mem.indexOfScalar(u8, remote_name, '/') != null) return;
+
+        const local_hashes = try self.computeAllCommitStructuralHashes(self.allocator);
+        defer self.allocator.free(local_hashes);
+        var local_hash_map = std.AutoHashMap(ArtifactHash, CommitId).init(self.allocator);
+        defer local_hash_map.deinit();
+        try local_hash_map.ensureTotalCapacity(@intCast(self.commits.items.len));
+        for (local_hashes, 0..) |lh, l_idx| {
+            if (l_idx > 0) local_hash_map.putAssumeCapacity(lh, @intCast(l_idx));
+        }
+
+        const remote_hashes = try remote.computeAllCommitStructuralHashes(self.allocator);
+        defer self.allocator.free(remote_hashes);
+
+        self.removeRemoteTrackingHeads(remote_name);
+        for (remote.branches.items) |rbr| {
+            if (isInternalTrackingBranchName(rbr.name)) continue;
+            if (rbr.head_commit == 0) {
+                if (remote.commits.items.len == 1 and self.commits.items.len == 1) {
+                    try self.setRemoteTrackingHead(remote_name, rbr.name, 0);
+                }
+                continue;
+            }
+            if (rbr.head_commit < remote_hashes.len) {
+                if (local_hash_map.get(remote_hashes[rbr.head_commit])) |mapped_cid| {
+                    try self.setRemoteTrackingHead(remote_name, rbr.name, mapped_cid);
+                }
+            }
+        }
+    }
+
+    pub fn resolveRemoteTrackingCommit(self: *const RepoDb, spec: []const u8) ?CommitId {
+        const trimmed = if (std.mem.startsWith(u8, spec, "remotes/")) spec["remotes/".len..] else spec;
+        const slash_idx = std.mem.indexOfScalar(u8, trimmed, '/') orelse return null;
+        const remote_name = trimmed[0..slash_idx];
+        const branch_name = trimmed[slash_idx + 1 ..];
+        if (remote_name.len == 0 or branch_name.len == 0) return null;
+        if (!self.hasConfiguredRemoteOrPeer(remote_name)) return null;
+
+        var key_buf: [256]u8 = undefined;
+        const cfg_val: ?[]const u8 = if (std.fmt.bufPrint(&key_buf, REMOTE_HEAD_PREFIX ++ "{s}/{s}", .{ remote_name, branch_name })) |k|
+            self.getConfig(k)
+        else |_| blk: {
+            const k = std.fmt.allocPrint(self.allocator, REMOTE_HEAD_PREFIX ++ "{s}/{s}", .{ remote_name, branch_name }) catch return null;
+            defer self.allocator.free(k);
+            break :blk self.getConfig(k);
+        };
+        const cid_str = cfg_val orelse return null;
+        const parsed = std.fmt.parseInt(CommitId, cid_str, 10) catch return null;
+        if (parsed >= self.commits.items.len) return null;
+        return parsed;
+    }
+
     /// Resolve a local branch name, canonical tracking ref (`peers/<hex>/<branch>`),
     /// or friendly `<peer>/<branch>` / `remotes/<peer>/<branch>` alias (read/merge/rebase only).
     pub fn resolveBranchOrPeerRef(self: *const RepoDb, name: []const u8) ?BranchId {
@@ -3810,6 +3937,12 @@ pub const RepoDb = struct {
                 const bid = self.worktrees.items[wt_id].branch_id;
                 break :blk self.branches.items[bid].head_commit;
             }
+            if (self.findBranchByName(base_str)) |bid| {
+                break :blk self.branches.items[bid].head_commit;
+            }
+            if (self.resolveRemoteTrackingCommit(base_str)) |rcid| {
+                break :blk rcid;
+            }
             if (self.resolveBranchOrPeerRef(base_str)) |bid| {
                 break :blk self.branches.items[bid].head_commit;
             }
@@ -4593,6 +4726,144 @@ pub const RepoDb = struct {
         return out.toOwnedSlice(allocator);
     }
 
+    const CommitDecorations = struct {
+        branches: std.ArrayList([]u8) = .empty,
+        remotes: std.ArrayList([]u8) = .empty,
+        tags: std.ArrayList([]u8) = .empty,
+
+        fn deinit(self: *CommitDecorations, allocator: Allocator) void {
+            for (self.branches.items) |s| allocator.free(s);
+            self.branches.deinit(allocator);
+            for (self.remotes.items) |s| allocator.free(s);
+            self.remotes.deinit(allocator);
+            for (self.tags.items) |s| allocator.free(s);
+            self.tags.deinit(allocator);
+        }
+
+        fn appendUnique(list: *std.ArrayList([]u8), allocator: Allocator, val: []const u8) !void {
+            for (list.items) |existing| {
+                if (std.mem.eql(u8, existing, val)) return;
+            }
+            const dup = try allocator.dupe(u8, val);
+            errdefer allocator.free(dup);
+            try list.append(allocator, dup);
+        }
+    };
+
+    fn collectCommitDecorations(self: *const RepoDb, allocator: Allocator, cid: CommitId) !CommitDecorations {
+        var decs: CommitDecorations = .{};
+        errdefer decs.deinit(allocator);
+
+        // 1. Local branches pointing at `cid`
+        for (self.branches.items) |br| {
+            if (isInternalTrackingBranchName(br.name)) continue;
+            if (br.head_commit == cid) {
+                try CommitDecorations.appendUnique(&decs.branches, allocator, br.name);
+            }
+        }
+
+        // 2. Recorded remote & peer tracking heads (`local.remote_head.<remote>/<branch>`)
+        for (self.configs.items) |cfg| {
+            if (!std.mem.startsWith(u8, cfg.name, REMOTE_HEAD_PREFIX)) continue;
+            const ref_spec = cfg.name[REMOTE_HEAD_PREFIX.len..];
+            const slash_idx = std.mem.indexOfScalar(u8, ref_spec, '/') orelse continue;
+            const rem_name = ref_spec[0..slash_idx];
+            const rem_br = ref_spec[slash_idx + 1 ..];
+            if (rem_name.len == 0 or rem_br.len == 0) continue;
+            if (!self.hasConfiguredRemoteOrPeer(rem_name)) continue;
+            const tracked_cid = std.fmt.parseInt(CommitId, cfg.path, 10) catch continue;
+            if (tracked_cid == cid) {
+                try CommitDecorations.appendUnique(&decs.remotes, allocator, ref_spec);
+            }
+        }
+
+        // 3. Internal P2P `peers/<hex>/<branch>` & `reviews/<id>` branches
+        const LinkMod = @import("../collab/link.zig").Link;
+        const PeerMeta = struct { link: []const u8 = "" };
+        for (self.branches.items) |br| {
+            if (!isInternalTrackingBranchName(br.name)) continue;
+            if (std.mem.startsWith(u8, br.name, "peers/")) {
+                const rest = br.name["peers/".len..];
+                const slash = std.mem.indexOfScalar(u8, rest, '/') orelse {
+                    if (br.head_commit == cid) try CommitDecorations.appendUnique(&decs.remotes, allocator, br.name);
+                    continue;
+                };
+                const proj_hex = rest[0..slash];
+                const rem_br = rest[slash + 1 ..];
+                var matched_any = false;
+                for (self.configs.items) |cfg| {
+                    if (!std.mem.startsWith(u8, cfg.name, "local.peer.")) continue;
+                    const parsed = std.json.parseFromSlice(PeerMeta, allocator, cfg.path, .{ .ignore_unknown_fields = true }) catch continue;
+                    defer parsed.deinit();
+                    const link = LinkMod.parse(parsed.value.link) catch continue;
+                    const hex = std.fmt.bytesToHex(link.project, .lower);
+                    if (!std.mem.eql(u8, &hex, proj_hex)) continue;
+                    matched_any = true;
+                    const pname = cfg.name["local.peer.".len..];
+                    const rh_key = try std.fmt.allocPrint(allocator, REMOTE_HEAD_PREFIX ++ "{s}/{s}", .{ pname, rem_br });
+                    defer allocator.free(rh_key);
+                    // Recorded `local.remote_head.<pname>/<rem_br>` overrides older `peers/` head.
+                    if (self.getConfig(rh_key) == null and br.head_commit == cid) {
+                        const label = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ pname, rem_br });
+                        defer allocator.free(label);
+                        try CommitDecorations.appendUnique(&decs.remotes, allocator, label);
+                    }
+                }
+                if (!matched_any and br.head_commit == cid) {
+                    if (proj_hex.len >= 12) {
+                        const label = try std.fmt.allocPrint(allocator, "peers/{s}../{s}", .{ proj_hex[0..12], rem_br });
+                        defer allocator.free(label);
+                        try CommitDecorations.appendUnique(&decs.remotes, allocator, label);
+                    } else {
+                        try CommitDecorations.appendUnique(&decs.remotes, allocator, br.name);
+                    }
+                }
+            } else if (std.mem.startsWith(u8, br.name, "reviews/") and br.head_commit == cid) {
+                const rest = br.name["reviews/".len..];
+                if (rest.len > 12) {
+                    const label = try std.fmt.allocPrint(allocator, "reviews/{s}..", .{rest[0..12]});
+                    defer allocator.free(label);
+                    try CommitDecorations.appendUnique(&decs.remotes, allocator, label);
+                } else {
+                    try CommitDecorations.appendUnique(&decs.remotes, allocator, br.name);
+                }
+            }
+        }
+
+        // 4. Tags pointing at `cid`
+        for (self.tags.items) |t| {
+            if (t.target_commit == cid) {
+                try CommitDecorations.appendUnique(&decs.tags, allocator, t.name);
+            }
+        }
+
+        return decs;
+    }
+
+    fn appendFormattedCommitDecorations(self: *const RepoDb, allocator: Allocator, out: *std.ArrayList(u8), cid: CommitId) !void {
+        var decs = try self.collectCommitDecorations(allocator, cid);
+        defer decs.deinit(allocator);
+        if (decs.branches.items.len == 0 and decs.remotes.items.len == 0 and decs.tags.items.len == 0) return;
+
+        var first_dec = true;
+        for (decs.branches.items) |bname| {
+            try out.appendSlice(allocator, if (first_dec) " (" else ", ");
+            first_dec = false;
+            try out.appendSlice(allocator, bname);
+        }
+        for (decs.remotes.items) |rname| {
+            try out.appendSlice(allocator, if (first_dec) " (" else ", ");
+            first_dec = false;
+            try out.appendSlice(allocator, rname);
+        }
+        for (decs.tags.items) |tname| {
+            try out.appendSlice(allocator, if (first_dec) " (" else ", ");
+            first_dec = false;
+            try out.print(allocator, "tag: {s}", .{tname});
+        }
+        try out.appendSlice(allocator, ")");
+    }
+
     /// Format the commit DAG in reverse topological order with branch & worktree annotations.
     pub fn formatCommitLogGraph(self: *const RepoDb, allocator: Allocator) ![]u8 {
         var out: std.ArrayList(u8) = .empty;
@@ -4605,32 +4876,7 @@ pub const RepoDb = struct {
             const conf_tag = if (self.treeHasConflicts(c.root_tree_id)) " [CONFLICTED]" else "";
 
             try out.print(allocator, "* commit c{d}", .{c.id});
-
-            // Collect branch/tag decorations pointing to `c.id`
-            var first_dec = true;
-            for (self.branches.items) |br| {
-                if (br.head_commit == c.id) {
-                    if (first_dec) {
-                        try out.appendSlice(allocator, " (");
-                        first_dec = false;
-                    } else {
-                        try out.appendSlice(allocator, ", ");
-                    }
-                    try out.print(allocator, "{s}", .{br.name});
-                }
-            }
-            for (self.tags.items) |t| {
-                if (t.target_commit == c.id) {
-                    if (first_dec) {
-                        try out.appendSlice(allocator, " (");
-                        first_dec = false;
-                    } else {
-                        try out.appendSlice(allocator, ", ");
-                    }
-                    try out.print(allocator, "tag: {s}", .{t.name});
-                }
-            }
-            if (!first_dec) try out.appendSlice(allocator, ")");
+            try self.appendFormattedCommitDecorations(allocator, &out, c.id);
 
             if (c.parent1) |p1| {
                 if (c.parent2) |p2| {
@@ -4990,10 +5236,12 @@ pub const RepoDb = struct {
 
         for (self.remotes.items, 0..) |r, idx| {
             if (std.mem.eql(u8, r.name, name)) {
+                const changed_url = !std.mem.eql(u8, self.remotes.items[idx].path, path);
                 try self.recordOplog("remote-set");
                 self.clearRedoStack();
                 self.allocator.free(self.remotes.items[idx].path);
                 self.remotes.items[idx].path = path_dup;
+                if (changed_url) self.removeRemoteTrackingHeads(name);
                 return;
             }
         }
@@ -5018,6 +5266,7 @@ pub const RepoDb = struct {
                 self.clearRedoStack();
                 var removed = self.remotes.orderedRemove(idx);
                 removed.deinit(self.allocator);
+                self.removeRemoteTrackingHeads(name);
                 return true;
             }
         }
@@ -5787,31 +6036,7 @@ pub const RepoDb = struct {
             emitted += 1;
 
             try out.print(allocator, "c{d}", .{c.id});
-
-            var first_dec = true;
-            for (self.branches.items) |br| {
-                if (br.head_commit == c.id) {
-                    if (first_dec) {
-                        try out.appendSlice(allocator, " (");
-                        first_dec = false;
-                    } else {
-                        try out.appendSlice(allocator, ", ");
-                    }
-                    try out.print(allocator, "{s}", .{br.name});
-                }
-            }
-            for (self.tags.items) |t| {
-                if (t.target_commit == c.id) {
-                    if (first_dec) {
-                        try out.appendSlice(allocator, " (");
-                        first_dec = false;
-                    } else {
-                        try out.appendSlice(allocator, ", ");
-                    }
-                    try out.print(allocator, "tag: {s}", .{t.name});
-                }
-            }
-            if (!first_dec) try out.appendSlice(allocator, ")");
+            try self.appendFormattedCommitDecorations(allocator, &out, c.id);
             if (self.treeHasConflicts(c.root_tree_id)) {
                 try out.appendSlice(allocator, " [CONFLICTED]");
             }
@@ -5958,31 +6183,7 @@ pub const RepoDb = struct {
             const conf_tag = if (self.treeHasConflicts(c.root_tree_id)) " [CONFLICTED]" else "";
 
             try out.print(allocator, "* commit c{d}", .{c.id});
-
-            var first_dec = true;
-            for (self.branches.items) |br| {
-                if (br.head_commit == c.id) {
-                    if (first_dec) {
-                        try out.appendSlice(allocator, " (");
-                        first_dec = false;
-                    } else {
-                        try out.appendSlice(allocator, ", ");
-                    }
-                    try out.print(allocator, "{s}", .{br.name});
-                }
-            }
-            for (self.tags.items) |t| {
-                if (t.target_commit == c.id) {
-                    if (first_dec) {
-                        try out.appendSlice(allocator, " (");
-                        first_dec = false;
-                    } else {
-                        try out.appendSlice(allocator, ", ");
-                    }
-                    try out.print(allocator, "tag: {s}", .{t.name});
-                }
-            }
-            if (!first_dec) try out.appendSlice(allocator, ")");
+            try self.appendFormattedCommitDecorations(allocator, &out, c.id);
 
             if (c.parent1) |p1| {
                 if (c.parent2) |p2| {
@@ -6096,9 +6297,27 @@ pub const RepoDb = struct {
             try appendJsonEscaped(allocator, &out, c.message);
             try out.print(
                 allocator,
-                ",\"timestamp\":{d},\"has_conflicts\":{s},\"files\":[",
+                ",\"timestamp\":{d},\"has_conflicts\":{s}",
                 .{ c.timestamp_sec, if (tree_ptr.hasConflicts()) "true" else "false" },
             );
+            var decs = try self.collectCommitDecorations(allocator, c.id);
+            defer decs.deinit(allocator);
+            try out.appendSlice(allocator, ",\"branches\":[");
+            for (decs.branches.items, 0..) |bname, d_i| {
+                if (d_i > 0) try out.append(allocator, ',');
+                try appendJsonEscaped(allocator, &out, bname);
+            }
+            try out.appendSlice(allocator, "],\"remotes\":[");
+            for (decs.remotes.items, 0..) |rname, d_i| {
+                if (d_i > 0) try out.append(allocator, ',');
+                try appendJsonEscaped(allocator, &out, rname);
+            }
+            try out.appendSlice(allocator, "],\"tags\":[");
+            for (decs.tags.items, 0..) |tname, d_i| {
+                if (d_i > 0) try out.append(allocator, ',');
+                try appendJsonEscaped(allocator, &out, tname);
+            }
+            try out.appendSlice(allocator, "],\"files\":[");
             if (c.id > 0) {
                 const parent_cid = c.parent1 orelse 0;
                 const parent_tid = self.commits.items[parent_cid].root_tree_id;
@@ -8063,6 +8282,14 @@ pub const RepoDb = struct {
             .name = orig_name,
             .path = orig_path,
         });
+        if (origin_url.len > 0) {
+            for (self.branches.items) |br| {
+                if (isInternalTrackingBranchName(br.name)) continue;
+                if (br.head_commit > 0 or self.commits.items.len == 1) {
+                    try self.setRemoteTrackingHead("origin", br.name, br.head_commit);
+                }
+            }
+        }
         try self.ensureActiveViewTreesMaterialized();
     }
 };

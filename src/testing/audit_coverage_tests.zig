@@ -1537,6 +1537,7 @@ test "Audit 15: Unified CLI UX — zigvcs:// clone/pull/push, origin/main refs, 
         const log_ref = try cli.executeCommandAlloc(a, io, clone_dir, &.{ "log", "--oneline", "origin/main" });
         defer a.free(log_ref);
         try std.testing.expect(std.mem.indexOf(u8, log_ref, "initial commit") != null);
+        try std.testing.expect(std.mem.indexOf(u8, log_ref, "origin/main") != null);
     }
 
     // 5. Contributor submits `join request` -> Owner approves with `join approve` (`--role contributor --expires 30d`) ->
@@ -1609,6 +1610,9 @@ test "Audit 15: Unified CLI UX — zigvcs:// clone/pull/push, origin/main refs, 
         // Owner exercises `pr show`, `pr review` -> `review_dir`, `task show`/`comment`/`close`, `--help`, and unknown flags.
         const f_out = try cli.executeCommandAlloc(a, io, owner_ws, &.{ "fetch", "origin", "--local" });
         defer a.free(f_out);
+        const o_log = try cli.executeCommandAlloc(a, io, owner_ws, &.{ "log", "--oneline", "--color=always" });
+        defer a.free(o_log);
+        try std.testing.expect(std.mem.indexOf(u8, o_log, "\x1b[1;31morigin/main\x1b[0m") != null);
         try std.testing.expect(p2p_cli.parseExpiryOrDuration("1y", 1000) catch 0 == 1000 + 31536000);
         try std.testing.expectError(error.UnknownFlag, cli.executeCommandAlloc(a, io, owner_ws, &.{ "status", "--bogus-flag" }));
 
@@ -2472,5 +2476,155 @@ test "Audit 17: Terminal ANSI color UX across status, status -s, overview, branc
         const spd_c = try cli.executeCommandAllocWithHome(a, io, root, &.{ "server", "paired", "--color=always" }, home);
         defer a.free(spd_c);
         try std.testing.expect(std.mem.indexOf(u8, spd_c, "\x1b[1;36mprod\x1b[0m") != null);
+    }
+}
+
+test "Audit 18: Remote & peer tracking positions in log, branch -a, revision ranges, ANSI colors & git-remote-cache bootstrap" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer a.free(root);
+
+    const upstream = try std.fmt.allocPrint(a, "{s}/upstream", .{root});
+    defer a.free(upstream);
+    const clone_ws = try std.fmt.allocPrint(a, "{s}/clone_ws", .{root});
+    defer a.free(clone_ws);
+
+    try Io.Dir.cwd().createDirPath(io, upstream);
+    {
+        const out_init = try cli.executeCommandAlloc(a, io, upstream, &.{"init"});
+        defer a.free(out_init);
+        try writeDiskFile(io, upstream, "app.txt", "v1\n");
+        const out_c1 = try cli.executeCommandAlloc(a, io, upstream, &.{ "commit", "-m", "initial upstream" });
+        defer a.free(out_c1);
+    }
+
+    // 1. Clone sets `origin/main` on c1; check oneline, JSON, branch -a, and ANSI colors
+    {
+        const out_cl = try cli.executeCommandAlloc(a, io, root, &.{ "clone", upstream, clone_ws });
+        defer a.free(out_cl);
+    }
+    const log1 = try cli.executeCommandAlloc(a, io, clone_ws, &.{ "log", "--oneline" });
+    defer a.free(log1);
+    try std.testing.expect(std.mem.indexOf(u8, log1, "c1 (main, origin/main) initial upstream") != null);
+
+    const json1 = try cli.executeCommandAlloc(a, io, clone_ws, &.{ "log", "--json" });
+    defer a.free(json1);
+    try std.testing.expect(std.mem.indexOf(u8, json1, "\"branches\":[\"main\"]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json1, "\"remotes\":[\"origin/main\"]") != null);
+
+    const col1 = try cli.executeCommandAlloc(a, io, clone_ws, &.{ "log", "--oneline", "--color=always" });
+    defer a.free(col1);
+    try std.testing.expect(std.mem.indexOf(u8, col1, "\x1b[1;32mmain\x1b[0m") != null);
+    try std.testing.expect(std.mem.indexOf(u8, col1, "\x1b[1;31morigin/main\x1b[0m") != null);
+
+    const br1 = try cli.executeCommandAlloc(a, io, clone_ws, &.{ "branch", "-a" });
+    defer a.free(br1);
+    try std.testing.expect(std.mem.indexOf(u8, br1, "origin/main") != null);
+
+    // 2. Local commit c2 advances `main`, leaving `origin/main` at c1
+    try writeDiskFile(io, clone_ws, "app.txt", "v2\n");
+    {
+        const out_c2 = try cli.executeCommandAlloc(a, io, clone_ws, &.{ "commit", "-m", "local work" });
+        defer a.free(out_c2);
+    }
+    const log2 = try cli.executeCommandAlloc(a, io, clone_ws, &.{ "log", "--oneline" });
+    defer a.free(log2);
+    try std.testing.expect(std.mem.indexOf(u8, log2, "c2 (main) local work") != null);
+    try std.testing.expect(std.mem.indexOf(u8, log2, "c1 (origin/main) initial upstream") != null);
+
+    const range_ahead = try cli.executeCommandAlloc(a, io, clone_ws, &.{ "log", "--oneline", "origin/main..main" });
+    defer a.free(range_ahead);
+    try std.testing.expect(std.mem.indexOf(u8, range_ahead, "local work") != null);
+    try std.testing.expect(std.mem.indexOf(u8, range_ahead, "initial upstream") == null);
+
+    // 3. Push updates `origin/main` to c2 without creating a spurious oplog entry
+    const clone_db_path = try std.fmt.allocPrint(a, "{s}/.vcs/db.vcs", .{clone_ws});
+    defer a.free(clone_db_path);
+    const oplog_before = blk_op: {
+        var db_tmp = try repo_db.RepoDb.loadFromFileLazy(a, io, clone_db_path);
+        defer db_tmp.deinit();
+        break :blk_op db_tmp.oplog.items.len;
+    };
+    {
+        const out_push = try cli.executeCommandAlloc(a, io, clone_ws, &.{"push"});
+        defer a.free(out_push);
+    }
+    const oplog_after = blk_op2: {
+        var db_tmp = try repo_db.RepoDb.loadFromFileLazy(a, io, clone_db_path);
+        defer db_tmp.deinit();
+        break :blk_op2 db_tmp.oplog.items.len;
+    };
+    try std.testing.expectEqual(oplog_before, oplog_after);
+
+    const log3 = try cli.executeCommandAlloc(a, io, clone_ws, &.{ "log", "--oneline" });
+    defer a.free(log3);
+    try std.testing.expect(std.mem.indexOf(u8, log3, "c2 (main, origin/main) local work") != null);
+
+    // 4. Upstream commit + fetch advances `origin/main` ahead of `main`
+    try writeDiskFile(io, upstream, "app.txt", "v3\n");
+    {
+        const out_c3 = try cli.executeCommandAlloc(a, io, upstream, &.{ "commit", "-m", "upstream ahead" });
+        defer a.free(out_c3);
+        const out_ft = try cli.executeCommandAlloc(a, io, clone_ws, &.{ "fetch", "origin", "main" });
+        defer a.free(out_ft);
+    }
+    const range_behind = try cli.executeCommandAlloc(a, io, clone_ws, &.{ "log", "--oneline", "main..origin/main" });
+    defer a.free(range_behind);
+    try std.testing.expect(std.mem.indexOf(u8, range_behind, "upstream ahead") != null);
+    try std.testing.expect(std.mem.indexOf(u8, range_behind, "local work") == null);
+
+    // 5. Git remote cache auto-bootstrap (zero network I/O)
+    const git_src = try std.fmt.allocPrint(a, "{s}/git_src", .{root});
+    defer a.free(git_src);
+    const git_ws = try std.fmt.allocPrint(a, "{s}/git_ws", .{root});
+    defer a.free(git_ws);
+    try Io.Dir.cwd().createDirPath(io, git_src);
+    try Io.Dir.cwd().createDirPath(io, git_ws);
+    {
+        const r1 = try std.process.run(a, io, .{ .argv = &.{ "git", "-C", git_src, "init", "-b", "main" } });
+        a.free(r1.stdout);
+        a.free(r1.stderr);
+        if (r1.term == .exited and r1.term.exited == 0) {
+            const rc1 = try std.process.run(a, io, .{ .argv = &.{ "git", "-C", git_src, "config", "user.name", "Test" } });
+            a.free(rc1.stdout);
+            a.free(rc1.stderr);
+            const rc2 = try std.process.run(a, io, .{ .argv = &.{ "git", "-C", git_src, "config", "user.email", "test@example.com" } });
+            a.free(rc2.stdout);
+            a.free(rc2.stderr);
+            try writeDiskFile(io, git_src, "hello.txt", "boot\n");
+            const r2 = try std.process.run(a, io, .{ .argv = &.{ "git", "-C", git_src, "add", "hello.txt" } });
+            a.free(r2.stdout);
+            a.free(r2.stderr);
+            const r3 = try std.process.run(a, io, .{ .argv = &.{ "git", "-C", git_src, "commit", "-m", "git cache commit" } });
+            a.free(r3.stdout);
+            a.free(r3.stderr);
+
+            const g_cl = try cli.executeCommandAlloc(a, io, root, &.{ "clone", git_src, git_ws });
+            defer a.free(g_cl);
+
+            // Populate `<git_ws>/.vcs/git-remote-cache` bare repo and wipe `local.remote_head.origin/*`
+            const g_cache = try std.fmt.allocPrint(a, "{s}/.vcs/git-remote-cache", .{git_ws});
+            defer a.free(g_cache);
+            const r4 = try std.process.run(a, io, .{ .argv = &.{ "git", "clone", "--bare", git_src, g_cache } });
+            a.free(r4.stdout);
+            a.free(r4.stderr);
+            try std.testing.expect(r4.term == .exited and r4.term.exited == 0);
+
+            const g_db_path = try std.fmt.allocPrint(a, "{s}/.vcs/db.vcs", .{git_ws});
+            defer a.free(g_db_path);
+            {
+                var db_g = try repo_db.RepoDb.loadFromFile(a, io, g_db_path);
+                defer db_g.deinit();
+                db_g.removeRemoteTrackingHeads("origin");
+                try db_g.saveToFile(io, g_db_path);
+            }
+            const boot_log = try cli.executeCommandAlloc(a, io, git_ws, &.{ "log", "--oneline" });
+            defer a.free(boot_log);
+            try std.testing.expect(std.mem.indexOf(u8, boot_log, "c1 (main, origin/main) git cache commit") != null);
+        }
     }
 }
