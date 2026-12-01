@@ -14,6 +14,7 @@ const repo_db = @import("../storage/repo_db.zig");
 const tree_sum = @import("../algebra/tree_sum.zig");
 const sqlite_repo = @import("../storage/sqlite_repo.zig");
 const materializer = @import("../worktree/materializer.zig");
+const progress = @import("../ui/progress.zig");
 
 pub const RepoDb = repo_db.RepoDb;
 pub const ArtifactHash = repo_db.ArtifactHash;
@@ -585,6 +586,11 @@ fn importFastExportWithSource(allocator: Allocator, db: *RepoDb, fr_init: FastEx
 
                     const ins = try db.putBlobRawIndexed(blob_buf.items);
                     if (mark_id) |m| try blob_marks.put(allocator, m, ins.idx);
+                    if (db.blobs.items.len % 64 == 0) {
+                        var sbuf: [64]u8 = undefined;
+                        const lbl = std.fmt.bufPrint(&sbuf, "Importing Git history ({d} commits, {d} blobs)", .{ db.commits.items.len, db.blobs.items.len }) catch "Importing Git history";
+                        progress.reportStageThrottled(lbl);
+                    }
                     try sqlite_repo.maybeSpillImportNursery(db, IMPORT_NURSERY_BYTES);
                     if (blob_buf.capacity > 1024 * 1024) {
                         blob_buf.shrinkAndFree(allocator, 256 * 1024);
@@ -889,6 +895,11 @@ fn importFastExportWithSource(allocator: Allocator, db: *RepoDb, fr_init: FastEx
                 try db.putTagNoOplog(ref_name["refs/tags/".len..], cid);
             } else {
                 db.branches.items[br_id].head_commit = cid;
+            }
+            {
+                var sbuf: [64]u8 = undefined;
+                const lbl = std.fmt.bufPrint(&sbuf, "Importing Git history ({d} commits, {d} blobs)", .{ db.commits.items.len, db.blobs.items.len }) catch "Importing Git history";
+                progress.reportStageThrottled(lbl);
             }
             try sqlite_repo.maybeSpillImportNursery(db, IMPORT_NURSERY_BYTES);
         } else if (std.mem.startsWith(u8, line, "reset ")) {
@@ -1221,6 +1232,7 @@ pub fn loadRepoDbFromGitRemote(
     const has_cache = if (Io.Dir.cwd().statFile(io, cache_head, .{})) |_| true else |_| false;
     if (!has_cache) {
         try Io.Dir.cwd().createDirPath(io, vcs_dir);
+        progress.reportStage("Cloning remote Git repository...");
         const clone_res = try std.process.run(allocator, io, .{
             .argv = &.{ "git", "clone", "--bare", "--", remote_spec, cache_dir },
         });
@@ -1230,6 +1242,7 @@ pub fn loadRepoDbFromGitRemote(
             return error.GitCloneFailed;
         }
     } else {
+        progress.reportStage("Fetching remote Git refs...");
         const fetch_res = try std.process.run(allocator, io, .{
             .argv = &.{
                 "git",
@@ -1287,6 +1300,7 @@ pub fn exportRepoDbToGitRemote(
     const refspec = try std.fmt.allocPrint(allocator, "refs/heads/{s}:refs/heads/{s}", .{ br, br });
     defer allocator.free(refspec);
 
+    progress.reportStage("Pushing to Git remote...");
     const push_res = if (force)
         try std.process.run(allocator, io, .{
             .argv = &.{ "git", "-C", cache_dir, "push", "--force", "--", remote_spec, refspec },

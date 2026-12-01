@@ -49,7 +49,7 @@ pub const Context = struct {
                 p.eql(g.user, self.proof.certificate.user) and
                 self.now <= g.expires and
                 g.role != .seed and
-                std.mem.eql(u8, g.branch, branch))
+                (std.mem.eql(u8, g.branch, "project") or std.mem.eql(u8, g.branch, branch)))
             {
                 return;
             }
@@ -111,9 +111,10 @@ pub const Context = struct {
     }
     fn eligibleReviewer(self: Context, actor: []const u8, branch: []const u8) bool {
         const u = p.parseHash(actor) catch return false;
-        if (p.eql(u, self.policy.owner)) return true;
+        if (self.policy.isOwner(u)) return true;
         for (self.policy.grants) |g| if (p.eql(u, g.user) and self.now <= g.expires and
-            (std.mem.eql(u8, g.branch, branch) or (g.role == .admin and std.mem.eql(u8, g.branch, "project")))) return true;
+            (std.mem.eql(u8, g.branch, branch) or
+                (std.mem.eql(u8, g.branch, "project") and (g.role == .maintainer or g.role == .admin)))) return true;
         return false;
     }
     pub fn ready(self: Context, proposal_value: t.Proposal) !void {
@@ -182,7 +183,7 @@ pub fn execute(ctx: Context, cmd: t.Command) ![]u8 {
         .owner_rotate, .network_fork => return error.LocalOnlyOperation,
         .handover_fence => {
             try ctx.admin();
-            if (!p.eql(ctx.proof.certificate.user, ctx.policy.owner)) return error.NotProjectOwner;
+            if (!ctx.policy.isOwner(ctx.proof.certificate.user)) return error.NotProjectOwner;
             const token = try p.hex(a, &try ctx.request.digest(a));
             try ctx.db.setConfig("p2p.fenced", token);
             const rules = try ctx.projectPolicy();
@@ -235,7 +236,7 @@ pub fn execute(ctx: Context, cmd: t.Command) ![]u8 {
             try ctx.admin();
             const bytes = try p.unhex(a, cmd.grant);
             const g = try policy_mod.Grant.decode(bytes);
-            try g.verify(a, ctx.policy.owner);
+            try ctx.policy.verifyGrant(a, g);
             if (!p.eql(g.project, ctx.policy.project) or g.expires <= ctx.now) return error.InvalidGrant;
             const key = try std.fmt.allocPrint(a, "p2p.grant.{s}.{s}.{s}", .{ try p.hex(a, &g.user), @tagName(g.role), g.branch });
             try ctx.db.setConfig(key, cmd.grant);
@@ -247,6 +248,9 @@ pub fn execute(ctx: Context, cmd: t.Command) ![]u8 {
             if (!cmd.device and p.eql(subject, ctx.policy.owner)) return error.CannotRevokeOwner;
             const key = try std.fmt.allocPrint(a, "p2p.revoke.{s}.{s}", .{ if (cmd.device) "device" else "user", cmd.user });
             try ctx.db.setConfig(key, "1");
+            if (!cmd.device) {
+                _ = ctx.db.unsetConfig(try std.fmt.allocPrint(a, "p2p.owner_key.{s}", .{cmd.user}));
+            }
             try ctx.event(cmd, cmd.user, "project", true, cmd);
         },
         .policy_get => {
@@ -287,7 +291,7 @@ pub fn execute(ctx: Context, cmd: t.Command) ![]u8 {
             try ctx.admin();
             if (try s.get(t.Invite, "invite", cmd.id) != null) return error.AlreadyExists;
             const g = try policy_mod.Grant.decode(try p.unhex(a, cmd.grant));
-            try g.verify(a, ctx.policy.owner);
+            try ctx.policy.verifyGrant(a, g);
             if (!p.eql(g.project, ctx.policy.project) or g.expires <= ctx.now or g.role == .admin or g.role == .seed) return error.InvalidGrant;
             const invite: t.Invite = .{ .id = cmd.id, .user = try p.hex(a, &g.user), .grant = cmd.grant, .expires = g.expires };
             try s.put("invite", cmd.id, invite);
@@ -298,7 +302,7 @@ pub fn execute(ctx: Context, cmd: t.Command) ![]u8 {
             var invite = (try s.get(t.Invite, "invite", cmd.id)) orelse return error.InviteNotFound;
             if (invite.used or invite.expires < ctx.now or !std.mem.eql(u8, invite.user, actor)) return error.InvalidInvite;
             const g = try policy_mod.Grant.decode(try p.unhex(a, invite.grant));
-            try g.verify(a, ctx.policy.owner);
+            try ctx.policy.verifyGrant(a, g);
             if (!p.eql(g.project, ctx.policy.project) or !p.eql(g.user, ctx.proof.certificate.user)) return error.InvalidInvite;
             const key = try std.fmt.allocPrint(a, "p2p.grant.{s}.{s}.{s}", .{ actor, @tagName(g.role), g.branch });
             try ctx.db.setConfig(key, invite.grant);
@@ -327,7 +331,7 @@ pub fn execute(ctx: Context, cmd: t.Command) ![]u8 {
             var join = (try s.get(t.Join, "join", cmd.id)) orelse return error.JoinNotFound;
             if (join.approved) return error.AlreadyApproved;
             const g = try policy_mod.Grant.decode(try p.unhex(a, cmd.grant));
-            try g.verify(a, ctx.policy.owner);
+            try ctx.policy.verifyGrant(a, g);
             if (!p.eql(g.project, ctx.policy.project) or !p.eql(g.user, try p.parseHash(join.user)) or !std.mem.eql(u8, g.branch, join.branch) or g.expires <= ctx.now) return error.InvalidGrant;
             try ctx.db.setConfig(try std.fmt.allocPrint(a, "p2p.grant.{s}.{s}.{s}", .{ join.user, @tagName(g.role), g.branch }), cmd.grant);
             join.approved = true;

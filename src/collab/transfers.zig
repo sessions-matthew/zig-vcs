@@ -34,6 +34,20 @@ fn owned(ctx: Context, id: []const u8) !t.Transfer {
     }
     return value;
 }
+fn checkProposalBranchOwnership(ctx: Context, branch: []const u8) !void {
+    if (!std.mem.startsWith(u8, branch, "proposals/")) return;
+    if (ctx.policy.admin(ctx.proof.certificate, ctx.now)) return;
+    const actor = try ctx.user();
+    for (try ctx.store().list(t.Proposal, "proposal")) |p_val| {
+        if (p_val.state == .open and
+            std.mem.eql(u8, p_val.source, branch) and
+            !std.mem.eql(u8, p_val.author, actor) and
+            !ctx.allowed(p_val.target, true))
+        {
+            return error.PermissionDenied;
+        }
+    }
+}
 pub fn execute(ctx: Context, cmd: t.Command) ![]u8 {
     const a = ctx.allocator;
     const s = ctx.store();
@@ -42,7 +56,10 @@ pub fn execute(ctx: Context, cmd: t.Command) ![]u8 {
             if (try s.get(t.Transfer, "transfer", cmd.id) != null) return error.TransferAlreadyExists;
             if (cmd.action == .snapshot_begin) return snapshot(ctx, cmd);
             const downloading = cmd.action == .download_begin;
-            if (downloading) try ctx.read(cmd.target) else try ctx.write(cmd.target);
+            if (downloading) try ctx.read(cmd.target) else {
+                try ctx.write(cmd.target);
+                try checkProposalBranchOwnership(ctx, cmd.target);
+            }
             try quota(ctx);
             var bytes: []const u8 = "";
             var value: t.Transfer = .{ .id = cmd.id, .user = try ctx.user(), .device = try ctx.device(), .branch = cmd.target, .expected = cmd.base, .proposed = cmd.head, .creating = cmd.creating, .hash = cmd.hash, .size = cmd.size, .expires = ctx.now + lifetime, .download = downloading, .known = cmd.known };
@@ -115,6 +132,7 @@ pub fn execute(ctx: Context, cmd: t.Command) ![]u8 {
             }
             if (v.offset != v.size) return error.IncompleteTransfer;
             try sm.requireDirectWrite(a, ctx.db, v.branch);
+            try checkProposalBranchOwnership(ctx, v.branch);
             const bytes = try std.Io.Dir.cwd().readFileAlloc(ctx.io, try staging(ctx, v), a, .limited(objects.max_bundle + 1));
             if (bytes.len != v.size or !p.eql(p.hash(bytes), try p.parseHash(v.hash))) return error.HashMismatch;
             const bid = ctx.db.findBranchByName(v.branch);
@@ -179,8 +197,9 @@ fn snapshot(ctx: Context, cmd: t.Command) ![]u8 {
     }
     try replica.prepareAsFreshClone(".", "");
     // Only public security policy is copied; no grants-in-waiting, receipts, drafts or local config.
-    for (ctx.db.configs.items) |cfg| if (std.mem.eql(u8, cfg.name, "p2p.project") or std.mem.eql(u8, cfg.name, "p2p.owner") or
-        std.mem.startsWith(u8, cfg.name, "p2p.grant.") or std.mem.startsWith(u8, cfg.name, "p2p.revoke.")) try replica.setConfig(cfg.name, cfg.path);
+    for (ctx.db.configs.items) |cfg| if (std.mem.eql(u8, cfg.name, "p2p.project") or std.mem.eql(u8, cfg.name, "p2p.owner") or std.mem.eql(u8, cfg.name, "p2p.visibility") or
+        std.mem.startsWith(u8, cfg.name, "p2p.owner_key.") or std.mem.startsWith(u8, cfg.name, "p2p.server_grant.") or
+        std.mem.startsWith(u8, cfg.name, "p2p.access.") or std.mem.startsWith(u8, cfg.name, "p2p.grant.") or std.mem.startsWith(u8, cfg.name, "p2p.revoke.")) try replica.setConfig(cfg.name, cfg.path);
     const rules = try ctx.projectPolicy();
     // Replicate collaboration state and its journal, excluding outstanding invites,
     // joins, receipts and transfers. Event bodies remain subject to normal read rules.

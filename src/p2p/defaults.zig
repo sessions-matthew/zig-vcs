@@ -25,6 +25,13 @@ pub fn privateDirectory(a: A, io: std.Io, path: []const u8) ![:0]u8 {
 }
 pub const Defaults = struct {
     root: []const u8,
+    pub fn hasUserKey(self: Defaults, a: A, io: std.Io) bool {
+        const path = std.fs.path.join(a, &.{ self.root, "user.key" }) catch return false;
+        defer a.free(path);
+        const f = std.Io.Dir.cwd().openFile(io, path, .{}) catch return false;
+        f.close(io);
+        return true;
+    }
     pub fn user(self: Defaults, a: A, io: std.Io) !identity.KeyPair {
         const directory = try privateDirectory(a, io, self.root);
         defer a.free(directory);
@@ -33,7 +40,6 @@ pub const Defaults = struct {
         return ensureKey(a, io, path);
     }
     pub fn deviceFile(self: Defaults, a: A, io: std.Io) ![]u8 {
-        const user_key = try self.user(a, io);
         const path = try std.fs.path.join(a, &.{ self.root, "device.key" });
         errdefer a.free(path);
         const existing = keys.readDevice(a, io, path) catch |err| switch (err) {
@@ -41,9 +47,13 @@ pub const Defaults = struct {
             else => return err,
         };
         if (existing) |value| {
-            if (!@import("protocol.zig").eql(value.certificate.user, user_key.public_key.toBytes())) return error.PeerCredentialChanged;
+            if (self.hasUserKey(a, io)) {
+                const user_key = try self.user(a, io);
+                if (!@import("protocol.zig").eql(value.certificate.user, user_key.public_key.toBytes())) return error.PeerCredentialChanged;
+            }
             return path;
         }
+        const user_key = try self.user(a, io);
         var seed: [32]u8 = undefined;
         defer @memset(&seed, 0);
         try io.randomSecure(&seed);

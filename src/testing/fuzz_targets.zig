@@ -480,10 +480,24 @@ fn fuzzOneAlgebraAndDiff3(_: void, smith: *Smith) !void {
             try std.testing.expectEqual(@as(i64, 1), e.sum.sumCoefficients());
         }
 
-        // Exact backout/cancellation: (B + C - A) + A - C == B!
+        // Exact backout/cancellation modulo Same-Change Collapse (`2*H - A -> 1*H` when `B == C != A`):
         var cancelled = try tree_sum.threeWayMergeTrees(a, tc, m_bc, ta);
         defer cancelled.deinit(a);
-        try std.testing.expect(tree_sum.hashEql(tb.computeTreeHash(), cancelled.computeTreeHash()));
+        const eff_a = if (text_a.len > 0) ha else tree_sum.ABSENT_HASH;
+        const eff_b = if (text_b.len > 0) hb else tree_sum.ABSENT_HASH;
+        const eff_c = if (text_c.len > 0) hc else tree_sum.ABSENT_HASH;
+        if (!tree_sum.hashEql(eff_b, eff_c) or tree_sum.hashEql(eff_b, eff_a)) {
+            try std.testing.expect(tree_sum.hashEql(tb.computeTreeHash(), cancelled.computeTreeHash()));
+        } else {
+            var expected_collapsed = try tb.clone(a);
+            defer expected_collapsed.deinit(a);
+            if (text_a.len > 0) {
+                try expected_collapsed.setCleanFile(a, "p/shared.txt", ha);
+            } else {
+                expected_collapsed.removePath(a, "p/shared.txt");
+            }
+            try std.testing.expect(tree_sum.hashEql(expected_collapsed.computeTreeHash(), cancelled.computeTreeHash()));
+        }
     }
 }
 
@@ -500,6 +514,7 @@ test "fuzz.6: Algebraic TreeManifest (B + C - A) & Pierce anchor diff3 laws" {
     const seeds = [_][]const u8{
         try packSmithSlice(sa, s1),
         try packSmithSlice(sa, s2),
+        try packSmithSlice(sa, "\x56\xff\x0f\x00\x00"),
     };
     try std.testing.fuzz({}, fuzzOneAlgebraAndDiff3, .{ .corpus = &seeds });
 }

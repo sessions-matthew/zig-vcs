@@ -108,6 +108,9 @@ fn knownCommand(cmd: []const u8) bool {
     return false;
 }
 pub fn execute(backing: A, io: std.Io, workspace: []const u8, args: []const []const u8, out: *std.Io.Writer) !bool {
+    return executeWithColor(backing, io, workspace, args, out, false);
+}
+pub fn executeWithColor(backing: A, io: std.Io, workspace: []const u8, args: []const []const u8, out: *std.Io.Writer, use_color: bool) !bool {
     if (!knownCommand(args[0])) return false;
     var arena = std.heap.ArenaAllocator.init(backing);
     defer arena.deinit();
@@ -124,7 +127,7 @@ pub fn execute(backing: A, io: std.Io, workspace: []const u8, args: []const []co
     var ctx = try materializer.resolveWorkspaceContext(a, io, workspace);
     defer ctx.deinit(a);
     if (std.mem.eql(u8, cmd, "pending")) {
-        try @import("sync.zig").pendingCommand(a, io, ctx.db_path, args, out);
+        try @import("sync.zig").pendingCommandWithColor(a, io, ctx.db_path, args, out, use_color);
         return true;
     }
     if (std.mem.eql(u8, cmd, "call") or std.mem.eql(u8, cmd, "poll")) {

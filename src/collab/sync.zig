@@ -12,6 +12,7 @@ const sm = @import("store.zig");
 const t = @import("types.zig");
 const Link = @import("link.zig").Link;
 const chunk_size = @import("transfers.zig").chunk_size;
+const progress = @import("../ui/progress.zig");
 const A = std.mem.Allocator;
 pub const Pending = struct {
     id: []const u8,
@@ -62,10 +63,24 @@ fn derived(id: []const u8, action: []const u8, offset: u64) [16]u8 {
     return out[0..16].*;
 }
 pub fn pendingCommand(a: A, io: std.Io, path: []const u8, args: []const []const u8, out: *std.Io.Writer) !void {
-    if (args.len != 1 and (args.len < 4 or !std.mem.eql(u8, args[1], "cancel"))) return error.InvalidPeerArguments;
+    return pendingCommandWithColor(a, io, path, args, out, false);
+}
+pub fn pendingCommandWithColor(a: A, io: std.Io, path: []const u8, args: []const []const u8, out: *std.Io.Writer, use_color: bool) !void {
+    var json = false;
+    var filtered: std.ArrayList([]const u8) = .empty;
+    defer filtered.deinit(a);
+    for (args) |arg| {
+        if (std.mem.eql(u8, arg, "--json")) {
+            json = true;
+        } else {
+            try filtered.append(a, arg);
+        }
+    }
+    const pos = filtered.items;
+    if (pos.len != 1 and (pos.len < 4 or !std.mem.eql(u8, pos[1], "cancel"))) return error.InvalidPeerArguments;
     var local_only = false;
     var local_network = false;
-    if (args.len > 4) for (args[4..]) |arg| {
+    if (pos.len > 4) for (pos[4..]) |arg| {
         if (std.mem.eql(u8, arg, "--local-only")) local_only = true else if (std.mem.eql(u8, arg, "--local")) local_network = true else return error.InvalidPeerArguments;
     };
     const entries = blk: {
@@ -79,12 +94,38 @@ pub fn pendingCommand(a: A, io: std.Io, path: []const u8, args: []const []const 
         };
         break :blk try list.toOwnedSlice(a);
     };
-    if (args.len == 1) {
-        try out.print("{s}\n", .{try sm.json(a, entries)});
+    if (pos.len == 1) {
+        if (json) {
+            try out.print("{s}\n", .{try sm.json(a, entries)});
+            return;
+        }
+        const c_bold = if (use_color) "\x1b[1m" else "";
+        const c_dim = if (use_color) "\x1b[2m" else "";
+        const c_rst = if (use_color) "\x1b[0m" else "";
+        if (entries.len == 0) {
+            try out.print("{s}No pending transfers.{s}\n", .{ c_dim, c_rst });
+            return;
+        }
+        try out.print("{s}ID                                DIRECTION  BRANCH              SIZE        HEAD{s}\n", .{ c_bold, c_rst });
+        for (entries) |entry| {
+            const dir_str: []const u8 = if (entry.pending.seed) "seed" else if (entry.pending.download) "download" else "upload";
+            const dir_c = if (!use_color) "" else if (entry.pending.seed) "\x1b[35m" else if (entry.pending.download) "\x1b[33m" else "\x1b[36m";
+            var size_buf: [32]u8 = undefined;
+            const size_str = if (entry.pending.size >= 1024 * 1024)
+                std.fmt.bufPrint(&size_buf, "{d:.2} MiB", .{@as(f64, @floatFromInt(entry.pending.size)) / (1024.0 * 1024.0)}) catch "-"
+            else if (entry.pending.size >= 1024)
+                std.fmt.bufPrint(&size_buf, "{d:.1} KiB", .{@as(f64, @floatFromInt(entry.pending.size)) / 1024.0}) catch "-"
+            else
+                std.fmt.bufPrint(&size_buf, "{d} B", .{entry.pending.size}) catch "-";
+            const head_short = if (entry.pending.head.len > 12) entry.pending.head[0..12] else if (entry.pending.head.len > 0) entry.pending.head else "-";
+            try out.print("{s: <32}  {s}{s}{s}", .{ entry.pending.id, dir_c, dir_str, if (use_color) c_rst else "" });
+            try out.splatByteAll(' ', 9 - @min(9, dir_str.len));
+            try out.print("  {s: <18}  {s: <10}  {s}{s}{s}\n", .{ entry.pending.branch, size_str, c_dim, head_short, c_rst });
+        }
         return;
     }
-    for (entries) |entry| if (std.mem.eql(u8, entry.pending.id, args[2])) {
-        const cert = try keys.readDevice(a, io, args[3]);
+    for (entries) |entry| if (std.mem.eql(u8, entry.pending.id, pos[2])) {
+        const cert = try keys.readDevice(a, io, pos[3]);
         if (!p.eql(cert.certificate.device, try p.parseHash(entry.pending.device))) return error.PermissionDenied;
         if (!local_only) {
             const caller: cli.Caller = .{ .a = a, .io = io, .path = path, .address = entry.pending.address, .credentials = cert, .local_network = local_network };
@@ -111,11 +152,17 @@ pub fn executeCertified(a: A, io: std.Io, path: []const u8, args: []const []cons
     const n: usize = if (upload) 6 else 4;
     if (args.len < n) return error.InvalidPeerArguments;
     var local_network = false;
+    var reject_stale = false;
     var proposal: []const u8 = "";
+    var from_branch: []const u8 = "";
     var json = false;
     var arg: usize = n;
     while (arg < args.len) : (arg += 1) {
-        if (std.mem.eql(u8, args[arg], "--local")) local_network = true else if (std.mem.eql(u8, args[arg], "--json")) json = true else if (!upload and !seed and std.mem.eql(u8, args[arg], "--proposal") and arg + 1 < args.len) {
+        if (std.mem.eql(u8, args[arg], "--local")) local_network = true else if (std.mem.eql(u8, args[arg], "--json")) json = true else if (!upload and !seed and std.mem.eql(u8, args[arg], "--reject-stale")) reject_stale = true else if (upload and std.mem.eql(u8, args[arg], "--from-branch") and arg + 1 < args.len) {
+            arg += 1;
+            from_branch = args[arg];
+            if (!p.validBranch(from_branch)) return error.InvalidBranch;
+        } else if (!upload and !seed and std.mem.eql(u8, args[arg], "--proposal") and arg + 1 < args.len) {
             arg += 1;
             proposal = args[arg];
             if (!t.validId(proposal)) return error.InvalidCollaborationId;
@@ -134,6 +181,9 @@ pub fn executeCertified(a: A, io: std.Io, path: []const u8, args: []const []cons
     var session_seed: p.Hash = undefined;
     try io.randomSecure(&session_seed);
     defer @memset(&session_seed, 0);
+    if (!std.mem.eql(u8, args[1], "local")) {
+        progress.reportStage(if (upload) "Connecting to peer..." else if (seed) "Connecting for seed snapshot..." else "Connecting to peer...");
+    }
     var net_session: ?client.Session = if (!std.mem.eql(u8, args[1], "local"))
         try client.Session.open(io, session_seed, local_network)
     else
@@ -167,7 +217,9 @@ pub fn executeCertified(a: A, io: std.Io, path: []const u8, args: []const []cons
         }
         v.known = try known.toOwnedSlice(a);
         if (upload) {
-            const bid = db.findBranchByName(branch) orelse return error.BranchNotFound;
+            progress.reportStage("Packing missing objects...");
+            const src_branch = if (from_branch.len != 0) from_branch else branch;
+            const bid = db.findBranchByName(src_branch) orelse return error.BranchNotFound;
             const cid = db.branches.items[bid].head_commit;
             const bytes = try objects.exportMissing(a, &db, cid, v.known);
             v.hash = try p.hex(a, &p.hash(bytes));
@@ -186,9 +238,28 @@ pub fn executeCertified(a: A, io: std.Io, path: []const u8, args: []const []cons
         try db.saveToFile(io, path);
         break :blk v;
     };
+    progress.reportStage(if (upload) "Negotiating upload..." else "Negotiating download...");
     const begin: t.Command = .{ .action = if (upload) .transfer_begin else if (seed) .snapshot_begin else .download_begin, .id = pending.id, .target = pending.branch, .base = pending.base, .head = pending.head, .hash = pending.hash, .size = pending.size, .creating = pending.creating, .known = pending.known, .name = pending.proposal };
-    _ = try caller.result(begin, derived(pending.id, "begin", 0), t.Transfer);
-    var transfer = try caller.result(.{ .action = .transfer_status, .id = pending.id }, null, t.Transfer);
+    const clearPendingIfStaleReject = struct {
+        fn clear(alloc: A, io_h: std.Io, dbp: []const u8, cfg_key: []const u8) void {
+            if (host.lockRepository(alloc, io_h, dbp)) |lk| {
+                defer lk.close(io_h);
+                if (db_mod.RepoDb.loadFromFile(alloc, io_h, dbp)) |*db_val| {
+                    var db_c = db_val.*;
+                    defer db_c.deinit();
+                    if (db_c.unsetConfig(cfg_key)) db_c.saveToFile(io_h, dbp) catch {};
+                } else |_| {}
+            } else |_| {}
+        }
+    }.clear;
+    _ = caller.result(begin, derived(pending.id, "begin", 0), t.Transfer) catch |err| {
+        if (reject_stale and !seed) clearPendingIfStaleReject(a, io, path, key);
+        return err;
+    };
+    var transfer = caller.result(.{ .action = .transfer_status, .id = pending.id }, null, t.Transfer) catch |err| {
+        if (reject_stale and !seed) clearPendingIfStaleReject(a, io, path, key);
+        return err;
+    };
     if (upload) {
         if (!std.mem.eql(u8, transfer.hash, pending.hash) or transfer.size != pending.size) return error.TransferCollision;
         if (!transfer.finished) {
@@ -199,21 +270,68 @@ pub fn executeCertified(a: A, io: std.Io, path: []const u8, args: []const []cons
             var chunk_arena = std.heap.ArenaAllocator.init(a);
             defer chunk_arena.deinit();
             var offset = transfer.offset;
+            progress.reportBeginTransfer(offset);
+            progress.reportBytes("Uploading bundle", offset, pending.size);
             while (offset < pending.size) {
                 defer _ = chunk_arena.reset(.{ .retain_with_limit = 512 * 1024 });
                 const ca = chunk_arena.allocator();
                 const chunk_caller: cli.Caller = .{ .a = ca, .io = io, .path = path, .address = args[1], .credentials = credentials, .local_network = local_network, .json = json, .session = session_ptr };
                 const bytes = all[@intCast(offset)..][0..@intCast(@min(chunk_size, pending.size - offset))];
-                const Progress = struct { offset: u64, size: u64 };
-                const progress = try chunk_caller.result(.{ .action = .transfer_chunk, .id = pending.id, .offset = offset, .data = try p.hex(ca, bytes), .hash = try p.hex(ca, &p.hash(bytes)) }, derived(pending.id, "chunk", offset), Progress);
-                if (progress.offset <= offset or progress.offset > pending.size) return error.InvalidTransferProgress;
-                offset = progress.offset;
+                const UploadProgress = struct { offset: u64, size: u64 };
+                const up_prog = try chunk_caller.result(.{ .action = .transfer_chunk, .id = pending.id, .offset = offset, .data = try p.hex(ca, bytes), .hash = try p.hex(ca, &p.hash(bytes)) }, derived(pending.id, "chunk", offset), UploadProgress);
+                if (up_prog.offset <= offset or up_prog.offset > pending.size) return error.InvalidTransferProgress;
+                offset = up_prog.offset;
+                progress.reportBytes("Uploading bundle", offset, pending.size);
             }
         }
     } else {
         if (transfer.size == 0 or transfer.size > objects.max_bundle) return error.InvalidTransferSize;
         _ = try p.parseHash(transfer.hash);
         if (transfer.proposed.len != 0) _ = try p.parseHash(transfer.proposed);
+        if (reject_stale and !seed and transfer.proposed.len != 0) {
+            const proposed_hash = try p.parseHash(transfer.proposed);
+            const stale_status: enum { fresh, up_to_date, stale } = blk_stale: {
+                const s_lock = try host.lockRepository(a, io, path);
+                defer s_lock.close(io);
+                var s_db = try db_mod.RepoDb.loadFromFile(a, io, path);
+                defer s_db.deinit();
+                const tracked_branch = if (pending.proposal.len != 0)
+                    try std.fmt.allocPrint(a, "reviews/{s}", .{pending.proposal})
+                else
+                    branch;
+                const tracking = try std.fmt.allocPrint(a, "peers/{s}/{s}", .{ try p.hex(a, &link.project), tracked_branch });
+                const hashes = try s_db.computeAllCommitStructuralHashes(a);
+                var prop_cid_opt: ?u32 = null;
+                for (hashes, 0..) |h, i| {
+                    if (p.eql(h, proposed_hash)) {
+                        prop_cid_opt = @intCast(i);
+                        break;
+                    }
+                }
+                if (s_db.findBranchByName(tracking)) |t_bid| {
+                    const old_cid = s_db.branches.items[t_bid].head_commit;
+                    if (prop_cid_opt) |prop_cid| {
+                        if (prop_cid == old_cid) break :blk_stale .up_to_date;
+                        if (s_db.isCommitAncestor(prop_cid, old_cid)) break :blk_stale .stale;
+                    }
+                } else if (hashes.len > 0 and p.eql(proposed_hash, hashes[0])) {
+                    break :blk_stale .stale;
+                }
+                break :blk_stale .fresh;
+            };
+            if (stale_status != .fresh) {
+                _ = caller.result(.{ .action = .transfer_cancel, .id = pending.id }, derived(pending.id, "cancel", 0), t.Transfer) catch {};
+                const c_lock = try host.lockRepository(a, io, path);
+                defer c_lock.close(io);
+                var c_db = try db_mod.RepoDb.loadFromFile(a, io, path);
+                defer c_db.deinit();
+                if (c_db.unsetConfig(key)) {
+                    try c_db.saveToFile(io, path);
+                }
+                std.Io.Dir.cwd().deleteFile(io, file_path) catch {};
+                return if (stale_status == .up_to_date) error.MirrorUpToDate else error.StaleMirror;
+            }
+        }
         const hash_changed = pending.hash.len != 0 and !std.mem.eql(u8, pending.hash, transfer.hash);
         pending.hash = transfer.hash;
         pending.size = transfer.size;
@@ -237,6 +355,9 @@ pub fn executeCertified(a: A, io: std.Io, path: []const u8, args: []const []cons
         var chunk_arena = std.heap.ArenaAllocator.init(a);
         defer chunk_arena.deinit();
         var offset = if (stat.size == transfer.size) stat.size else stat.size - stat.size % chunk_size;
+        const dl_label = if (seed) "Downloading seed" else "Downloading bundle";
+        progress.reportBeginTransfer(offset);
+        progress.reportBytes(dl_label, offset, transfer.size);
         while (offset < transfer.size) {
             defer _ = chunk_arena.reset(.{ .retain_with_limit = 512 * 1024 });
             const ca = chunk_arena.allocator();
@@ -248,9 +369,11 @@ pub fn executeCertified(a: A, io: std.Io, path: []const u8, args: []const []cons
             try file.writePositionalAll(io, bytes, offset);
             try file.sync(io);
             offset += bytes.len;
+            progress.reportBytes(dl_label, offset, transfer.size);
         }
     }
     if (!upload) {
+        progress.reportStage(if (seed) "Verifying & installing seed..." else "Importing commits & trees...");
         const bytes = try std.Io.Dir.cwd().readFileAlloc(io, file_path, a, .limited(objects.max_bundle + 1));
         if (bytes.len != transfer.size or !p.eql(p.hash(bytes), try p.parseHash(transfer.hash))) return error.HashMismatch;
         if (seed) {
@@ -290,6 +413,7 @@ pub fn executeCertified(a: A, io: std.Io, path: []const u8, args: []const []cons
             try db.saveToFile(io, path);
         }
     }
+    progress.reportStage("Finalizing transfer...");
     transfer = try caller.result(.{ .action = .transfer_finish, .id = pending.id }, derived(pending.id, "finish", 0), t.Transfer);
     const lock = try host.lockRepository(a, io, path);
     defer lock.close(io);
@@ -326,5 +450,6 @@ pub fn executeCertified(a: A, io: std.Io, path: []const u8, args: []const []cons
     }
     try db.saveToFile(io, path);
     std.Io.Dir.cwd().deleteFile(io, file_path) catch {};
+    progress.clearCurrent();
     if (json) try out.print("{s}\n", .{try std.json.Stringify.valueAlloc(a, .{ .ok = true, .operation = if (upload) "publish" else if (seed) "seed" else "fetch", .head = transfer.proposed, .bytes = transfer.size, .checkout_preserved = true }, .{})}) else try out.print("{s}: {s} ({d} bytes); checkout preserved\n", .{ if (upload) "Published" else if (seed) "Seed created" else "Fetched", transfer.proposed, transfer.size });
 }

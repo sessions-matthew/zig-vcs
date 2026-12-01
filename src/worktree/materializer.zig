@@ -19,6 +19,7 @@ const repo_db = @import("../storage/repo_db.zig");
 const diff3 = @import("../algebra/diff3_anchors.zig");
 const tree_sum = @import("../algebra/tree_sum.zig");
 const ignore_mod = @import("ignore.zig");
+const progress = @import("../ui/progress.zig");
 
 pub const RepoDb = repo_db.RepoDb;
 pub const WorktreeId = repo_db.WorktreeId;
@@ -483,7 +484,11 @@ pub fn materializeWorktreeToDir(
     var cached_subdir: ?Io.Dir = null;
     defer if (cached_subdir) |*sd| sd.close(io);
 
-    for (manifest.entries.items) |entry| {
+    const total_entries = manifest.entries.items.len;
+    if (total_entries > 0) progress.reportBeginTransfer(0);
+
+    for (manifest.entries.items, 0..) |entry, entry_idx| {
+        defer progress.reportItems("Checking out files", "files", entry_idx + 1, total_entries, 32);
         const is_df_shadowed = if (has_any_df_conflict) isPathDfShadowed(manifest, entry.path) else false;
         const target_disk_path = if (is_df_shadowed)
             try std.fmt.allocPrint(allocator, "{s}~df-conflict", .{entry.path})

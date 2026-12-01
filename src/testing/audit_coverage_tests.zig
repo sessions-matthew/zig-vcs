@@ -18,6 +18,7 @@ const ignore_mod = @import("../worktree/ignore.zig");
 const git_interop = @import("../interop/git_interop.zig");
 const cli = @import("../cli.zig");
 const p2p = @import("../p2p/root.zig");
+const progress = @import("../ui/progress.zig");
 
 const RepoDb = repo_db.RepoDb;
 
@@ -31,6 +32,12 @@ fn writeDiskFile(io: Io, dir_path: []const u8, rel_path: []const u8, content: []
     const f = try Io.Dir.cwd().createFile(io, full_path, .{ .truncate = true });
     defer f.close(io);
     try f.writeStreamingAll(io, content);
+}
+
+fn readDiskFileAlloc(a: Allocator, io: Io, dir_path: []const u8, rel_path: []const u8) ![]u8 {
+    const full_path = try std.fmt.allocPrint(a, "{s}/{s}", .{ dir_path, rel_path });
+    defer a.free(full_path);
+    return Io.Dir.cwd().readFileAlloc(io, full_path, a, .limited(1024 * 1024));
 }
 
 test "Audit 1: ZTRZ tree compression (>=512B) + lazy SQLite storedDeltaTouchesPathFilter, lookupPathInTree & readStoredDeltaUpserts" {
@@ -1181,7 +1188,10 @@ test "Audit 14: Multi-actor CLI onboarding, mid-chunk interrupted sync-publish r
 
         const pend_after = try cli.executeCommandAlloc(a, io, contrib_ws, &.{ "peer", "pending" });
         defer a.free(pend_after);
-        try std.testing.expectEqualStrings("[]\n", pend_after);
+        try std.testing.expectEqualStrings("No pending transfers.\n", pend_after);
+        const pend_json = try cli.executeCommandAlloc(a, io, contrib_ws, &.{ "peer", "pending", "--json" });
+        defer a.free(pend_json);
+        try std.testing.expectEqualStrings("[]\n", pend_json);
     }
 
     // 5. Open Proposal -> Prepare Candidate -> Approve -> Record `"ci"` Check -> Merge -> Seed Replica!
@@ -2011,7 +2021,8 @@ test "Audit 16: Server setup UX — unclaimed 'server up', request/approve SAS p
         try std.testing.expect(std.mem.indexOf(u8, peer_ls, "work") != null);
         const rem_ls = try cli.executeCommandAllocWithHome(a, io, third_ws, &.{ "remote", "-v" }, owner_home);
         defer a.free(rem_ls);
-        try std.testing.expect(std.mem.indexOf(u8, rem_ls, "origin\t./dummy-git") != null);
+        try std.testing.expect(std.mem.indexOf(u8, rem_ls, "origin") != null);
+        try std.testing.expect(std.mem.indexOf(u8, rem_ls, "./dummy-git") != null);
 
         a.free(try cli.executeCommandAllocWithHome(a, io, third_ws, &.{ "switch", "feat" }, owner_home));
         try Io.Dir.cwd().writeFile(io, .{ .sub_path = tf, .data = "pub const v = 2;\n" });
@@ -2627,4 +2638,1731 @@ test "Audit 18: Remote & peer tracking positions in log, branch -a, revision ran
             try std.testing.expect(std.mem.indexOf(u8, boot_log, "c1 (main, origin/main) git cache commit") != null);
         }
     }
+}
+
+test "Audit 19: Visual consistency, aligned tables, compact addresses/links & ANSI colors across peer, server, remote, worktree, show, config & help" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    const p2p_defaults = @import("../p2p/defaults.zig");
+    const srv_cli = @import("../server/cli.zig");
+    const srv_reg = @import("../server/registry.zig");
+    const srv_ctrl = @import("../server/control.zig");
+
+    var rnd_bytes: [6]u8 = undefined;
+    io.random(&rnd_bytes);
+    const root = try std.fmt.allocPrint(a, "/private/tmp/zig-vcs-audit19-{s}", .{&std.fmt.bytesToHex(rnd_bytes, .lower)});
+    defer a.free(root);
+    try Io.Dir.cwd().createDirPath(io, root);
+    defer Io.Dir.cwd().deleteTree(io, root) catch {};
+    const home = try std.fmt.allocPrint(a, "{s}/home", .{root});
+    defer a.free(home);
+    const ws = try std.fmt.allocPrint(a, "{s}/ws", .{root});
+    defer a.free(ws);
+    const srv_dir = try std.fmt.allocPrint(a, "{s}/srv", .{root});
+    defer a.free(srv_dir);
+    try Io.Dir.cwd().createDirPath(io, home);
+    try Io.Dir.cwd().createDirPath(io, ws);
+
+    const owner_kp = try (p2p_defaults.Defaults{ .root = home }).user(a, io);
+    const ep_hex = try p2p.protocol.hex(a, &owner_kp.public_key.toBytes());
+    defer a.free(ep_hex);
+    const owner_key_file = try std.fs.path.join(a, &.{ home, "user.key" });
+    defer a.free(owner_key_file);
+    const dev_file = try std.fs.path.join(a, &.{ home, "device.json" });
+    defer a.free(dev_file);
+    const dev_out = try cli.executeCommandAllocWithHome(a, io, root, &.{ "peer", "device", owner_key_file, dev_file, "90d" }, home);
+    defer a.free(dev_out);
+
+    a.free(try cli.executeCommandAllocWithHome(a, io, ws, &.{"init"}, home));
+    try writeDiskFile(io, ws, "main.zig", "pub fn main() void {}\n");
+    a.free(try cli.executeCommandAllocWithHome(a, io, ws, &.{ "commit", "-m", "init visual test" }, home));
+    a.free(try cli.executeCommandAllocWithHome(a, io, ws, &.{ "config", "set", "user.name", "Visual Tester" }, home));
+
+    const long_addr = "endpointaariaq7eazdtuzbj2dl3sxul66lprzwukiz6d44uiigqfv5owyc5mbiaenuhi5dqom5c6l3von3tcljrfzzgk3dbpexg4mbonfzg62bonruw42zof4aqaq5bn3iyrkacaeagitbhhh7okaybadakqad773sqgaiaycuisax64ubq";
+    const full_link = try std.fmt.allocPrint(a, "zigvcs://{s}/{s}?addr={s}", .{ ep_hex, ep_hex, long_addr });
+    defer a.free(full_link);
+    try srv_ctrl.saveServer(a, io, home, .{
+        .name = "calm-fjord",
+        .server = ep_hex,
+        .endpoint = ep_hex,
+        .address = long_addr,
+        .device_file = dev_file,
+        .user = ep_hex,
+    });
+    a.free(try cli.executeCommandAllocWithHome(a, io, ws, &.{ "peer", "add", "calm-fjord", full_link, dev_file, "main" }, home));
+    {
+        const db_p = try std.fmt.allocPrint(a, "{s}/.vcs/db.vcs", .{ws});
+        defer a.free(db_p);
+        var db = try repo_db.RepoDb.loadFromFile(a, io, db_p);
+        defer db.deinit();
+        try db.setRemoteTrackingHead("calm-fjord", "main", 1);
+        try db.saveToFile(io, db_p);
+    }
+
+    // 1. Verify compact tables & status visuals
+    const peer_ls_c = try cli.executeCommandAllocWithHome(a, io, ws, &.{ "peer", "list", "--color=always" }, home);
+    defer a.free(peer_ls_c);
+    try std.testing.expect(std.mem.indexOf(u8, peer_ls_c, "HEAD    SERVER") != null);
+    try std.testing.expect(std.mem.indexOf(u8, peer_ls_c, "\x1b[1;36mcalm-fjord") != null);
+    try std.testing.expect(std.mem.indexOf(u8, peer_ls_c, "\x1b[33mc1") != null);
+
+    const peer_cfg = try cli.executeCommandAllocWithHome(a, io, ws, &.{ "peer", "config", "calm-fjord", "--no-color" }, home);
+    defer a.free(peer_cfg);
+    try std.testing.expect(std.mem.indexOf(u8, peer_cfg, "..") != null);
+    try std.testing.expect(std.mem.indexOf(u8, peer_cfg, "endpointaariaq") == null);
+
+    const rem_c = try cli.executeCommandAllocWithHome(a, io, ws, &.{ "remote", "-v", "--color=always" }, home);
+    defer a.free(rem_c);
+    try std.testing.expect(std.mem.indexOf(u8, rem_c, "endpointaariaq") == null);
+    try std.testing.expect(std.mem.indexOf(u8, rem_c, "(peer, branch: main)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rem_c, "[c1]") != null);
+
+    const srv_paired = try cli.executeCommandAllocWithHome(a, io, root, &.{ "server", "paired", "--color=always" }, home);
+    defer a.free(srv_paired);
+    try std.testing.expect(std.mem.indexOf(u8, srv_paired, "iroh-relay (") != null);
+    try std.testing.expect(std.mem.indexOf(u8, srv_paired, "endpointaariaq") == null);
+
+    // Server events & repo create alignment
+    a.free(try cli.executeCommandAllocWithHome(a, io, root, &.{ "server", "init", "--unclaimed", srv_dir }, home));
+    const reg_path = try srv_cli.databasePath(a, io, srv_dir);
+    defer a.free(reg_path);
+    const reg = try srv_reg.Registry.open(a, reg_path);
+    reg.close();
+    a.free(try cli.executeCommandAllocWithHome(a, io, srv_dir, &.{ "server", "repo", "create", "demo", ep_hex }, home));
+    const srv_ev = try cli.executeCommandAllocWithHome(a, io, srv_dir, &.{ "server", "events", "--color=always" }, home);
+    defer a.free(srv_ev);
+    try std.testing.expect(std.mem.indexOf(u8, srv_ev, "SEQ     ACTION") != null);
+    try std.testing.expect(std.mem.indexOf(u8, srv_ev, "register") != null);
+    try std.testing.expect(std.mem.indexOf(u8, srv_ev, "demo") != null);
+
+    // Status shows peer tracking, worktree table, show --stat, config list, and secondary help colors
+    const st_c = try cli.executeCommandAllocWithHome(a, io, ws, &.{ "status", "--color=always" }, home);
+    defer a.free(st_c);
+    try std.testing.expect(std.mem.indexOf(u8, st_c, "Peer:") != null);
+    try std.testing.expect(std.mem.indexOf(u8, st_c, "up to date @ c1") != null);
+
+    const wt_c = try cli.executeCommandAllocWithHome(a, io, ws, &.{ "worktree", "list", "--color=always" }, home);
+    defer a.free(wt_c);
+    try std.testing.expect(std.mem.indexOf(u8, wt_c, "ID    NAME              BRANCH") != null);
+    try std.testing.expect(std.mem.indexOf(u8, wt_c, "clean") != null);
+
+    const sh_stat = try cli.executeCommandAllocWithHome(a, io, ws, &.{ "show", "c1", "--stat", "--color=always" }, home);
+    defer a.free(sh_stat);
+    try std.testing.expect(std.mem.indexOf(u8, sh_stat, "commit c1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sh_stat, "main.zig") != null);
+
+    const cfg_c = try cli.executeCommandAllocWithHome(a, io, ws, &.{ "config", "list", "--color=always" }, home);
+    defer a.free(cfg_c);
+    try std.testing.expect(std.mem.indexOf(u8, cfg_c, "\x1b[36muser.name\x1b[0m") != null);
+
+    // Check `--color=always` vs `--no-color` across secondary help & peer commands
+    for ([_][]const []const u8{
+        &.{ "help", "advanced", "--color=always" },
+        &.{ "help", "peer", "--color=always" },
+        &.{ "help", "server", "--color=always" },
+        &.{ "help", "pr", "--color=always" },
+        &.{ "peer", "pending", "--color=always" },
+        &.{ "peer", "status", "--color=always" },
+        &.{ "peer", "identity", "--color=always" },
+    }) |args_c| {
+        const out_c = try cli.executeCommandAllocWithHome(a, io, ws, args_c, home);
+        defer a.free(out_c);
+        try std.testing.expect(std.mem.indexOf(u8, out_c, "\x1b[") != null);
+    }
+    for ([_][]const []const u8{
+        &.{ "peer", "list", "--no-color" },
+        &.{ "peer", "status", "--no-color" },
+        &.{ "peer", "pending", "--no-color" },
+        &.{ "server", "paired", "--no-color" },
+        &.{ "worktree", "list", "--no-color" },
+        &.{ "show", "c1", "--stat", "--no-color" },
+        &.{ "help", "advanced", "--no-color" },
+        &.{ "help", "peer", "--no-color" },
+        &.{ "help", "server", "--no-color" },
+    }) |args_p| {
+        const out_p = try cli.executeCommandAllocWithHome(a, io, ws, args_p, home);
+        defer a.free(out_p);
+        try std.testing.expect(std.mem.indexOf(u8, out_p, "\x1b[") == null);
+    }
+}
+
+test "Audit 20: multi-key server ownership, auth invite/login, delegated device & encrypted identity bundle" {
+    if (comptime !@import("p2p_options").iroh) return;
+
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const p2p_prot = @import("../p2p/protocol.zig");
+    const p2p_def = @import("../p2p/defaults.zig");
+    const p2p_life = @import("../p2p/lifecycle.zig");
+    const srv_cli = @import("../server/cli.zig");
+
+    var rand_bytes: [8]u8 = undefined;
+    try io.randomSecure(&rand_bytes);
+    const root = try std.fmt.allocPrint(a, "/private/tmp/zig-vcs-audit20-{s}", .{std.fmt.bytesToHex(rand_bytes, .lower)});
+    defer a.free(root);
+    defer Io.Dir.cwd().deleteTree(io, root) catch {};
+    try Io.Dir.cwd().createDirPath(io, root);
+
+    const pro_home = try std.fmt.allocPrint(a, "{s}/pro_home", .{root});
+    defer a.free(pro_home);
+    const air_home = try std.fmt.allocPrint(a, "{s}/air_home", .{root});
+    defer a.free(air_home);
+    const dev_only_home = try std.fmt.allocPrint(a, "{s}/dev_only_home", .{root});
+    defer a.free(dev_only_home);
+    const import_home = try std.fmt.allocPrint(a, "{s}/import_home", .{root});
+    defer a.free(import_home);
+    const extra_home = try std.fmt.allocPrint(a, "{s}/extra_home", .{root});
+    defer a.free(extra_home);
+    const human_home = try std.fmt.allocPrint(a, "{s}/human_home", .{root});
+    defer a.free(human_home);
+    const srv_dir = try std.fmt.allocPrint(a, "{s}/srv", .{root});
+    defer a.free(srv_dir);
+    const srv_log = try std.fmt.allocPrint(a, "{s}/srv.jsonl", .{root});
+    defer a.free(srv_log);
+
+    for ([_][]const u8{ pro_home, air_home, dev_only_home, import_home, extra_home, human_home, srv_dir }) |d| {
+        try Io.Dir.cwd().createDirPath(io, d);
+    }
+
+    // 0. Uninitialized auth status (human & json) + auth init (human & json) on `pro_home`
+    const air_uninit = try cli.executeCommandAllocWithHome(a, io, root, &.{"auth"}, air_home);
+    defer a.free(air_uninit);
+    try std.testing.expect(std.mem.indexOf(u8, air_uninit, "(not initialized)") != null);
+
+    const uninit_st = try cli.executeCommandAllocWithHome(a, io, root, &.{ "auth", "status", "--json" }, pro_home);
+    defer a.free(uninit_st);
+    try std.testing.expect(std.mem.indexOf(u8, uninit_st, "\"mode\":\"uninitialized\"") != null);
+    try std.testing.expect(!(p2p_def.Defaults{ .root = pro_home }).hasUserKey(a, io));
+
+    const init_out = try cli.executeCommandAllocWithHome(a, io, root, &.{ "auth", "init", "--json" }, pro_home);
+    defer a.free(init_out);
+    const InitRes = struct { user_key: []const u8, device_key: []const u8 };
+    const init_parsed = try std.json.parseFromSlice(InitRes, a, init_out, .{ .ignore_unknown_fields = true });
+    defer init_parsed.deinit();
+    const k_pro_hex = init_parsed.value.user_key;
+    const dev_pro_hex = init_parsed.value.device_key;
+
+    const init_human = try cli.executeCommandAllocWithHome(a, io, root, &.{ "auth", "init" }, pro_home);
+    defer a.free(init_human);
+    try std.testing.expect(std.mem.indexOf(u8, init_human, k_pro_hex) != null);
+
+    // Extra identity for `server keys add/revoke` and `--force` import checks
+    const extra_init = try cli.executeCommandAllocWithHome(a, io, root, &.{ "auth", "init", "--json" }, extra_home);
+    defer a.free(extra_init);
+    const extra_parsed = try std.json.parseFromSlice(InitRes, a, extra_init, .{ .ignore_unknown_fields = true });
+    defer extra_parsed.deinit();
+    const k_extra_hex = extra_parsed.value.user_key;
+
+    // 1. Start unclaimed server in background thread
+    const ServerUpThread = struct {
+        fn run(alloc: std.mem.Allocator, io_h: std.Io, state_d: []const u8, log_p: []const u8, home_d: []const u8, err_out: *?anyerror) void {
+            var f = Io.Dir.cwd().createFile(io_h, log_p, .{}) catch |e| {
+                err_out.* = e;
+                return;
+            };
+            defer f.close(io_h);
+            var wbuf: [4096]u8 = undefined;
+            var fw = f.writer(io_h, &wbuf);
+            srv_cli.executeInDirectory(alloc, io_h, state_d, &.{ "up", state_d, "--local", "--json" }, &fw.interface, home_d) catch |e| {
+                err_out.* = e;
+                return;
+            };
+            fw.interface.flush() catch {};
+        }
+    };
+    const waitPairingEvt = struct {
+        const Links = struct { pair_link: []u8, token_link: []u8 };
+        fn poll(alloc: std.mem.Allocator, io_h: std.Io, log_p: []const u8) !Links {
+            const Evt = struct { token_link: ?[]const u8 = null, pair_link: []const u8 = "" };
+            for (0..300) |_| {
+                if (Io.Dir.cwd().readFileAlloc(io_h, log_p, alloc, .limited(65536))) |bytes| {
+                    defer alloc.free(bytes);
+                    var lines = std.mem.splitScalar(u8, bytes, '\n');
+                    while (lines.next()) |line| {
+                        if (std.mem.indexOf(u8, line, "\"event\":\"pairing\"") != null) {
+                            const parsed = try std.json.parseFromSlice(Evt, alloc, line, .{ .ignore_unknown_fields = true });
+                            defer parsed.deinit();
+                            return .{
+                                .pair_link = try alloc.dupe(u8, parsed.value.pair_link),
+                                .token_link = try alloc.dupe(u8, parsed.value.token_link.?),
+                            };
+                        }
+                    }
+                } else |_| {}
+                io_h.sleep(.fromMilliseconds(15), .awake) catch {};
+            }
+            return error.TimeoutWaitingForPairing;
+        }
+    }.poll;
+
+    var srv_err: ?anyerror = null;
+    const srv_th = try std.Thread.spawn(.{}, ServerUpThread.run, .{ a, io, srv_dir, srv_log, pro_home, &srv_err });
+    var srv_stopped = false;
+    defer if (!srv_stopped) {
+        p2p_life.stopping.store(true, .release);
+        srv_th.join();
+    };
+
+    const s_links = try waitPairingEvt(a, io, srv_log);
+    defer {
+        a.free(s_links.pair_link);
+        a.free(s_links.token_link);
+    }
+
+    // 2. Primary machine pairs via `auth login`, creates & pushes `app1`
+    const LoginRes = struct { paired: bool, name: []const u8, label: []const u8 = "", user: []const u8 };
+    const pro_login_raw = try cli.executeCommandAllocWithHome(a, io, root, &.{ "auth", "login", s_links.token_link, "--label", "macbook-pro", "--local", "--json" }, pro_home);
+    defer a.free(pro_login_raw);
+    const pro_login = try std.json.parseFromSlice(LoginRes, a, pro_login_raw, .{ .ignore_unknown_fields = true });
+    defer pro_login.deinit();
+    try std.testing.expect(pro_login.value.paired);
+    const srv_alias = pro_login.value.name;
+
+    const pro_app1 = try std.fmt.allocPrint(a, "{s}/app1", .{root});
+    defer a.free(pro_app1);
+    try Io.Dir.cwd().createDirPath(io, pro_app1);
+    a.free(try cli.executeCommandAllocWithHome(a, io, pro_app1, &.{"init"}, pro_home));
+    try writeDiskFile(io, pro_app1, "main.zig", "pub const v = 1;\n");
+    a.free(try cli.executeCommandAllocWithHome(a, io, pro_app1, &.{ "commit", "-m", "v1 from pro" }, pro_home));
+    const p1 = try cli.executeCommandAllocWithHome(a, io, pro_app1, &.{ "push", "--local" }, pro_home);
+    defer a.free(p1);
+    try std.testing.expect(std.mem.indexOf(u8, p1, "Created repository 'app1'") != null);
+
+    // 3. Flow A (Unique Key Per Machine): `auth invite` on Pro -> `auth login` on Air
+    const InviteRes = struct { token: []const u8, link: []const u8 };
+    const inv_raw = try cli.executeCommandAllocWithHome(a, io, root, &.{ "auth", "invite", "--label", "macbook-air", "--local", "--json" }, pro_home);
+    defer a.free(inv_raw);
+    const inv_parsed = try std.json.parseFromSlice(InviteRes, a, inv_raw, .{ .ignore_unknown_fields = true });
+    defer inv_parsed.deinit();
+
+    const inv_human = try cli.executeCommandAllocWithHome(a, io, root, &.{ "server", "invite", "--local" }, pro_home);
+    defer a.free(inv_human);
+    try std.testing.expect(std.mem.indexOf(u8, inv_human, "auth login") != null);
+
+    // Exercise non-JSON `auth invite` + `auth login` (default hostname label) on `human_home`
+    const inv_auth_human = try cli.executeCommandAllocWithHome(a, io, root, &.{ "auth", "invite", "--server", srv_alias, "--local" }, pro_home);
+    defer a.free(inv_auth_human);
+    try std.testing.expect(std.mem.indexOf(u8, inv_auth_human, "auth login") != null);
+
+    const inv2_raw = try cli.executeCommandAllocWithHome(a, io, root, &.{ "auth", "invite", "--server", srv_alias, "--local", "--json" }, pro_home);
+    defer a.free(inv2_raw);
+    const inv2_parsed = try std.json.parseFromSlice(InviteRes, a, inv2_raw, .{ .ignore_unknown_fields = true });
+    defer inv2_parsed.deinit();
+    const human_login = try cli.executeCommandAllocWithHome(a, io, root, &.{ "auth", "login", inv2_parsed.value.link, "--local" }, human_home);
+    defer a.free(human_login);
+    try std.testing.expect(std.mem.indexOf(u8, human_login, "paired:") != null);
+
+    const pro_st_human = try cli.executeCommandAllocWithHome(a, io, root, &.{ "auth", "status" }, pro_home);
+    defer a.free(pro_st_human);
+    try std.testing.expect(std.mem.indexOf(u8, pro_st_human, "paired_servers:") != null);
+
+    const air_login_raw = try cli.executeCommandAllocWithHome(a, io, root, &.{ "auth", "login", inv_parsed.value.link, "--label", "macbook-air", "--local", "--json" }, air_home);
+    defer a.free(air_login_raw);
+    const air_login = try std.json.parseFromSlice(LoginRes, a, air_login_raw, .{ .ignore_unknown_fields = true });
+    defer air_login.deinit();
+    try std.testing.expect(air_login.value.paired);
+    try std.testing.expect(!std.mem.eql(u8, air_login.value.user, k_pro_hex));
+
+    // Check `server keys` remotely from Pro lists both Pro and Air keys
+    const sk_table = try cli.executeCommandAllocWithHome(a, io, root, &.{ "server", "keys", "--local" }, pro_home);
+    defer a.free(sk_table);
+    try std.testing.expect(std.mem.indexOf(u8, sk_table, "macbook-pro") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sk_table, "macbook-air") != null);
+    const sk_json = try cli.executeCommandAllocWithHome(a, io, root, &.{ "server", "keys", "list", "--local", "--json" }, pro_home);
+    defer a.free(sk_json);
+    try std.testing.expect(std.mem.indexOf(u8, sk_json, k_pro_hex) != null);
+    try std.testing.expect(std.mem.indexOf(u8, sk_json, air_login.value.user) != null);
+
+    // Air clones `app1`, commits & pushes on `main` AND new branch `feat-air`, AND creates `app2`
+    const air_app1_spec = try std.fmt.allocPrint(a, "{s}/app1", .{srv_alias});
+    defer a.free(air_app1_spec);
+    const air_ws1 = try std.fmt.allocPrint(a, "{s}/air_ws1", .{root});
+    defer a.free(air_ws1);
+    a.free(try cli.executeCommandAllocWithHome(a, io, root, &.{ "clone", air_app1_spec, air_ws1, "--local" }, air_home));
+    try writeDiskFile(io, air_ws1, "main.zig", "pub const v = 2;\n");
+    a.free(try cli.executeCommandAllocWithHome(a, io, air_ws1, &.{ "commit", "-m", "v2 from air" }, air_home));
+    a.free(try cli.executeCommandAllocWithHome(a, io, air_ws1, &.{ "push", "--local" }, air_home));
+
+    a.free(try cli.executeCommandAllocWithHome(a, io, air_ws1, &.{ "switch", "feat-air" }, air_home));
+    try writeDiskFile(io, air_ws1, "feat.zig", "pub const f = true;\n");
+    a.free(try cli.executeCommandAllocWithHome(a, io, air_ws1, &.{ "commit", "-m", "feat from air" }, air_home));
+    a.free(try cli.executeCommandAllocWithHome(a, io, air_ws1, &.{ "push", srv_alias, "--local" }, air_home));
+
+    const air_app2 = try std.fmt.allocPrint(a, "{s}/app2", .{root});
+    defer a.free(air_app2);
+    try Io.Dir.cwd().createDirPath(io, air_app2);
+    a.free(try cli.executeCommandAllocWithHome(a, io, air_app2, &.{"init"}, air_home));
+    try writeDiskFile(io, air_app2, "lib.zig", "pub const ok = true;\n");
+    a.free(try cli.executeCommandAllocWithHome(a, io, air_app2, &.{ "commit", "-m", "app2 by air" }, air_home));
+    const p_app2 = try cli.executeCommandAllocWithHome(a, io, air_app2, &.{ "push", srv_alias, "--local" }, air_home);
+    defer a.free(p_app2);
+    try std.testing.expect(std.mem.indexOf(u8, p_app2, "Created repository 'app2'") != null);
+
+    // Pro clones `app2` created by Air
+    const pro_ws2 = try std.fmt.allocPrint(a, "{s}/pro_ws2", .{root});
+    defer a.free(pro_ws2);
+    const app2_spec = try std.fmt.allocPrint(a, "{s}/app2", .{srv_alias});
+    defer a.free(app2_spec);
+    a.free(try cli.executeCommandAllocWithHome(a, io, root, &.{ "clone", app2_spec, pro_ws2, "--local" }, pro_home));
+    const pro_lib = try std.fmt.allocPrint(a, "{s}/lib.zig", .{pro_ws2});
+    defer a.free(pro_lib);
+    const pro_lib_bytes = try Io.Dir.cwd().readFileAlloc(io, pro_lib, a, .limited(4096));
+    defer a.free(pro_lib_bytes);
+    try std.testing.expectEqualStrings("pub const ok = true;\n", pro_lib_bytes);
+
+    // Add & revoke extra key, then revoke Air key and ensure Air loses server/repo access while Pro keeps working
+    const k_add_out = try cli.executeCommandAllocWithHome(a, io, root, &.{ "server", "keys", "add", k_extra_hex, "mini", "--local" }, air_home);
+    defer a.free(k_add_out);
+    const k_rev_extra = try cli.executeCommandAllocWithHome(a, io, root, &.{ "server", "keys", "revoke", "mini", "--local" }, pro_home);
+    defer a.free(k_rev_extra);
+    try std.testing.expectError(error.NewOwnerRevoked, cli.executeCommandAllocWithHome(a, io, root, &.{ "server", "keys", "add", k_extra_hex, "mini2", "--local" }, pro_home));
+
+    const human_st_raw = try cli.executeCommandAllocWithHome(a, io, root, &.{ "auth", "status", "--json" }, human_home);
+    defer a.free(human_st_raw);
+    const human_st = try std.json.parseFromSlice(InitRes, a, human_st_raw, .{ .ignore_unknown_fields = true });
+    defer human_st.deinit();
+    const k_rev_hum = try cli.executeCommandAllocWithHome(a, io, root, &.{ "server", "keys", "revoke", human_st.value.user_key, "--local" }, pro_home);
+    defer a.free(k_rev_hum);
+
+    const k_rev_air = try cli.executeCommandAllocWithHome(a, io, root, &.{ "server", "keys", "revoke", "macbook-air", "--local" }, pro_home);
+    defer a.free(k_rev_air);
+    try std.testing.expectError(error.PermissionDenied, cli.executeCommandAllocWithHome(a, io, root, &.{ "server", "status", "--local" }, air_home));
+    try std.testing.expectError(error.CannotRevokeLastServerKey, cli.executeCommandAllocWithHome(a, io, root, &.{ "server", "keys", "revoke", "macbook-pro", "--local" }, pro_home));
+
+    // 4. Flow B (Delegated Device-Only Machine): `device-init` -> `delegate` -> `accept` (zero `user.key` on target)
+    const DevInitRes = struct { device: []const u8 };
+    const di_raw = try cli.executeCommandAllocWithHome(a, io, root, &.{ "auth", "device-init", "--json" }, dev_only_home);
+    defer a.free(di_raw);
+    const di_parsed = try std.json.parseFromSlice(DevInitRes, a, di_raw, .{ .ignore_unknown_fields = true });
+    defer di_parsed.deinit();
+
+    const pend_st = try cli.executeCommandAllocWithHome(a, io, root, &.{ "auth", "status", "--json" }, dev_only_home);
+    defer a.free(pend_st);
+    try std.testing.expect(std.mem.indexOf(u8, pend_st, "\"mode\":\"pending-device\"") != null);
+    const pend_st_human = try cli.executeCommandAllocWithHome(a, io, root, &.{ "auth", "status" }, dev_only_home);
+    defer a.free(pend_st_human);
+    try std.testing.expect(std.mem.indexOf(u8, pend_st_human, "pending_device:") != null);
+
+    const DelRes = struct { token: []const u8 };
+    const del_raw = try cli.executeCommandAllocWithHome(a, io, root, &.{ "auth", "delegate", di_parsed.value.device, "--expires", "30d", "--json" }, pro_home);
+    defer a.free(del_raw);
+    const del_parsed = try std.json.parseFromSlice(DelRes, a, del_raw, .{ .ignore_unknown_fields = true });
+    defer del_parsed.deinit();
+
+    const acc_raw = try cli.executeCommandAllocWithHome(a, io, root, &.{ "auth", "accept", del_parsed.value.token, "--json" }, dev_only_home);
+    defer a.free(acc_raw);
+    try std.testing.expect(std.mem.indexOf(u8, acc_raw, "\"mode\":\"delegated\"") != null);
+    try std.testing.expect(!(p2p_def.Defaults{ .root = dev_only_home }).hasUserKey(a, io));
+
+    // Non-JSON `device-init --force` -> `delegate --no-servers --expires=7d` -> `accept --force`
+    const di_human = try cli.executeCommandAllocWithHome(a, io, root, &.{ "auth", "device-init", "--force" }, human_home);
+    defer a.free(di_human);
+    try std.testing.expect(std.mem.indexOf(u8, di_human, "Device public key:") != null);
+    const di_prefix = "auth delegate ";
+    const di_idx = std.mem.indexOf(u8, di_human, di_prefix).? + di_prefix.len;
+    const di_pub = std.mem.trim(u8, di_human[di_idx .. di_idx + 64], " \r\n\t");
+    const del_human = try cli.executeCommandAllocWithHome(a, io, root, &.{ "auth", "delegate", di_pub, "--no-servers", "--expires=7d" }, pro_home);
+    defer a.free(del_human);
+    const cert_start = std.mem.indexOf(u8, del_human, "zigvcs-cert://").?;
+    const cert_end = std.mem.indexOfScalarPos(u8, del_human, cert_start, '\'').?;
+    const acc_human = try cli.executeCommandAllocWithHome(a, io, root, &.{ "auth", "accept", del_human[cert_start..cert_end], "--force" }, human_home);
+    defer a.free(acc_human);
+    try std.testing.expect(std.mem.indexOf(u8, acc_human, "Installed delegated device certificate:") != null);
+
+    const dev_st_txt = try cli.executeCommandAllocWithHome(a, io, root, &.{ "auth", "status" }, dev_only_home);
+    defer a.free(dev_st_txt);
+    try std.testing.expect(std.mem.indexOf(u8, dev_st_txt, "(delegated)") != null);
+
+    // Delegated device-only machine clones `app1`, pushes `main`, pushes new branch, creates `app3` via push and `app4` via `server repo create`
+    const dev_ws1 = try std.fmt.allocPrint(a, "{s}/dev_ws1", .{root});
+    defer a.free(dev_ws1);
+    a.free(try cli.executeCommandAllocWithHome(a, io, root, &.{ "clone", air_app1_spec, dev_ws1, "--local" }, dev_only_home));
+    try writeDiskFile(io, dev_ws1, "main.zig", "pub const v = 3;\n");
+    a.free(try cli.executeCommandAllocWithHome(a, io, dev_ws1, &.{ "commit", "-m", "v3 from delegated device" }, dev_only_home));
+    a.free(try cli.executeCommandAllocWithHome(a, io, dev_ws1, &.{ "push", "--local" }, dev_only_home));
+
+    a.free(try cli.executeCommandAllocWithHome(a, io, dev_ws1, &.{ "switch", "dev-branch" }, dev_only_home));
+    try writeDiskFile(io, dev_ws1, "dev.zig", "pub const d = 1;\n");
+    a.free(try cli.executeCommandAllocWithHome(a, io, dev_ws1, &.{ "commit", "-m", "branch from delegated device" }, dev_only_home));
+    a.free(try cli.executeCommandAllocWithHome(a, io, dev_ws1, &.{ "push", srv_alias, "--local" }, dev_only_home));
+
+    const dev_app3 = try std.fmt.allocPrint(a, "{s}/app3", .{root});
+    defer a.free(dev_app3);
+    try Io.Dir.cwd().createDirPath(io, dev_app3);
+    a.free(try cli.executeCommandAllocWithHome(a, io, dev_app3, &.{"init"}, dev_only_home));
+    try writeDiskFile(io, dev_app3, "d3.zig", "pub const three = 3;\n");
+    a.free(try cli.executeCommandAllocWithHome(a, io, dev_app3, &.{ "commit", "-m", "app3 from delegated device" }, dev_only_home));
+    const p_app3 = try cli.executeCommandAllocWithHome(a, io, dev_app3, &.{ "push", srv_alias, "--local" }, dev_only_home);
+    defer a.free(p_app3);
+    try std.testing.expect(std.mem.indexOf(u8, p_app3, "Created repository 'app3'") != null);
+
+    const rc_app4 = try cli.executeCommandAllocWithHome(a, io, root, &.{ "server", "repo", "create", "app4", "--local", "--json" }, dev_only_home);
+    defer a.free(rc_app4);
+    try std.testing.expect(std.mem.indexOf(u8, rc_app4, "\"name\":\"app4\"") != null);
+    try std.testing.expect(!(p2p_def.Defaults{ .root = dev_only_home }).hasUserKey(a, io));
+
+    // 5. Flow C (Encrypted Identity Bundle): `auth export` -> `auth import` (auto-mint distinct local `device.key`)
+    const ExpRes = struct { bundle: []const u8, passphrase: []const u8, user: []const u8, servers: usize };
+    const exp_raw = try cli.executeCommandAllocWithHome(a, io, root, &.{ "auth", "export", "--json" }, pro_home);
+    defer a.free(exp_raw);
+    const exp_parsed = try std.json.parseFromSlice(ExpRes, a, exp_raw, .{ .ignore_unknown_fields = true });
+    defer exp_parsed.deinit();
+    try std.testing.expectEqualStrings(k_pro_hex, exp_parsed.value.user);
+    try std.testing.expect(exp_parsed.value.servers >= 1);
+
+    try std.testing.expectError(error.InvalidBundlePassphrase, cli.executeCommandAllocWithHome(a, io, root, &.{ "auth", "import", exp_parsed.value.bundle, "--passphrase", "wrong-passphrase-1234" }, import_home));
+
+    const ImpRes = struct { ok: bool, user: []const u8, device: []const u8, servers: usize };
+    const imp_raw = try cli.executeCommandAllocWithHome(a, io, root, &.{ "auth", "import", exp_parsed.value.bundle, "--passphrase", exp_parsed.value.passphrase, "--json" }, import_home);
+    defer a.free(imp_raw);
+    const imp_parsed = try std.json.parseFromSlice(ImpRes, a, imp_raw, .{ .ignore_unknown_fields = true });
+    defer imp_parsed.deinit();
+    try std.testing.expectEqualStrings(k_pro_hex, imp_parsed.value.user);
+    try std.testing.expect(!std.mem.eql(u8, dev_pro_hex, imp_parsed.value.device));
+
+    const imp_st = try cli.executeCommandAllocWithHome(a, io, root, &.{ "server", "status", "--local" }, import_home);
+    defer a.free(imp_st);
+    try std.testing.expect(std.mem.indexOf(u8, imp_st, "remote paired server") != null);
+
+    // Overwrite refusal without `--force`, and overwrite success with `--force` (plus non-JSON `export`/`import`)
+    try std.testing.expectError(error.IdentityAlreadyExists, cli.executeCommandAllocWithHome(a, io, root, &.{ "auth", "import", exp_parsed.value.bundle, "--passphrase", exp_parsed.value.passphrase }, extra_home));
+    const force_imp = try cli.executeCommandAllocWithHome(a, io, root, &.{ "auth", "import", exp_parsed.value.bundle, "--passphrase", exp_parsed.value.passphrase, "--force", "--json" }, extra_home);
+    defer a.free(force_imp);
+    try std.testing.expect(std.mem.indexOf(u8, force_imp, k_pro_hex) != null);
+
+    const exp_human = try cli.executeCommandAllocWithHome(a, io, root, &.{ "auth", "export", "--no-servers", "--passphrase=custom-passphrase-9876" }, pro_home);
+    defer a.free(exp_human);
+    const id_start = std.mem.indexOf(u8, exp_human, "zigvcs-id://").?;
+    const id_end = std.mem.indexOfScalarPos(u8, exp_human, id_start, '\'').?;
+    const imp_human = try cli.executeCommandAllocWithHome(a, io, root, &.{ "auth", "import", exp_human[id_start..id_end], "--passphrase=custom-passphrase-9876", "--force" }, import_home);
+    defer a.free(imp_human);
+    try std.testing.expect(std.mem.indexOf(u8, imp_human, "Imported identity and minted new local device key:") != null);
+
+    p2p_life.stopping.store(true, .release);
+    srv_th.join();
+    srv_stopped = true;
+    if (srv_err) |e| return e;
+
+    // 6. Local server `invite` & `keys` (plain, json, add, prefix revoke, label revoke) + help/color & CLI errors
+    const loc_inv = try cli.executeCommandAllocWithHome(a, io, srv_dir, &.{ "server", "invite", srv_dir, "--label", "mini" }, pro_home);
+    defer a.free(loc_inv);
+    try std.testing.expect(std.mem.indexOf(u8, loc_inv, "zigvcs-server://") != null);
+    const loc_inv_j = try cli.executeCommandAllocWithHome(a, io, srv_dir, &.{ "server", "invite", srv_dir, "--json" }, pro_home);
+    defer a.free(loc_inv_j);
+    try std.testing.expect(std.mem.indexOf(u8, loc_inv_j, "\"token\":") != null);
+
+    const k1_seed: [32]u8 = @splat(0x51);
+    const k2_seed: [32]u8 = @splat(0x52);
+    const k1_hex = try p2p_prot.hex(a, &(try p2p.identity.KeyPair.generateDeterministic(k1_seed)).public_key.toBytes());
+    defer a.free(k1_hex);
+    const k2_hex = try p2p_prot.hex(a, &(try p2p.identity.KeyPair.generateDeterministic(k2_seed)).public_key.toBytes());
+    defer a.free(k2_hex);
+
+    a.free(try cli.executeCommandAllocWithHome(a, io, srv_dir, &.{ "server", "keys", srv_dir, "add", k1_hex, "fresh-box" }, pro_home));
+    a.free(try cli.executeCommandAllocWithHome(a, io, srv_dir, &.{ "server", "keys", srv_dir, "add", k2_hex, "fresh-two", "--json" }, pro_home));
+    const loc_kl = try cli.executeCommandAllocWithHome(a, io, srv_dir, &.{ "server", "keys", srv_dir }, pro_home);
+    defer a.free(loc_kl);
+    try std.testing.expect(std.mem.indexOf(u8, loc_kl, "fresh-box") != null);
+    const loc_kj = try cli.executeCommandAllocWithHome(a, io, srv_dir, &.{ "server", "keys", srv_dir, "list", "--json" }, pro_home);
+    defer a.free(loc_kj);
+    try std.testing.expect(std.mem.indexOf(u8, loc_kj, "fresh-two") != null);
+    a.free(try cli.executeCommandAllocWithHome(a, io, srv_dir, &.{ "server", "keys", srv_dir, "revoke", k1_hex[0..10] }, pro_home));
+    a.free(try cli.executeCommandAllocWithHome(a, io, srv_dir, &.{ "server", "keys", srv_dir, "revoke", "fresh-two", "--json" }, pro_home));
+
+    try std.testing.expect(!p2p_prot.eql(try p2p_prot.parseHash(k_pro_hex), try p2p_prot.parseHash(air_login.value.user)));
+    for ([_][]const []const u8{
+        &.{ "auth", "--help" },
+        &.{ "help", "auth" },
+        &.{ "help", "auth", "status" },
+        &.{ "help", "auth", "init" },
+        &.{ "help", "auth", "invite" },
+        &.{ "help", "auth", "login" },
+        &.{ "help", "auth", "device-init" },
+        &.{ "help", "auth", "export" },
+        &.{ "auth", "status", "--color=always" },
+        &.{ "server", "invite", "--help" },
+        &.{ "server", "keys", "--help" },
+    }) |hargs| {
+        const hout = try cli.executeCommandAllocWithHome(a, io, root, hargs, pro_home);
+        defer a.free(hout);
+        try std.testing.expect(hout.len > 20);
+    }
+    for ([_]anyerror{
+        error.AmbiguousServerKey,
+        error.ServerKeyNotFound,
+        error.CannotRevokeLastServerKey,
+        error.InvalidPublicKey,
+        error.NewOwnerRevoked,
+        error.InvalidAuthToken,
+        error.InvalidBundlePassphrase,
+        error.IdentityNotInitialized,
+        error.IdentityAlreadyExists,
+        error.DeviceAlreadyInitialized,
+        error.NoPendingDeviceKey,
+        error.DeviceKeyMismatch,
+    }) |err_val| {
+        const msg = try cli.formatCliErrorAlloc(a, err_val, &.{"auth"});
+        defer a.free(msg);
+        try std.testing.expect(std.mem.startsWith(u8, msg, "error: "));
+    }
+}
+
+test "Audit 21: remote server binary upgrade, target validation, smoke check & restart" {
+    if (comptime !@import("p2p_options").iroh) return;
+
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const builtin = @import("builtin");
+    const upgrade_mod = @import("../server/upgrade.zig");
+    const p2p_life = @import("../p2p/lifecycle.zig");
+    const srv_cli = @import("../server/cli.zig");
+
+    // 1. Unit-test binary format & target architecture detection
+    {
+        var macho_arm: [64]u8 = @splat(0);
+        std.mem.writeInt(u32, macho_arm[0..4], 0xfeedfacf, .little);
+        std.mem.writeInt(u32, macho_arm[4..8], 0x0100000c, .little);
+        const t1 = try upgrade_mod.detectBinaryTarget(&macho_arm);
+        try std.testing.expectEqualStrings("macos", t1.os);
+        try std.testing.expectEqualStrings("aarch64", t1.arch);
+
+        var macho_uni: [64]u8 = @splat(0);
+        std.mem.writeInt(u32, macho_uni[0..4], 0xcafebabe, .big);
+        std.mem.writeInt(u32, macho_uni[4..8], 2, .big);
+        const t2 = try upgrade_mod.detectBinaryTarget(&macho_uni);
+        try std.testing.expectEqualStrings("macos", t2.os);
+        try std.testing.expectEqualStrings("universal", t2.arch);
+
+        var elf_x64: [64]u8 = @splat(0);
+        elf_x64[0..4].* = "\x7fELF".*;
+        elf_x64[4] = 2;
+        elf_x64[5] = 1;
+        std.mem.writeInt(u16, elf_x64[18..20], 62, .little);
+        const t3 = try upgrade_mod.detectBinaryTarget(&elf_x64);
+        try std.testing.expectEqualStrings("linux", t3.os);
+        try std.testing.expectEqualStrings("x86_64", t3.arch);
+
+        var pe_x64: [96]u8 = @splat(0);
+        pe_x64[0..2].* = "MZ".*;
+        std.mem.writeInt(u32, pe_x64[60..64], 64, .little);
+        pe_x64[64..68].* = "PE\x00\x00".*;
+        std.mem.writeInt(u16, pe_x64[68..70], 0x8664, .little);
+        const t4 = try upgrade_mod.detectBinaryTarget(&pe_x64);
+        try std.testing.expectEqualStrings("windows", t4.os);
+        try std.testing.expectEqualStrings("x86_64", t4.arch);
+
+        try std.testing.expectError(error.InvalidUpgradeBinary, upgrade_mod.detectBinaryTarget("not-a-binary-header"));
+    }
+
+    var rand_bytes: [8]u8 = undefined;
+    try io.randomSecure(&rand_bytes);
+    const root = try std.fmt.allocPrint(a, "/private/tmp/zig-vcs-audit21-{s}", .{std.fmt.bytesToHex(rand_bytes, .lower)});
+    defer a.free(root);
+    defer Io.Dir.cwd().deleteTree(io, root) catch {};
+    try Io.Dir.cwd().createDirPath(io, root);
+
+    const owner_home = try std.fmt.allocPrint(a, "{s}/owner_home", .{root});
+    defer a.free(owner_home);
+    const srv_dir = try std.fmt.allocPrint(a, "{s}/srv", .{root});
+    defer a.free(srv_dir);
+    const srv_bin_dir = try std.fmt.allocPrint(a, "{s}/srv_bin", .{root});
+    defer a.free(srv_bin_dir);
+    const cli_bin_dir = try std.fmt.allocPrint(a, "{s}/cli_bin", .{root});
+    defer a.free(cli_bin_dir);
+    const srv_log = try std.fmt.allocPrint(a, "{s}/srv.jsonl", .{root});
+    defer a.free(srv_log);
+    for ([_][]const u8{ owner_home, srv_dir, srv_bin_dir, cli_bin_dir }) |d| {
+        try Io.Dir.cwd().createDirPath(io, d);
+    }
+
+    const live_exe = try std.fmt.allocPrint(a, "{s}/zig_vcs", .{srv_bin_dir});
+    defer a.free(live_exe);
+    const v2_exe = try std.fmt.allocPrint(a, "{s}/v2_zig_vcs", .{cli_bin_dir});
+    defer a.free(v2_exe);
+    const bad_exe = try std.fmt.allocPrint(a, "{s}/bad_zig_vcs", .{cli_bin_dir});
+    defer a.free(bad_exe);
+    const v3_exe = try std.fmt.allocPrint(a, "{s}/v3_zig_vcs", .{cli_bin_dir});
+    defer a.free(v3_exe);
+    const lib_name = upgrade_mod.irohLibFilename(@tagName(builtin.os.tag));
+    const srv_lib_path = try std.fmt.allocPrint(a, "{s}/{s}", .{ srv_bin_dir, lib_name });
+    defer a.free(srv_lib_path);
+    const cli_lib_path = try std.fmt.allocPrint(a, "{s}/{s}", .{ cli_bin_dir, lib_name });
+    defer a.free(cli_lib_path);
+    try writeDiskFile(io, cli_bin_dir, lib_name, "mock-iroh-shared-library-payload-padded-over-64-bytes-for-sha-and-size-validation-0123456789abcdef");
+
+    const compileMock = struct {
+        fn build(alloc: Allocator, io_h: Io, src_p: []const u8, out_p: []const u8, code: []const u8) !void {
+            const dir = std.fs.path.dirname(src_p).?;
+            const base = std.fs.path.basename(src_p);
+            try writeDiskFile(io_h, dir, base, code);
+            const res = try std.process.run(alloc, io_h, .{ .argv = &.{ "cc", src_p, "-o", out_p } });
+            defer alloc.free(res.stdout);
+            defer alloc.free(res.stderr);
+            if (res.term != .exited or res.term.exited != 0) return error.MockCompileFailed;
+        }
+    }.build;
+
+    const v1_c = try std.fmt.allocPrint(a, "{s}/v1.c", .{root});
+    defer a.free(v1_c);
+    const v2_c = try std.fmt.allocPrint(a, "{s}/v2.c", .{root});
+    defer a.free(v2_c);
+    const bad_c = try std.fmt.allocPrint(a, "{s}/bad.c", .{root});
+    defer a.free(bad_c);
+    const v3_c = try std.fmt.allocPrint(a, "{s}/v3.c", .{root});
+    defer a.free(v3_c);
+
+    try compileMock(a, io, v1_c, live_exe, "#include <stdio.h>\nint main(void){puts(\"zig_vcs 0.2.0-old\");return 0;}\n");
+    try compileMock(a, io, v2_c, v2_exe, "#include <stdio.h>\nint main(void){puts(\"zig_vcs 0.2.1-new\");return 0;}\n");
+    try compileMock(a, io, bad_c, bad_exe, "int main(void){return 1;}\n");
+    const v3_code = try std.fmt.allocPrint(
+        a,
+        "#include <stdio.h>\n#include <unistd.h>\nint main(void){{if(access(\"{s}\",F_OK)!=0){{fputs(\"dyld: Library not loaded: @rpath/libiroh_c_ffi.dylib\\n\",stderr);return 1;}}puts(\"zig_vcs 0.2.2-withlib\");return 0;}}\n",
+        .{srv_lib_path},
+    );
+    defer a.free(v3_code);
+    try compileMock(a, io, v3_c, v3_exe, v3_code);
+
+    // Point test server instance at our mock `live_exe` via `<srv_dir>/server.exe`
+    try writeDiskFile(io, srv_dir, "server.exe", live_exe);
+
+    // Boot server and pair owner
+    const ServerUpThread = struct {
+        fn run(alloc: Allocator, io_h: Io, state_d: []const u8, log_p: []const u8, home_d: []const u8, err_out: *?anyerror) void {
+            var f = Io.Dir.cwd().createFile(io_h, log_p, .{}) catch |e| {
+                err_out.* = e;
+                return;
+            };
+            defer f.close(io_h);
+            var wbuf: [4096]u8 = undefined;
+            var fw = f.writer(io_h, &wbuf);
+            srv_cli.executeInDirectory(alloc, io_h, state_d, &.{ "up", state_d, "--local", "--json" }, &fw.interface, home_d) catch |e| {
+                err_out.* = e;
+                return;
+            };
+            fw.interface.flush() catch {};
+        }
+    };
+    const waitPairingEvt = struct {
+        fn poll(alloc: Allocator, io_h: Io, log_p: []const u8) ![]u8 {
+            const Evt = struct { token_link: ?[]const u8 = null };
+            for (0..300) |_| {
+                if (Io.Dir.cwd().readFileAlloc(io_h, log_p, alloc, .limited(65536))) |bytes| {
+                    defer alloc.free(bytes);
+                    var lines = std.mem.splitScalar(u8, bytes, '\n');
+                    while (lines.next()) |line| {
+                        if (std.mem.indexOf(u8, line, "\"event\":\"pairing\"") != null) {
+                            const parsed = try std.json.parseFromSlice(Evt, alloc, line, .{ .ignore_unknown_fields = true });
+                            defer parsed.deinit();
+                            return alloc.dupe(u8, parsed.value.token_link.?);
+                        }
+                    }
+                } else |_| {}
+                io_h.sleep(.fromMilliseconds(15), .awake) catch {};
+            }
+            return error.TimeoutWaitingForPairing;
+        }
+    }.poll;
+
+    var srv_err: ?anyerror = null;
+    const srv_th = try std.Thread.spawn(.{}, ServerUpThread.run, .{ a, io, srv_dir, srv_log, owner_home, &srv_err });
+    var srv_stopped = false;
+    defer if (!srv_stopped) {
+        p2p_life.stopping.store(true, .release);
+        srv_th.join();
+        _ = p2p_life.consumeRestartExe();
+    };
+
+    const tok_link = try waitPairingEvt(a, io, srv_log);
+    defer a.free(tok_link);
+    a.free(try cli.executeCommandAllocWithHome(a, io, root, &.{ "auth", "login", tok_link, "--local", "--json" }, owner_home));
+
+    // Reject cross-OS binary upload via `handleBegin` before any chunks move
+    {
+        const reg_path = try srv_cli.databasePath(a, io, srv_dir);
+        defer a.free(reg_path);
+        const wrong_os = if (builtin.os.tag == .macos) "linux" else "macos";
+        const wrong_hash = try upgrade_mod.hashFileHex(a, io, v2_exe);
+        defer a.free(wrong_hash);
+        try std.testing.expectError(error.IncompatibleServerBinary, upgrade_mod.handleBegin(a, io, reg_path, .{
+            .action = "upgrade_begin",
+            .id = "0123456789abcdef01234567",
+            .size = 1024,
+            .hash = wrong_hash,
+            .os = wrong_os,
+            .arch = "x86_64",
+        }));
+    }
+
+    // Smoke-test failure keeps live `v1` binary untouched!
+    const v1_hash = try upgrade_mod.hashFileHex(a, io, live_exe);
+    defer a.free(v1_hash);
+    try std.testing.expectError(error.UpgradeSmokeTestFailed, cli.executeCommandAllocWithHome(a, io, root, &.{ "server", "upgrade", bad_exe, "--no-restart", "--local" }, owner_home));
+    const after_fail_hash = try upgrade_mod.hashFileHex(a, io, live_exe);
+    defer a.free(after_fail_hash);
+    try std.testing.expectEqualStrings(v1_hash, after_fail_hash);
+
+    // Valid upgrade (`v2`) swaps live binary, creates `zig_vcs.prev`, and prints human summary
+    const v2_hash = try upgrade_mod.hashFileHex(a, io, v2_exe);
+    defer a.free(v2_hash);
+    const upg_human = try cli.executeCommandAllocWithHome(a, io, root, &.{ "server", "upgrade", v2_exe, "--no-restart", "--local" }, owner_home);
+    defer a.free(upg_human);
+    try std.testing.expect(std.mem.indexOf(u8, upg_human, "zig_vcs 0.2.1-new") != null);
+
+    const after_v2_hash = try upgrade_mod.hashFileHex(a, io, live_exe);
+    defer a.free(after_v2_hash);
+    try std.testing.expectEqualStrings(v2_hash, after_v2_hash);
+    const prev_path = try std.fs.path.join(a, &.{ srv_dir, "zig_vcs.prev" });
+    defer a.free(prev_path);
+    const prev_hash = try upgrade_mod.hashFileHex(a, io, prev_path);
+    defer a.free(prev_hash);
+    try std.testing.expectEqualStrings(v1_hash, prev_hash);
+
+    // Repeating same binary short-circuits with `already up to date`
+    const idem_out = try cli.executeCommandAllocWithHome(a, io, root, &.{ "server", "upgrade", v2_exe, "--no-restart", "--local" }, owner_home);
+    defer a.free(idem_out);
+    try std.testing.expect(std.mem.indexOf(u8, idem_out, "already up to date") != null);
+
+    // `MissingRuntimeLibrary` auto-uploads `libiroh_c_ffi` alongside `v3` and retries seamlessly!
+    const v3_hash = try upgrade_mod.hashFileHex(a, io, v3_exe);
+    defer a.free(v3_hash);
+    const v3_out = try cli.executeCommandAllocWithHome(a, io, root, &.{ "server", "upgrade", v3_exe, "--no-restart", "--local", "--json" }, owner_home);
+    defer a.free(v3_out);
+    try std.testing.expect(std.mem.indexOf(u8, v3_out, "\"upgraded\":true") != null);
+    try std.testing.expect(std.mem.indexOf(u8, v3_out, "zig_vcs 0.2.2-withlib") != null);
+    _ = try Io.Dir.cwd().statFile(io, cli_lib_path, .{});
+    _ = try Io.Dir.cwd().statFile(io, srv_lib_path, .{});
+
+    // `--with-libs --force` + full in-place restart trigger cleanly stops `ServerUpThread` via `lifecycle.restarting`
+    const force_restart_out = try cli.executeCommandAllocWithHome(a, io, root, &.{ "server", "upgrade", v2_exe, "--with-libs", "--force", "--local", "--json" }, owner_home);
+    defer a.free(force_restart_out);
+    try std.testing.expect(std.mem.indexOf(u8, force_restart_out, "\"restarting\":true") != null);
+    srv_th.join();
+    srv_stopped = true;
+    if (srv_err) |e| return e;
+    const queued_exe = p2p_life.consumeRestartExe();
+    try std.testing.expect(queued_exe != null);
+    try std.testing.expectEqualStrings(live_exe, queued_exe.?);
+
+    const log_bytes = try Io.Dir.cwd().readFileAlloc(io, srv_log, a, .limited(65536));
+    defer a.free(log_bytes);
+    try std.testing.expect(std.mem.indexOf(u8, log_bytes, "\"event\":\"restarting\"") != null);
+
+    // Help & CLI error formatting for `server upgrade`
+    for ([_][]const []const u8{
+        &.{ "server", "upgrade", "--help" },
+        &.{ "help", "peer", "server", "upgrade" },
+    }) |hargs| {
+        const hout = try cli.executeCommandAllocWithHome(a, io, root, hargs, owner_home);
+        defer a.free(hout);
+        try std.testing.expect(std.mem.indexOf(u8, hout, "server upgrade") != null);
+    }
+    for ([_]anyerror{
+        error.InvalidUpgradeBinary,
+        error.IncompatibleServerBinary,
+        error.InvalidUpgradeOffset,
+        error.UpgradeHashMismatch,
+        error.MissingRuntimeLibrary,
+        error.UpgradeSmokeTestFailed,
+    }) |err_val| {
+        const msg = try cli.formatCliErrorAlloc(a, err_val, &.{ "server", "upgrade" });
+        defer a.free(msg);
+        try std.testing.expect(std.mem.startsWith(u8, msg, "error: "));
+    }
+}
+
+test "Audit 22: Terminal progress bar formatting, throttling, and end-to-end clone/sync/upgrade progress" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    // 1. Flag parser & byte formatting unit checks
+    try std.testing.expectEqual(@as(?progress.Choice, .always), progress.parseChoiceFlag("--progress"));
+    try std.testing.expectEqual(@as(?progress.Choice, .always), progress.parseChoiceFlag("--progress=always"));
+    try std.testing.expectEqual(@as(?progress.Choice, .never), progress.parseChoiceFlag("--no-progress"));
+    try std.testing.expectEqual(@as(?progress.Choice, .never), progress.parseChoiceFlag("--progress=never"));
+    try std.testing.expectEqual(@as(?progress.Choice, .auto), progress.parseChoiceFlag("--progress=auto"));
+    try std.testing.expectEqual(@as(?progress.Choice, null), progress.parseChoiceFlag("--verbose"));
+
+    var fbuf: [32]u8 = undefined;
+    try std.testing.expectEqualStrings("512 B", progress.formatBytesBuf(512, &fbuf));
+    try std.testing.expectEqualStrings("2.0 KiB", progress.formatBytesBuf(2048, &fbuf));
+    try std.testing.expectEqualStrings("1.50 MiB", progress.formatBytesBuf(1536 * 1024, &fbuf));
+    try std.testing.expectEqualStrings("2.00 GiB", progress.formatBytesBuf(2 * 1024 * 1024 * 1024, &fbuf));
+
+    // 2. Pure stage spinner & progress bar rendering (color UTF-8 vs plain ASCII & 78-col truncation)
+    {
+        var aw: Io.Writer.Allocating = .init(a);
+        defer aw.deinit();
+
+        try progress.renderStageToWriter(&aw.writer, 0, "Resolving remote repository...", 1_500_000_000, true);
+        const s_color = aw.written();
+        try std.testing.expect(std.mem.startsWith(u8, s_color, "\r\x1b[2K"));
+        try std.testing.expect(std.mem.indexOf(u8, s_color, "(1.5s)") != null);
+
+        aw.clearRetainingCapacity();
+        try progress.renderStageToWriter(&aw.writer, 1, "Connecting to a very long remote server repository path that should definitely truncate cleanly", 0, false);
+        const s_plain = aw.written();
+        try std.testing.expect(std.mem.indexOf(u8, s_plain, "[*] ") != null);
+        try std.testing.expect(std.mem.indexOf(u8, s_plain, "..") != null);
+        // Strip "\r\x1b[2K" (6 bytes) -> remaining plain ASCII width <= 78
+        try std.testing.expect(s_plain.len - 6 <= 78);
+
+        aw.clearRetainingCapacity();
+        try progress.renderBarToWriter(&aw.writer, .bytes, "B", "Downloading bundle", 512 * 1024, 1024 * 1024, 512 * 1024, 500_000_000, false);
+        const b_50 = aw.written();
+        try std.testing.expect(std.mem.indexOf(u8, b_50, "[==========----------]  50%") != null);
+        try std.testing.expect(std.mem.indexOf(u8, b_50, "512.0 KiB / 1.00 MiB (1.00 MiB/s)") != null);
+        try std.testing.expect(b_50.len - 6 <= 78);
+
+        aw.clearRetainingCapacity();
+        try progress.renderBarToWriter(&aw.writer, .bytes, "B", "Uploading bundle", 200, 100, 100, 0, true);
+        const b_clamp = aw.written();
+        try std.testing.expect(std.mem.indexOf(u8, b_clamp, "█") != null);
+        try std.testing.expect(std.mem.indexOf(u8, b_clamp, "100%") != null);
+        try std.testing.expect(std.mem.indexOf(u8, b_clamp, "100 B / 100 B") != null);
+
+        aw.clearRetainingCapacity();
+        try progress.renderBarToWriter(&aw.writer, .items, "files", "Checking out files", 16, 32, 0, 0, false);
+        const b_items = aw.written();
+        try std.testing.expect(std.mem.indexOf(u8, b_items, "16/32 files") != null);
+    }
+
+    // 3. Stateful Progress throttling, resumed base offset, and Scope auto-clear
+    {
+        var paw: Io.Writer.Allocating = .init(a);
+        defer paw.deinit();
+        var prog: progress.Progress = .{
+            .writer = &paw.writer,
+            .io = io,
+            .use_color = false,
+            .forced = false,
+            .throttle_ns = 1_000_000_000, // 1s throttle tests edge-draw + skip intermediate
+            .phase_start_ns = progress.nowNs(io),
+        };
+        {
+            const sc = progress.pushScope(&prog);
+            defer sc.end();
+            try std.testing.expect(progress.current() == &prog);
+            progress.reportStage("Stage 1");
+            const len_after_s1 = paw.written().len;
+            progress.reportStageThrottled("Stage 1 throttled");
+            try std.testing.expectEqual(len_after_s1, paw.written().len); // throttled
+
+            // Sub-threshold item count with forced=false skips drawing in <40ms
+            progress.reportItems("Checking out", "files", 1, 2, 32);
+            try std.testing.expectEqual(len_after_s1, paw.written().len);
+
+            progress.reportBeginTransfer(100);
+            progress.reportBytes("Transfer", 100, 1000); // edge: done == base_done -> drawn
+            const len_after_start = paw.written().len;
+            try std.testing.expect(len_after_start > len_after_s1);
+            progress.reportBytes("Transfer", 500, 1000); // middle -> throttled
+            try std.testing.expectEqual(len_after_start, paw.written().len);
+            progress.reportBytes("Transfer", 1000, 1000); // edge: done >= total -> drawn
+            try std.testing.expect(std.mem.indexOf(u8, paw.written()[len_after_start..], "100%") != null);
+        }
+        try std.testing.expect(progress.current() == null);
+        try std.testing.expect(std.mem.endsWith(u8, paw.written(), "\r\x1b[2K"));
+    }
+
+    // 4. End-to-end CLI progress rendering on paired push/clone, `--no-progress`, local clone, and server upgrade
+    const unique_ns: i64 = @truncate(Io.Clock.awake.now(io).nanoseconds);
+    const root = try std.fmt.allocPrint(a, "/private/tmp/zigvcs-audit22-{d}", .{unique_ns});
+    defer a.free(root);
+    try Io.Dir.cwd().createDirPath(io, root);
+    defer Io.Dir.cwd().deleteTree(io, root) catch {};
+
+    const owner_home = try std.fmt.allocPrint(a, "{s}/owner_home", .{root});
+    defer a.free(owner_home);
+    const srv_dir = try std.fmt.allocPrint(a, "{s}/srv", .{root});
+    defer a.free(srv_dir);
+    const srv_log = try std.fmt.allocPrint(a, "{s}/srv.jsonl", .{root});
+    defer a.free(srv_log);
+    const src_ws = try std.fmt.allocPrint(a, "{s}/src_ws", .{root});
+    defer a.free(src_ws);
+    const dst_p2p = try std.fmt.allocPrint(a, "{s}/dst_p2p", .{root});
+    defer a.free(dst_p2p);
+    const dst_noprogress = try std.fmt.allocPrint(a, "{s}/dst_noprogress", .{root});
+    defer a.free(dst_noprogress);
+    const dst_local = try std.fmt.allocPrint(a, "{s}/dst_local", .{root});
+    defer a.free(dst_local);
+    for ([_][]const u8{ owner_home, srv_dir, src_ws }) |d| {
+        try Io.Dir.cwd().createDirPath(io, d);
+    }
+
+    const p2p_life = @import("../p2p/lifecycle.zig");
+    const srv_cli = @import("../server/cli.zig");
+    p2p_life.stopping.store(false, .release);
+    _ = p2p_life.consumeRestartExe();
+
+    const ServerUpThread = struct {
+        fn run(alloc: Allocator, io_h: Io, state_d: []const u8, log_p: []const u8, home_d: []const u8, err_out: *?anyerror) void {
+            var f = Io.Dir.cwd().createFile(io_h, log_p, .{}) catch |e| {
+                err_out.* = e;
+                return;
+            };
+            defer f.close(io_h);
+            var wbuf: [4096]u8 = undefined;
+            var fw = f.writer(io_h, &wbuf);
+            srv_cli.executeInDirectory(alloc, io_h, state_d, &.{ "up", state_d, "--local", "--json" }, &fw.interface, home_d) catch |e| {
+                err_out.* = e;
+                return;
+            };
+            fw.interface.flush() catch {};
+        }
+    };
+    const waitPairingEvt = struct {
+        fn poll(alloc: Allocator, io_h: Io, log_p: []const u8) ![]u8 {
+            const Evt = struct { token_link: ?[]const u8 = null };
+            for (0..300) |_| {
+                if (Io.Dir.cwd().readFileAlloc(io_h, log_p, alloc, .limited(65536))) |bytes| {
+                    defer alloc.free(bytes);
+                    var lines = std.mem.splitScalar(u8, bytes, '\n');
+                    while (lines.next()) |line| {
+                        if (std.mem.indexOf(u8, line, "\"event\":\"pairing\"") != null) {
+                            const parsed = try std.json.parseFromSlice(Evt, alloc, line, .{ .ignore_unknown_fields = true });
+                            defer parsed.deinit();
+                            return alloc.dupe(u8, parsed.value.token_link.?);
+                        }
+                    }
+                } else |_| {}
+                io_h.sleep(.fromMilliseconds(15), .awake) catch {};
+            }
+            return error.TimeoutWaitingForPairing;
+        }
+    }.poll;
+
+    var srv_err: ?anyerror = null;
+    const srv_th = try std.Thread.spawn(.{}, ServerUpThread.run, .{ a, io, srv_dir, srv_log, owner_home, &srv_err });
+    defer {
+        p2p_life.stopping.store(true, .release);
+        srv_th.join();
+    }
+
+    const tok_link = try waitPairingEvt(a, io, srv_log);
+    defer a.free(tok_link);
+    a.free(try cli.executeCommandAllocWithHome(a, io, root, &.{ "auth", "login", tok_link, "--local", "--json" }, owner_home));
+
+    // Create a multi-chunk (>300 KiB pseudo-random/incompressible) payload so upload/download span >1 256 KiB chunk
+    a.free(try cli.executeCommandAllocWithHome(a, io, src_ws, &.{"init"}, owner_home));
+    const big_payload = try a.alloc(u8, 320 * 1024);
+    defer a.free(big_payload);
+    try io.randomSecure(big_payload);
+    {
+        const big_path = try std.fmt.allocPrint(a, "{s}/asset.bin", .{src_ws});
+        defer a.free(big_path);
+        const f = try Io.Dir.cwd().createFile(io, big_path, .{});
+        defer f.close(io);
+        try f.writeStreamingAll(io, big_payload);
+    }
+    try writeDiskFile(io, src_ws, "README.md", "# Progress Demo\n");
+    a.free(try cli.executeCommandAllocWithHome(a, io, src_ws, &.{ "commit", "-m", "multi-chunk payload" }, owner_home));
+
+    // 4a. `vcs push --progress` renders stages + `Uploading bundle` 100% + clears cleanly, while `stdout` stays clean!
+    {
+        var prog_aw: Io.Writer.Allocating = .init(a);
+        defer prog_aw.deinit();
+        const push_out = try cli.executeCommandAllocWithProgress(a, io, src_ws, &.{ "push", "--repo", "demo", "--local", "--progress" }, owner_home, &prog_aw.writer);
+        defer a.free(push_out);
+
+        try std.testing.expect(std.mem.indexOf(u8, push_out, "\x1b[2K") == null);
+        try std.testing.expect(std.mem.indexOf(u8, push_out, "Published:") != null);
+
+        const p_txt = prog_aw.written();
+        try std.testing.expect(std.mem.indexOf(u8, p_txt, "Preparing remote repository...") != null);
+        try std.testing.expect(std.mem.indexOf(u8, p_txt, "Uploading bundle") != null);
+        try std.testing.expect(std.mem.indexOf(u8, p_txt, "100%") != null);
+        try std.testing.expect(std.mem.endsWith(u8, p_txt, "\r\x1b[2K"));
+    }
+
+    // 4b. `vcs clone --progress` renders `Resolving remote repository...` -> `Downloading bundle` 100% -> `Checking out files` -> clear!
+    {
+        const srv_list_json = try cli.executeCommandAllocWithHome(a, io, root, &.{ "server", "paired", "--json" }, owner_home);
+        defer a.free(srv_list_json);
+        const PairedEntry = struct { name: []const u8 };
+        const parsed_srv = try std.json.parseFromSlice([]PairedEntry, a, srv_list_json, .{ .ignore_unknown_fields = true });
+        defer parsed_srv.deinit();
+        const repo_spec = try std.fmt.allocPrint(a, "{s}/demo", .{parsed_srv.value[0].name});
+        defer a.free(repo_spec);
+
+        var prog_aw: Io.Writer.Allocating = .init(a);
+        defer prog_aw.deinit();
+        const clone_out = try cli.executeCommandAllocWithProgress(a, io, root, &.{ "clone", repo_spec, dst_p2p, "--local", "--progress" }, owner_home, &prog_aw.writer);
+        defer a.free(clone_out);
+
+        try std.testing.expect(std.mem.indexOf(u8, clone_out, "\x1b[2K") == null);
+        try std.testing.expect(std.mem.indexOf(u8, clone_out, "Cloned zigvcs:// project") != null);
+
+        const p_txt = prog_aw.written();
+        try std.testing.expect(std.mem.indexOf(u8, p_txt, "Resolving remote repository...") != null);
+        try std.testing.expect(std.mem.indexOf(u8, p_txt, "Downloading bundle") != null);
+        try std.testing.expect(std.mem.indexOf(u8, p_txt, "2/2 files") != null);
+        try std.testing.expect(std.mem.indexOf(u8, p_txt, "Checking out files") != null);
+        try std.testing.expect(std.mem.endsWith(u8, p_txt, "\r\x1b[2K"));
+
+        // 4c. `--no-progress` produces 0 progress bytes
+        var noprog_aw: Io.Writer.Allocating = .init(a);
+        defer noprog_aw.deinit();
+        const clone_np = try cli.executeCommandAllocWithProgress(a, io, root, &.{ "clone", repo_spec, dst_noprogress, "--local", "--no-progress" }, owner_home, &noprog_aw.writer);
+        defer a.free(clone_np);
+        try std.testing.expectEqual(@as(usize, 0), noprog_aw.written().len);
+    }
+
+    // 4d. Local `.vcs` DB `clone --progress` renders copy + checkout item progress
+    {
+        var prog_aw: Io.Writer.Allocating = .init(a);
+        defer prog_aw.deinit();
+        const local_clone = try cli.executeCommandAllocWithProgress(a, io, root, &.{ "clone", src_ws, dst_local, "--progress" }, owner_home, &prog_aw.writer);
+        defer a.free(local_clone);
+        try std.testing.expect(std.mem.indexOf(u8, local_clone, "Cloned ") != null);
+        try std.testing.expect(std.mem.indexOf(u8, prog_aw.written(), "Copying repository database...") != null);
+        try std.testing.expect(std.mem.indexOf(u8, prog_aw.written(), "Checking out files") != null);
+        try std.testing.expect(std.mem.endsWith(u8, prog_aw.written(), "\r\x1b[2K"));
+    }
+
+    // Help mentions `--progress` on `clone` & `push`
+    const ch = try cli.executeCommandAlloc(a, io, root, &.{ "help", "clone" });
+    defer a.free(ch);
+    try std.testing.expect(std.mem.indexOf(u8, ch, "--progress") != null);
+
+    if (srv_err) |e| return e;
+}
+
+test "Audit 23: Public/private repo visibility, server connect, and per-repo/server-wide PR authorization" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    const unique_ns: i64 = @truncate(Io.Clock.awake.now(io).nanoseconds);
+    const root = try std.fmt.allocPrint(a, "/private/tmp/zigvcs-audit23-{d}", .{unique_ns});
+    defer a.free(root);
+    try Io.Dir.cwd().createDirPath(io, root);
+    defer Io.Dir.cwd().deleteTree(io, root) catch {};
+
+    const owner_home = try std.fmt.allocPrint(a, "{s}/owner_home", .{root});
+    const guest_home = try std.fmt.allocPrint(a, "{s}/guest_home", .{root});
+    const reader_home = try std.fmt.allocPrint(a, "{s}/reader_home", .{root});
+    const bob_home = try std.fmt.allocPrint(a, "{s}/bob_home", .{root});
+    const alice_home = try std.fmt.allocPrint(a, "{s}/alice_home", .{root});
+    const srv_dir = try std.fmt.allocPrint(a, "{s}/srv", .{root});
+    const srv_log = try std.fmt.allocPrint(a, "{s}/srv.jsonl", .{root});
+    const priv_ws = try std.fmt.allocPrint(a, "{s}/priv-core", .{root});
+    const pub_ws = try std.fmt.allocPrint(a, "{s}/pub-sdk", .{root});
+    for ([_][]const u8{ owner_home, guest_home, reader_home, bob_home, alice_home, srv_dir, priv_ws, pub_ws }) |d| {
+        try Io.Dir.cwd().createDirPath(io, d);
+    }
+    defer {
+        a.free(owner_home);
+        a.free(guest_home);
+        a.free(reader_home);
+        a.free(bob_home);
+        a.free(alice_home);
+        a.free(srv_dir);
+        a.free(srv_log);
+        a.free(priv_ws);
+        a.free(pub_ws);
+    }
+
+    const p2p_life = @import("../p2p/lifecycle.zig");
+    const srv_cli = @import("../server/cli.zig");
+    p2p_life.stopping.store(false, .release);
+    _ = p2p_life.consumeRestartExe();
+
+    const ServerUpThread = struct {
+        fn run(alloc: Allocator, io_h: Io, state_d: []const u8, log_p: []const u8, home_d: []const u8, err_out: *?anyerror) void {
+            var f = Io.Dir.cwd().createFile(io_h, log_p, .{}) catch |e| {
+                err_out.* = e;
+                return;
+            };
+            defer f.close(io_h);
+            var wbuf: [4096]u8 = undefined;
+            var fw = f.writer(io_h, &wbuf);
+            srv_cli.executeInDirectory(alloc, io_h, state_d, &.{ "up", state_d, "--local", "--json" }, &fw.interface, home_d) catch |e| {
+                err_out.* = e;
+                return;
+            };
+            fw.interface.flush() catch {};
+        }
+    };
+    const waitPairingEvt = struct {
+        fn poll(alloc: Allocator, io_h: Io, log_p: []const u8) ![]u8 {
+            const Evt = struct { token_link: ?[]const u8 = null };
+            for (0..300) |_| {
+                if (Io.Dir.cwd().readFileAlloc(io_h, log_p, alloc, .limited(65536))) |bytes| {
+                    defer alloc.free(bytes);
+                    var lines = std.mem.splitScalar(u8, bytes, '\n');
+                    while (lines.next()) |line| {
+                        if (std.mem.indexOf(u8, line, "\"event\":\"pairing\"") != null) {
+                            const parsed = try std.json.parseFromSlice(Evt, alloc, line, .{ .ignore_unknown_fields = true });
+                            defer parsed.deinit();
+                            return alloc.dupe(u8, parsed.value.token_link.?);
+                        }
+                    }
+                } else |_| {}
+                io_h.sleep(.fromMilliseconds(15), .awake) catch {};
+            }
+            return error.TimeoutWaitingForPairing;
+        }
+    }.poll;
+
+    var srv_err: ?anyerror = null;
+    var srv_joined = false;
+    const srv_th = try std.Thread.spawn(.{}, ServerUpThread.run, .{ a, io, srv_dir, srv_log, owner_home, &srv_err });
+    defer if (!srv_joined) {
+        p2p_life.stopping.store(true, .release);
+        srv_th.join();
+    };
+
+    const tok_link = try waitPairingEvt(a, io, srv_log);
+    defer a.free(tok_link);
+    a.free(try cli.executeCommandAllocWithHome(a, io, root, &.{ "auth", "login", tok_link, "--local", "--json" }, owner_home));
+
+    // 1. Owner pushes `priv-core` (private by default) and `pub-sdk` (`--public`), tests visibility toggle & `server link`
+    a.free(try cli.executeCommandAllocWithHome(a, io, priv_ws, &.{"init"}, owner_home));
+    try writeDiskFile(io, priv_ws, "secret.txt", "top secret core\n");
+    a.free(try cli.executeCommandAllocWithHome(a, io, priv_ws, &.{ "commit", "-m", "init private" }, owner_home));
+    a.free(try cli.executeCommandAllocWithHome(a, io, priv_ws, &.{ "push", "--repo", "priv-core", "--local" }, owner_home));
+
+    a.free(try cli.executeCommandAllocWithHome(a, io, pub_ws, &.{"init"}, owner_home));
+    try writeDiskFile(io, pub_ws, "sdk.txt", "public sdk v1\n");
+    a.free(try cli.executeCommandAllocWithHome(a, io, pub_ws, &.{ "commit", "-m", "init public" }, owner_home));
+    a.free(try cli.executeCommandAllocWithHome(a, io, pub_ws, &.{ "push", "--repo", "pub-sdk", "--public", "--local" }, owner_home));
+
+    const rlist_owner = try cli.executeCommandAllocWithHome(a, io, root, &.{ "server", "repo", "list", "--local" }, owner_home);
+    defer a.free(rlist_owner);
+    try std.testing.expect(std.mem.indexOf(u8, rlist_owner, "priv-core") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rlist_owner, "pub-sdk") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rlist_owner, "private") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rlist_owner, "public") != null);
+
+    // Visibility query + toggle roundtrip on `priv-core`
+    const vchk = try cli.executeCommandAllocWithHome(a, io, root, &.{ "server", "repo", "visibility", "priv-core", "--local" }, owner_home);
+    defer a.free(vchk);
+    try std.testing.expect(std.mem.indexOf(u8, vchk, "private") != null);
+    a.free(try cli.executeCommandAllocWithHome(a, io, root, &.{ "server", "repo", "visibility", "priv-core", "public", "--local" }, owner_home));
+    a.free(try cli.executeCommandAllocWithHome(a, io, root, &.{ "server", "repo", "visibility", "priv-core", "private", "--local" }, owner_home));
+
+    const pub_link_raw = try cli.executeCommandAllocWithHome(a, io, root, &.{ "server", "link", "--local" }, owner_home);
+    defer a.free(pub_link_raw);
+    const pub_link = std.mem.trim(u8, pub_link_raw, " \r\n\t");
+    try std.testing.expect(std.mem.startsWith(u8, pub_link, "zigvcs-server://"));
+    try std.testing.expect(std.mem.indexOf(u8, pub_link, "token=") == null);
+
+    // 2. Unauthorized guest (`guest_home`): connects via `server connect`, sees ONLY `pub-sdk`, can clone `pub-sdk` read-only, CANNOT push/PR/admin!
+    const guest_conn = try cli.executeCommandAllocWithHome(a, io, root, &.{ "server", "connect", pub_link, "--name", "hub", "--local" }, guest_home);
+    defer a.free(guest_conn);
+    try std.testing.expect(std.mem.indexOf(u8, guest_conn, "guest") != null);
+
+    const rlist_guest = try cli.executeCommandAllocWithHome(a, io, root, &.{ "server", "repo", "list", "--local" }, guest_home);
+    defer a.free(rlist_guest);
+    try std.testing.expect(std.mem.indexOf(u8, rlist_guest, "pub-sdk") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rlist_guest, "priv-core") == null);
+
+    const paired_guest = try cli.executeCommandAllocWithHome(a, io, root, &.{ "server", "paired" }, guest_home);
+    defer a.free(paired_guest);
+    try std.testing.expect(std.mem.indexOf(u8, paired_guest, "guest") != null);
+
+    const guest_priv_dst = try std.fmt.allocPrint(a, "{s}/guest_priv", .{root});
+    defer a.free(guest_priv_dst);
+    try std.testing.expectError(error.RepositoryBusyOrUnregistered, cli.executeCommandAllocWithHome(a, io, root, &.{ "clone", "hub/priv-core", guest_priv_dst, "--local" }, guest_home));
+
+    const guest_pub_dst = try std.fmt.allocPrint(a, "{s}/guest_pub", .{root});
+    defer a.free(guest_pub_dst);
+    a.free(try cli.executeCommandAllocWithHome(a, io, root, &.{ "clone", "hub/pub-sdk", guest_pub_dst, "--local" }, guest_home));
+    try writeDiskFile(io, guest_pub_dst, "sdk.txt", "unauthorized edit\n");
+    a.free(try cli.executeCommandAllocWithHome(a, io, guest_pub_dst, &.{ "commit", "-m", "unauth commit" }, guest_home));
+    try std.testing.expectError(error.PermissionDenied, cli.executeCommandAllocWithHome(a, io, guest_pub_dst, &.{ "push", "--local" }, guest_home));
+    try std.testing.expectError(error.PermissionDenied, cli.executeCommandAllocWithHome(a, io, guest_pub_dst, &.{ "pr", "create", "-t", "Unauth PR", "--local" }, guest_home));
+    try std.testing.expectError(error.PermissionDenied, cli.executeCommandAllocWithHome(a, io, root, &.{ "server", "keys", "--local" }, guest_home));
+    try std.testing.expectError(error.PermissionDenied, cli.executeCommandAllocWithHome(a, io, root, &.{ "server", "access", "--local" }, guest_home));
+    try std.testing.expectError(error.PermissionDenied, cli.executeCommandAllocWithHome(a, io, root, &.{ "server", "repo", "create", "hack", "--local" }, guest_home));
+
+    // 3. Per-repo reader (`reader_home`): 1-step invite clone works on `priv-core`, but opening PR is denied!
+    const InviteRes = struct { link: []const u8, role: []const u8, scope: []const u8 };
+    const rdr_inv_raw = try cli.executeCommandAllocWithHome(a, io, root, &.{ "server", "access", "invite", "reader", "--repo", "priv-core", "--label", "rdr", "--local", "--json" }, owner_home);
+    defer a.free(rdr_inv_raw);
+    const rdr_inv = try std.json.parseFromSlice(InviteRes, a, rdr_inv_raw, .{ .ignore_unknown_fields = true });
+    defer rdr_inv.deinit();
+
+    const rdr_dst = try std.fmt.allocPrint(a, "{s}/rdr_priv", .{root});
+    defer a.free(rdr_dst);
+    a.free(try cli.executeCommandAllocWithHome(a, io, root, &.{ "clone", rdr_inv.value.link, rdr_dst, "--local" }, reader_home));
+    try writeDiskFile(io, rdr_dst, "secret.txt", "reader try write\n");
+    a.free(try cli.executeCommandAllocWithHome(a, io, rdr_dst, &.{ "commit", "-m", "reader attempt" }, reader_home));
+    try std.testing.expectError(error.PermissionDenied, cli.executeCommandAllocWithHome(a, io, rdr_dst, &.{ "pr", "create", "-t", "Reader PR", "--local" }, reader_home));
+
+    // 4. Per-repo contributor (`bob_home`) on `pub-sdk`: 1-step invite clone -> direct main push denied -> `pr create` auto-maps to `proposals/fix-bug` & succeeds!
+    const bob_inv_raw = try cli.executeCommandAllocWithHome(a, io, root, &.{ "server", "access", "invite", "contributor", "--repo", "pub-sdk", "--label", "bob", "--expires", "30d", "--local", "--json" }, owner_home);
+    defer a.free(bob_inv_raw);
+    const bob_inv = try std.json.parseFromSlice(InviteRes, a, bob_inv_raw, .{ .ignore_unknown_fields = true });
+    defer bob_inv.deinit();
+
+    const bob_dst = try std.fmt.allocPrint(a, "{s}/bob_pub", .{root});
+    defer a.free(bob_dst);
+    a.free(try cli.executeCommandAllocWithHome(a, io, root, &.{ "clone", bob_inv.value.link, bob_dst, "--local" }, bob_home));
+    // Reusing single-use invite fails
+    try std.testing.expectError(error.InvalidInvite, cli.executeCommandAllocWithHome(a, io, root, &.{ "server", "connect", bob_inv.value.link, "--local" }, guest_home));
+
+    a.free(try cli.executeCommandAllocWithHome(a, io, bob_dst, &.{ "switch", "fix-bug" }, bob_home));
+    try writeDiskFile(io, bob_dst, "sdk.txt", "public sdk v2 by bob\n");
+    a.free(try cli.executeCommandAllocWithHome(a, io, bob_dst, &.{ "commit", "-m", "bob fix-bug" }, bob_home));
+    try std.testing.expectError(error.PermissionDenied, cli.executeCommandAllocWithHome(a, io, bob_dst, &.{ "push", "--local" }, bob_home));
+    const bob_pr_out = try cli.executeCommandAllocWithHome(a, io, bob_dst, &.{ "pr", "create", "-t", "Bob SDK fix", "--local" }, bob_home);
+    defer a.free(bob_pr_out);
+    try std.testing.expect(std.mem.indexOf(u8, bob_pr_out, "Opened proposal 'fix-bug'") != null);
+    try std.testing.expectError(error.PermissionDenied, cli.executeCommandAllocWithHome(a, io, bob_dst, &.{ "pr", "merge", "fix-bug", "--local" }, bob_home));
+
+    const bob_priv_dst = try std.fmt.allocPrint(a, "{s}/bob_priv", .{root});
+    defer a.free(bob_priv_dst);
+    const bob_srvs_raw = try cli.executeCommandAllocWithHome(a, io, root, &.{ "server", "paired", "--json" }, bob_home);
+    defer a.free(bob_srvs_raw);
+    const SrvInfo = struct { name: []const u8 };
+    const bob_srvs = try std.json.parseFromSlice([]SrvInfo, a, bob_srvs_raw, .{ .ignore_unknown_fields = true });
+    defer bob_srvs.deinit();
+    const bob_priv_spec = try std.fmt.allocPrint(a, "{s}/priv-core", .{bob_srvs.value[0].name});
+    defer a.free(bob_priv_spec);
+    try std.testing.expectError(error.RepositoryBusyOrUnregistered, cli.executeCommandAllocWithHome(a, io, root, &.{ "clone", bob_priv_spec, bob_priv_dst, "--local" }, bob_home));
+
+    // Owner approves and merges Bob's PR onto `pub-sdk`
+    a.free(try cli.executeCommandAllocWithHome(a, io, pub_ws, &.{ "pr", "approve", "fix-bug", "--local" }, owner_home));
+    const owner_merge = try cli.executeCommandAllocWithHome(a, io, pub_ws, &.{ "pr", "merge", "fix-bug", "--local" }, owner_home);
+    defer a.free(owner_merge);
+    try std.testing.expect(std.mem.indexOf(u8, owner_merge, "-> merged") != null);
+
+    // 5. Server-wide contributor (`alice_home`): explicit key grant -> sees BOTH repos, opens PRs on both, Bob cannot hijack Alice's PR branch, revocations cut off both!
+    const AuthStatus = struct { user_key: []const u8 };
+    const alice_init_raw = try cli.executeCommandAllocWithHome(a, io, root, &.{ "auth", "init", "--json" }, alice_home);
+    defer a.free(alice_init_raw);
+    const alice_init = try std.json.parseFromSlice(AuthStatus, a, alice_init_raw, .{ .ignore_unknown_fields = true });
+    defer alice_init.deinit();
+
+    a.free(try cli.executeCommandAllocWithHome(a, io, root, &.{ "server", "access", "grant", alice_init.value.user_key, "contributor", "--label", "alice", "--expires", "30d", "--local" }, owner_home));
+    a.free(try cli.executeCommandAllocWithHome(a, io, root, &.{ "server", "connect", pub_link, "--name", "srv", "--local" }, alice_home));
+
+    const rlist_alice = try cli.executeCommandAllocWithHome(a, io, root, &.{ "server", "repo", "list", "--server", "srv", "--local" }, alice_home);
+    defer a.free(rlist_alice);
+    try std.testing.expect(std.mem.indexOf(u8, rlist_alice, "priv-core") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rlist_alice, "pub-sdk") != null);
+
+    const alice_priv_dst = try std.fmt.allocPrint(a, "{s}/alice_priv", .{root});
+    defer a.free(alice_priv_dst);
+    a.free(try cli.executeCommandAllocWithHome(a, io, root, &.{ "clone", "srv/priv-core", alice_priv_dst, "--local" }, alice_home));
+    try writeDiskFile(io, alice_priv_dst, "secret.txt", "alice update\n");
+    a.free(try cli.executeCommandAllocWithHome(a, io, alice_priv_dst, &.{ "commit", "-m", "alice priv pr" }, alice_home));
+    const alice_pr1 = try cli.executeCommandAllocWithHome(a, io, alice_priv_dst, &.{ "pr", "create", "alice-priv", "-t", "Alice private PR", "--local" }, alice_home);
+    defer a.free(alice_pr1);
+    try std.testing.expect(std.mem.indexOf(u8, alice_pr1, "Opened proposal 'alice-priv'") != null);
+
+    const alice_pub_dst = try std.fmt.allocPrint(a, "{s}/alice_pub", .{root});
+    defer a.free(alice_pub_dst);
+    a.free(try cli.executeCommandAllocWithHome(a, io, root, &.{ "clone", "srv/pub-sdk", alice_pub_dst, "--local" }, alice_home));
+    try writeDiskFile(io, alice_pub_dst, "sdk.txt", "alice sdk feature\n");
+    a.free(try cli.executeCommandAllocWithHome(a, io, alice_pub_dst, &.{ "commit", "-m", "alice sdk pr" }, alice_home));
+    const alice_pr2 = try cli.executeCommandAllocWithHome(a, io, alice_pub_dst, &.{ "pr", "create", "alice-sdk", "-t", "Alice SDK PR", "--local" }, alice_home);
+    defer a.free(alice_pr2);
+    try std.testing.expect(std.mem.indexOf(u8, alice_pr2, "Opened proposal 'alice-sdk'") != null);
+
+    // Bob cannot push over Alice's open `proposals/alice-sdk` branch!
+    a.free(try cli.executeCommandAllocWithHome(a, io, bob_dst, &.{ "switch", "proposals/alice-sdk" }, bob_home));
+    a.free(try cli.executeCommandAllocWithHome(a, io, bob_dst, &.{ "pull", "origin", "proposals/alice-sdk", "--local" }, bob_home));
+    try writeDiskFile(io, bob_dst, "sdk.txt", "hijack attempt\n");
+    a.free(try cli.executeCommandAllocWithHome(a, io, bob_dst, &.{ "commit", "-m", "hijack" }, bob_home));
+    try std.testing.expectError(error.PermissionDenied, cli.executeCommandAllocWithHome(a, io, bob_dst, &.{ "push", "--local" }, bob_home));
+
+    // List access entries (server-wide & repo-scoped)
+    const acc_table = try cli.executeCommandAllocWithHome(a, io, root, &.{ "server", "access", "--local" }, owner_home);
+    defer a.free(acc_table);
+    try std.testing.expect(std.mem.indexOf(u8, acc_table, "alice") != null);
+    try std.testing.expect(std.mem.indexOf(u8, acc_table, "bob") != null);
+    try std.testing.expect(std.mem.indexOf(u8, acc_table, "rdr") != null);
+
+    // Revoke Bob on `pub-sdk` & Alice server-wide
+    a.free(try cli.executeCommandAllocWithHome(a, io, root, &.{ "server", "access", "revoke", "bob", "--repo", "pub-sdk", "--local" }, owner_home));
+    a.free(try cli.executeCommandAllocWithHome(a, io, root, &.{ "server", "access", "revoke", "alice", "--local" }, owner_home));
+
+    try std.testing.expectError(error.PermissionDenied, cli.executeCommandAllocWithHome(a, io, bob_dst, &.{ "pr", "create", "bob-revoked", "-t", "After revoke", "--local" }, bob_home));
+    try std.testing.expectError(error.PermissionDenied, cli.executeCommandAllocWithHome(a, io, alice_pub_dst, &.{ "pr", "create", "alice-revoked", "-t", "After revoke", "--local" }, alice_home));
+    const rlist_alice_after = try cli.executeCommandAllocWithHome(a, io, root, &.{ "server", "repo", "list", "--server", "srv", "--local" }, alice_home);
+    defer a.free(rlist_alice_after);
+    try std.testing.expect(std.mem.indexOf(u8, rlist_alice_after, "priv-core") == null);
+
+    // Stop server cleanly before running offline local `--dir` mutations
+    p2p_life.stopping.store(true, .release);
+    srv_th.join();
+    srv_joined = true;
+
+    // Local server directory commands (`server access` & `server repo visibility` directly on `srv_dir`) + help & error hints
+    const loc_acc = try cli.executeCommandAllocWithHome(a, io, root, &.{ "server", "access", "--dir", srv_dir }, owner_home);
+    defer a.free(loc_acc);
+    try std.testing.expect(std.mem.indexOf(u8, loc_acc, "rdr") != null);
+    a.free(try cli.executeCommandAllocWithHome(a, io, root, &.{ "server", "access", "grant", alice_init.value.user_key, "maintainer", "--label", "alice-loc", "--expires", "7d", "--dir", srv_dir }, owner_home));
+    a.free(try cli.executeCommandAllocWithHome(a, io, root, &.{ "server", "access", "invite", "reader", "--repo", "priv-core", "--label", "inv-loc", "--dir", srv_dir }, owner_home));
+    a.free(try cli.executeCommandAllocWithHome(a, io, root, &.{ "server", "access", "revoke", "alice-loc", "--dir", srv_dir }, owner_home));
+    a.free(try cli.executeCommandAllocWithHome(a, io, root, &.{ "server", "repo", "visibility", srv_dir, "priv-core", "public" }, owner_home));
+    a.free(try cli.executeCommandAllocWithHome(a, io, root, &.{ "server", "repo", "visibility", srv_dir, "priv-core", "private" }, owner_home));
+
+    for ([_][]const []const u8{
+        &.{ "server", "connect", "--help" },
+        &.{ "server", "access", "--help" },
+        &.{ "server", "link", "--help" },
+        &.{ "server", "repo", "visibility", "--help" },
+    }) |hargs| {
+        const hout = try cli.executeCommandAlloc(a, io, root, hargs);
+        defer a.free(hout);
+        try std.testing.expect(hout.len > 16);
+    }
+    for ([_]anyerror{
+        error.InvalidRole,
+        error.InvalidVisibility,
+        error.AccessEntryNotFound,
+        error.AmbiguousAccessSelector,
+        error.CannotRevokeOwner,
+        error.MissingRemoteRepositoryName,
+    }) |ev| {
+        const msg = try cli.formatCliErrorAlloc(a, ev, &.{"server"});
+        defer a.free(msg);
+        try std.testing.expect(std.mem.startsWith(u8, msg, "error: "));
+    }
+    const push_denied = try cli.formatCliErrorAlloc(a, error.PermissionDenied, &.{"push"});
+    defer a.free(push_denied);
+    try std.testing.expect(std.mem.indexOf(u8, push_denied, "pr create") != null);
+
+    if (srv_err) |e| return e;
+}
+
+test "Audit 24: Repository mirror URLs, paired-server mirror provisioning, push --mirrors, load balancing, stale-mirror guard, and primary-outage failover" {
+    if (comptime !@import("p2p_options").iroh) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    const unique_ns: u64 = @intCast(@as(u96, @bitCast(Io.Timestamp.now(io, .real).nanoseconds)) % 1_000_000_000);
+    const root = try std.fmt.allocPrint(a, "/private/tmp/zigvcs-audit24-{d}", .{unique_ns});
+    defer a.free(root);
+    try Io.Dir.cwd().createDirPath(io, root);
+    defer Io.Dir.cwd().deleteTree(io, root) catch {};
+
+    const owner_home = try std.fmt.allocPrint(a, "{s}/owner_home", .{root});
+    const guest_home = try std.fmt.allocPrint(a, "{s}/guest_home", .{root});
+    const prim_dir = try std.fmt.allocPrint(a, "{s}/srv_primary", .{root});
+    const edge_dir = try std.fmt.allocPrint(a, "{s}/srv_edge", .{root});
+    const prim_log = try std.fmt.allocPrint(a, "{s}/prim.jsonl", .{root});
+    const edge_log = try std.fmt.allocPrint(a, "{s}/edge.jsonl", .{root});
+    const app_ws = try std.fmt.allocPrint(a, "{s}/app", .{root});
+    for ([_][]const u8{ owner_home, guest_home, prim_dir, edge_dir, app_ws }) |d| {
+        try Io.Dir.cwd().createDirPath(io, d);
+    }
+    defer {
+        a.free(owner_home);
+        a.free(guest_home);
+        a.free(prim_dir);
+        a.free(edge_dir);
+        a.free(prim_log);
+        a.free(edge_log);
+        a.free(app_ws);
+    }
+
+    const p2p_host = @import("../p2p/host.zig");
+    const p2p_keys = @import("../p2p/cli.zig");
+    const p2p_proto = @import("../p2p/protocol.zig");
+    const srv_reg = @import("../server/registry.zig");
+    const srv_ctrl = @import("../server/control.zig");
+    const srv_cli = @import("../server/cli.zig");
+
+    const initServerAndToken = struct {
+        fn init(alloc: Allocator, io_h: Io, s_dir: []const u8, seed: [32]u8) !struct { reg_path: []u8, ep_seed: [32]u8, tok_link: []u8 } {
+            const repos_d = try std.fs.path.join(alloc, &.{ s_dir, "repositories" });
+            defer alloc.free(repos_d);
+            try Io.Dir.cwd().createDirPath(io_h, repos_d);
+            var discard: std.Io.Writer.Allocating = .init(alloc);
+            defer discard.deinit();
+            var arena = std.heap.ArenaAllocator.init(alloc);
+            defer arena.deinit();
+            try srv_cli.executeInDirectory(arena.allocator(), io_h, s_dir, &.{ "init", "--unclaimed", s_dir }, &discard.writer, s_dir);
+            const reg_path = try std.fs.path.join(alloc, &.{ s_dir, "manager.sqlite" });
+            errdefer alloc.free(reg_path);
+            const ep_kp = try p2p_keys.readKey(alloc, io_h, try std.fs.path.join(arena.allocator(), &.{ s_dir, "endpoint.key" }));
+            const reg = try srv_reg.Registry.open(alloc, reg_path);
+            defer reg.close();
+            var tok_hex_arr: [32]u8 = std.fmt.bytesToHex(seed[0..16], .lower);
+            try reg.createPairToken(&tok_hex_arr, @import("../storage/repo_db.zig").currentUnixTimestampSec() + 900);
+            const tok_link = try (srv_ctrl.ServerLink{ .endpoint = ep_kp.public_key.toBytes(), .token = &tok_hex_arr }).format(alloc);
+            return .{ .reg_path = reg_path, .ep_seed = ep_kp.secret_key.seed(), .tok_link = tok_link };
+        }
+    }.init;
+
+    const p_init = try initServerAndToken(a, io, prim_dir, @splat(0x41));
+    defer a.free(p_init.reg_path);
+    defer a.free(p_init.tok_link);
+    const e_init = try initServerAndToken(a, io, edge_dir, @splat(0x42));
+    defer a.free(e_init.reg_path);
+    defer a.free(e_init.tok_link);
+
+    const ServeUntilThread = struct {
+        fn run(io_h: Io, reg_path: []const u8, ep_seed: [32]u8, log_p: []const u8, stop_flag: *std.atomic.Value(bool), err_out: *?anyerror) void {
+            var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+            defer arena.deinit();
+            var f = Io.Dir.cwd().createFile(io_h, log_p, .{}) catch |e| {
+                err_out.* = e;
+                return;
+            };
+            defer f.close(io_h);
+            var wbuf: [4096]u8 = undefined;
+            var fw = f.writer(io_h, &wbuf);
+            p2p_host.serveManagerUntil(arena.allocator(), io_h, reg_path, ep_seed, true, &fw.interface, true, null, stop_flag) catch |e| {
+                err_out.* = e;
+                return;
+            };
+            fw.interface.flush() catch {};
+        }
+    };
+    const waitReadyAddr = struct {
+        fn poll(alloc: Allocator, io_h: Io, log_p: []const u8) ![]u8 {
+            const Evt = struct { address: ?[]const u8 = null };
+            for (0..300) |_| {
+                if (Io.Dir.cwd().readFileAlloc(io_h, log_p, alloc, .limited(65536))) |bytes| {
+                    defer alloc.free(bytes);
+                    var lines = std.mem.splitScalar(u8, bytes, '\n');
+                    while (lines.next()) |line| {
+                        if (std.mem.indexOf(u8, line, "\"event\":\"ready\"") != null) {
+                            const parsed = try std.json.parseFromSlice(Evt, alloc, line, .{ .ignore_unknown_fields = true });
+                            defer parsed.deinit();
+                            if (parsed.value.address) |addr| return alloc.dupe(u8, addr);
+                        }
+                    }
+                } else |_| {}
+                io_h.sleep(.fromMilliseconds(15), .awake) catch {};
+            }
+            return error.TimeoutWaitingForReady;
+        }
+    }.poll;
+
+    var stop_primary: std.atomic.Value(bool) = .init(false);
+    var stop_edge: std.atomic.Value(bool) = .init(false);
+    var prim_err: ?anyerror = null;
+    var edge_err: ?anyerror = null;
+    var prim_joined = false;
+    var edge_joined = false;
+
+    const prim_th = try std.Thread.spawn(.{}, ServeUntilThread.run, .{ io, p_init.reg_path, p_init.ep_seed, prim_log, &stop_primary, &prim_err });
+    defer if (!prim_joined) {
+        stop_primary.store(true, .release);
+        prim_th.join();
+    };
+    const edge_th = try std.Thread.spawn(.{}, ServeUntilThread.run, .{ io, e_init.reg_path, e_init.ep_seed, edge_log, &stop_edge, &edge_err });
+    defer if (!edge_joined) {
+        stop_edge.store(true, .release);
+        edge_th.join();
+    };
+
+    const prim_addr = try waitReadyAddr(a, io, prim_log);
+    defer a.free(prim_addr);
+    const edge_addr = try waitReadyAddr(a, io, edge_log);
+    defer a.free(edge_addr);
+
+    const prim_slink = try srv_ctrl.ServerLink.parse(p_init.tok_link);
+    const prim_claim_link = try (srv_ctrl.ServerLink{ .endpoint = prim_slink.endpoint, .token = prim_slink.token, .address = prim_addr }).format(a);
+    defer a.free(prim_claim_link);
+    const edge_slink = try srv_ctrl.ServerLink.parse(e_init.tok_link);
+    const edge_claim_link = try (srv_ctrl.ServerLink{ .endpoint = edge_slink.endpoint, .token = edge_slink.token, .address = edge_addr }).format(a);
+    defer a.free(edge_claim_link);
+
+    // Pair owner with both servers: `primary` and `edge`
+    a.free(try cli.executeCommandAllocWithHome(a, io, root, &.{ "auth", "login", prim_claim_link, "--name", "primary", "--local", "--json" }, owner_home));
+    a.free(try cli.executeCommandAllocWithHome(a, io, root, &.{ "auth", "login", edge_claim_link, "--name", "edge", "--local", "--json" }, owner_home));
+
+    // Push initial public repo `app` (v1) to `primary`
+    a.free(try cli.executeCommandAllocWithHome(a, io, app_ws, &.{"init"}, owner_home));
+    try writeDiskFile(io, app_ws, "app.txt", "release v1\n");
+    a.free(try cli.executeCommandAllocWithHome(a, io, app_ws, &.{ "commit", "-m", "v1" }, owner_home));
+    a.free(try cli.executeCommandAllocWithHome(a, io, app_ws, &.{ "push", "primary", "--repo", "app", "--public", "--local" }, owner_home));
+
+    // Register `edge` as a weighted mirror on `primary` via paired-server shorthand (auto-provisions `app` on `edge` with matching project + public visibility!)
+    try std.testing.expectError(error.InvalidMirrorWeight, cli.executeCommandAllocWithHome(a, io, root, &.{ "server", "repo", "mirror", "add", "app", "edge", "--weight", "0", "--server", "primary", "--local" }, owner_home));
+    try std.testing.expectError(error.SelfMirrorUnsupported, cli.executeCommandAllocWithHome(a, io, root, &.{ "server", "repo", "mirror", "add", "app", prim_claim_link[0..80], "--server", "primary", "--local" }, owner_home));
+
+    const m_add_out = try cli.executeCommandAllocWithHome(a, io, root, &.{ "server", "repo", "mirror", "add", "app", "edge", "--weight", "5", "--server", "primary", "--local" }, owner_home);
+    defer a.free(m_add_out);
+    try std.testing.expect(std.mem.indexOf(u8, m_add_out, "Added mirror for 'app'") != null);
+
+    // Verify both servers have the exact same project ID and `repo inspect` exposes `mirrors` + `read_endpoints`
+    const InspRes = struct { project: []const u8, visibility: []const u8, mirrors: []const []const u8, read_endpoints: []const []const u8 };
+    const prim_insp_raw = try cli.executeCommandAllocWithHome(a, io, root, &.{ "server", "repo", "inspect", "app", "--server", "primary", "--local", "--json" }, owner_home);
+    defer a.free(prim_insp_raw);
+    const prim_insp = try std.json.parseFromSlice(InspRes, a, prim_insp_raw, .{ .ignore_unknown_fields = true });
+    defer prim_insp.deinit();
+    const edge_insp_raw = try cli.executeCommandAllocWithHome(a, io, root, &.{ "server", "repo", "inspect", "app", "--server", "edge", "--local", "--json" }, owner_home);
+    defer a.free(edge_insp_raw);
+    const edge_insp = try std.json.parseFromSlice(InspRes, a, edge_insp_raw, .{ .ignore_unknown_fields = true });
+    defer edge_insp.deinit();
+    try std.testing.expectEqualStrings(prim_insp.value.project, edge_insp.value.project);
+    try std.testing.expectEqualStrings("public", edge_insp.value.visibility);
+    try std.testing.expectEqual(@as(usize, 1), prim_insp.value.mirrors.len);
+    try std.testing.expectEqual(@as(usize, 2), prim_insp.value.read_endpoints.len);
+
+    // Verify load-shedding computation prefers mirrors when primary is saturated (`active >= max_active`)
+    {
+        const busy_reg = try srv_reg.Registry.open(a, p_init.reg_path);
+        defer busy_reg.close();
+        const ml = try busy_reg.listMirrors(a, try p2p_proto.parseHash(prim_insp.value.project));
+        defer {
+            for (ml) |m| m.deinit(a);
+            a.free(ml);
+        }
+        const shed_eps = try srv_ctrl.computeReadEndpointsAlloc(a, io, "zigvcs://primary", 2, 2, ml);
+        defer {
+            for (shed_eps) |ep| a.free(ep);
+            a.free(shed_eps);
+        }
+        try std.testing.expectEqual(@as(usize, 2), shed_eps.len);
+        try std.testing.expectEqualStrings("zigvcs://primary", shed_eps[1]);
+    }
+
+    const m_list_out = try cli.executeCommandAllocWithHome(a, io, root, &.{ "server", "repo", "mirror", "list", "app", "--server", "primary", "--local" }, owner_home);
+    defer a.free(m_list_out);
+    try std.testing.expect(std.mem.indexOf(u8, m_list_out, "zigvcs://") != null);
+
+    const m_list_json = try cli.executeCommandAllocWithHome(a, io, root, &.{ "server", "repo", "mirror", "list", "app", "--server", "primary", "--local", "--json" }, owner_home);
+    defer a.free(m_list_json);
+    try std.testing.expect(std.mem.indexOf(u8, m_list_json, "\"weight\":5") != null);
+
+    const rlist_mir = try cli.executeCommandAllocWithHome(a, io, root, &.{ "server", "repo", "list", "--server", "primary", "--local" }, owner_home);
+    defer a.free(rlist_mir);
+    try std.testing.expect(std.mem.indexOf(u8, rlist_mir, "+1 mirror") != null);
+
+    try std.testing.expectError(error.InvalidMirrorUrl, cli.executeCommandAllocWithHome(a, io, root, &.{ "server", "repo", "mirror", "add", "app", "not a url!", "--server", "primary", "--local" }, owner_home));
+    try std.testing.expectError(error.MirrorNotFound, cli.executeCommandAllocWithHome(a, io, root, &.{ "server", "repo", "mirror", "remove", "app", "000000", "--server", "primary", "--local" }, owner_home));
+
+    // Remote remove + re-add via `--weight=5 --json` (`zigvcs://` path) & paired `edge/app` re-verify path
+    const ep_prefix = std.fmt.bytesToHex(edge_slink.endpoint, .lower);
+    a.free(try cli.executeCommandAllocWithHome(a, io, root, &.{ "server", "repo", "mirror", "remove", "app", ep_prefix[0..10], "--server", "primary", "--local", "--json" }, owner_home));
+    a.free(try cli.executeCommandAllocWithHome(a, io, root, &.{ "server", "repo", "mirror", "add", "app", prim_insp.value.mirrors[0], "--weight=5", "--server", "primary", "--local", "--json" }, owner_home));
+    a.free(try cli.executeCommandAllocWithHome(a, io, root, &.{ "server", "repo", "mirror", "add", "app", "edge/app", "--weight", "5", "--server", "primary", "--local" }, owner_home));
+
+    // Guest connects to `primary` and clones `app` while `edge` is still unsynced at c0 (`StaleMirror` -> seamless failover to `primary`)!
+    const pub_link = try (srv_ctrl.ServerLink{ .endpoint = prim_slink.endpoint, .address = prim_addr }).format(a);
+    defer a.free(pub_link);
+    a.free(try cli.executeCommandAllocWithHome(a, io, root, &.{ "server", "connect", pub_link, "--name", "hub", "--local" }, guest_home));
+    const guest_app = try std.fmt.allocPrint(a, "{s}/guest_app", .{root});
+    defer a.free(guest_app);
+    a.free(try cli.executeCommandAllocWithHome(a, io, root, &.{ "clone", "hub/app", guest_app, "--local" }, guest_home));
+    {
+        const v1_txt = try readDiskFileAlloc(a, io, guest_app, "app.txt");
+        defer a.free(v1_txt);
+        try std.testing.expectEqualStrings("release v1\n", v1_txt);
+    }
+
+    const rem_v = try cli.executeCommandAllocWithHome(a, io, guest_app, &.{ "remote", "-v" }, guest_home);
+    defer a.free(rem_v);
+    try std.testing.expect(std.mem.indexOf(u8, rem_v, "+1 mirror") != null);
+
+    // Owner commits v2 and uses `push --mirrors` to sync both `primary` and `edge`
+    try writeDiskFile(io, app_ws, "app.txt", "release v2\n");
+    a.free(try cli.executeCommandAllocWithHome(a, io, app_ws, &.{ "commit", "-m", "v2" }, owner_home));
+    const push_m_out = try cli.executeCommandAllocWithHome(a, io, app_ws, &.{ "push", "primary", "--mirrors", "--local" }, owner_home);
+    defer a.free(push_m_out);
+    try std.testing.expect(std.mem.indexOf(u8, push_m_out, "Synced 'main' to 1 mirror") != null);
+
+    // Busy/disabled primary failover: disable `app` on `primary`, guest pulls v2 from `edge` seamlessly!
+    a.free(try cli.executeCommandAllocWithHome(a, io, root, &.{ "server", "repo", "disable", "app", "--server", "primary", "--local" }, owner_home));
+    a.free(try cli.executeCommandAllocWithHome(a, io, guest_app, &.{ "pull", "--local" }, guest_home));
+    {
+        const v2_txt = try readDiskFileAlloc(a, io, guest_app, "app.txt");
+        defer a.free(v2_txt);
+        try std.testing.expectEqualStrings("release v2\n", v2_txt);
+    }
+    a.free(try cli.executeCommandAllocWithHome(a, io, root, &.{ "server", "repo", "enable", "app", "--server", "primary", "--local" }, owner_home));
+
+    // Stale mirror guard: push v3 ONLY to `primary` (`edge` stays at c2), guest pulls c3 without rewinding!
+    try writeDiskFile(io, app_ws, "app.txt", "release v3\n");
+    a.free(try cli.executeCommandAllocWithHome(a, io, app_ws, &.{ "commit", "-m", "v3" }, owner_home));
+    a.free(try cli.executeCommandAllocWithHome(a, io, app_ws, &.{ "push", "primary", "--local" }, owner_home));
+    a.free(try cli.executeCommandAllocWithHome(a, io, guest_app, &.{ "pull", "--local" }, guest_home));
+    {
+        const v3_txt = try readDiskFileAlloc(a, io, guest_app, "app.txt");
+        defer a.free(v3_txt);
+        try std.testing.expectEqualStrings("release v3\n", v3_txt);
+    }
+
+    // Repeat fetch while `edge` is strictly behind (`c2 < c3`): client never rewinds `peers/<proj>/main` back to c2
+    a.free(try cli.executeCommandAllocWithHome(a, io, guest_app, &.{ "fetch", "--local" }, guest_home));
+    {
+        var ctx_g = try @import("../worktree/materializer.zig").resolveWorkspaceContext(a, io, guest_app);
+        defer ctx_g.deinit(a);
+        var db_g = try RepoDb.loadFromFile(a, io, ctx_g.db_path);
+        defer db_g.deinit();
+        const tracking = try std.fmt.allocPrint(a, "peers/{s}/main", .{prim_insp.value.project});
+        defer a.free(tracking);
+        const t_bid = db_g.findBranchByName(tracking).?;
+        const t_cid = db_g.branches.items[t_bid].head_commit;
+        const tree = try db_g.getTree(db_g.commits.items[t_cid].root_tree_id);
+        const sum = tree.getPathSum("app.txt").?;
+        const blob = db_g.getBlob(sum.terms.items[0].hash).?;
+        try std.testing.expectEqualStrings("release v3\n", blob);
+    }
+
+    // Sync v4 to BOTH primary & edge (`--json`), then completely shut down `srv_primary`: guest still pulls v4 from `edge`!
+    try writeDiskFile(io, app_ws, "app.txt", "release v4\n");
+    a.free(try cli.executeCommandAllocWithHome(a, io, app_ws, &.{ "commit", "-m", "v4" }, owner_home));
+    a.free(try cli.executeCommandAllocWithHome(a, io, app_ws, &.{ "push", "primary", "--mirrors", "--local", "--json" }, owner_home));
+
+    // Shut down primary server completely
+    stop_primary.store(true, .release);
+    prim_th.join();
+    prim_joined = true;
+
+    // Remove mirror & re-add via offline local server directory command (both text and `--json`) cleanly after primary stops
+    a.free(try cli.executeCommandAllocWithHome(a, io, root, &.{ "server", "repo", "mirror", prim_dir, "remove", "app", ep_prefix[0..10], "--json" }, owner_home));
+    a.free(try cli.executeCommandAllocWithHome(a, io, root, &.{ "server", "repo", "mirror", prim_dir, "add", "app", prim_insp.value.mirrors[0], "--weight", "5", "--json" }, owner_home));
+    a.free(try cli.executeCommandAllocWithHome(a, io, root, &.{ "server", "repo", "mirror", prim_dir, "remove", "app", prim_insp.value.mirrors[0] }, owner_home));
+    const empty_m = try cli.executeCommandAllocWithHome(a, io, root, &.{ "server", "repo", "mirror", prim_dir, "app" }, owner_home);
+    defer a.free(empty_m);
+    try std.testing.expect(std.mem.indexOf(u8, empty_m, "No mirrors configured") != null);
+    const bare_mirror = prim_insp.value.mirrors[0][0 .. "zigvcs://".len + 64 + 1 + 64];
+    a.free(try cli.executeCommandAllocWithHome(a, io, root, &.{ "server", "repo", "mirror", prim_dir, "add", "app", bare_mirror }, owner_home));
+    a.free(try cli.executeCommandAllocWithHome(a, io, root, &.{ "server", "repo", "mirror", prim_dir, "add", "app", prim_insp.value.mirrors[0], "-w", "5" }, owner_home));
+    const m_list_loc = try cli.executeCommandAllocWithHome(a, io, root, &.{ "server", "repo", "mirror", prim_dir, "list", "app" }, owner_home);
+    defer a.free(m_list_loc);
+    try std.testing.expect(std.mem.indexOf(u8, m_list_loc, "zigvcs://") != null);
+    const m_list_loc_json = try cli.executeCommandAllocWithHome(a, io, root, &.{ "server", "repo", "mirror", prim_dir, "list", "app", "--json" }, owner_home);
+    defer a.free(m_list_loc_json);
+    try std.testing.expect(std.mem.indexOf(u8, m_list_loc_json, "zigvcs://") != null);
+    const insp_loc = try cli.executeCommandAllocWithHome(a, io, root, &.{ "server", "repo", "inspect", prim_dir, "app" }, owner_home);
+    defer a.free(insp_loc);
+    try std.testing.expect(std.mem.indexOf(u8, insp_loc, "mirrors") != null);
+
+    a.free(try cli.executeCommandAllocWithHome(a, io, guest_app, &.{ "pull", "--local" }, guest_home));
+    {
+        const v4_txt = try readDiskFileAlloc(a, io, guest_app, "app.txt");
+        defer a.free(v4_txt);
+        try std.testing.expectEqualStrings("release v4\n", v4_txt);
+    }
+    const fetch_json = try cli.executeCommandAllocWithHome(a, io, guest_app, &.{ "fetch", "--local", "--json" }, guest_home);
+    defer a.free(fetch_json);
+    try std.testing.expect(std.mem.indexOf(u8, fetch_json, "\"ok\":true") != null);
+    const pcfg = try cli.executeCommandAllocWithHome(a, io, guest_app, &.{ "peer", "config", "origin", "--json" }, guest_home);
+    defer a.free(pcfg);
+    try std.testing.expect(std.mem.indexOf(u8, pcfg, "\"mirrors\":[") != null);
+
+    // Help & mirror error hints
+    const help_m = try cli.executeCommandAlloc(a, io, root, &.{ "server", "repo", "mirror", "--help" });
+    defer a.free(help_m);
+    try std.testing.expect(std.mem.indexOf(u8, help_m, "mirror") != null);
+    for ([_]anyerror{
+        error.InvalidMirrorUrl,
+        error.InvalidMirrorWeight,
+        error.MirrorNotFound,
+        error.AmbiguousMirrorSelector,
+        error.SelfMirrorUnsupported,
+        error.MirrorCapacityExceeded,
+        error.StaleMirror,
+    }) |ev| {
+        const msg = try cli.formatCliErrorAlloc(a, ev, &.{"server"});
+        defer a.free(msg);
+        try std.testing.expect(std.mem.startsWith(u8, msg, "error: "));
+    }
+
+    stop_edge.store(true, .release);
+    edge_th.join();
+    edge_joined = true;
+    if (prim_err) |e| return e;
+    if (edge_err) |e| return e;
 }

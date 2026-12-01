@@ -115,30 +115,39 @@ pub fn readDevice(a: A, io: std.Io, path: []const u8) !identity.Credentials {
 }
 
 pub fn execute(a: A, io: std.Io, workspace: []const u8, args: []const []const u8, out: *std.Io.Writer) !void {
-    if (try help.handle(out, args, &.{})) return;
+    return executeWithColor(a, io, workspace, args, out, false);
+}
+pub fn executeWithColor(a: A, io: std.Io, workspace: []const u8, args: []const []const u8, out: *std.Io.Writer, use_color: bool) !void {
+    if (try help.handleWithColor(out, args, &.{}, use_color)) return;
     const home = try defaults_mod.rootPath(a);
     defer a.free(home);
-    return executeWithHome(a, io, workspace, args, out, home);
+    return executeWithHomeAndColor(a, io, workspace, args, out, home, use_color);
 }
 pub fn executeWithHome(a: A, io: std.Io, workspace: []const u8, args: []const []const u8, out: *std.Io.Writer, home: []const u8) !void {
-    if (try help.handle(out, args, &.{})) return;
+    return executeWithHomeAndColor(a, io, workspace, args, out, home, false);
+}
+pub fn executeWithHomeAndColor(a: A, io: std.Io, workspace: []const u8, args: []const []const u8, out: *std.Io.Writer, home: []const u8, use_color: bool) !void {
+    if (try help.handleWithColor(out, args, &.{}, use_color)) return;
     const defaults: defaults_mod.Defaults = .{ .root = home };
     const cmd = args[0];
     if (std.mem.eql(u8, cmd, "server")) {
-        try @import("../server/cli.zig").executeInDirectory(a, io, workspace, args[1..], out, home);
+        try @import("../server/cli.zig").executeInDirectoryWithColor(a, io, workspace, args[1..], out, home, use_color);
         return;
     }
-    if (try @import("local.zig").execute(a, io, workspace, args, out, home)) return;
+    if (try @import("local.zig").executeWithColor(a, io, workspace, args, out, home, use_color)) return;
     if (try @import("local.zig").syncNamed(a, io, workspace, args, out)) return;
     if (@import("../collab/human_cli.zig").handlesCommand(cmd)) {
-        try @import("../collab/human_cli.zig").executeWithHome(a, io, workspace, args, out, home);
+        try @import("../collab/human_cli.zig").executeWithHomeAndColor(a, io, workspace, args, out, home, use_color);
         return;
     }
-    if (try @import("../collab/cli.zig").execute(a, io, workspace, args, out)) return;
+    if (try @import("../collab/cli.zig").executeWithColor(a, io, workspace, args, out, use_color)) return;
+    const c_lbl = if (use_color) "\x1b[1m" else "";
+    const c_val = if (use_color) "\x1b[36m" else "";
+    const c_rst = if (use_color) "\x1b[0m" else "";
     if (std.mem.eql(u8, cmd, "identity")) {
         if (args.len == 1) {
             const key = try defaults.user(a, io);
-            try out.print("User public key: {s}\n", .{std.fmt.bytesToHex(key.public_key.toBytes(), .lower)});
+            try out.print("{s}User public key:{s} {s}{s}{s}\n", .{ c_lbl, c_rst, c_val, std.fmt.bytesToHex(key.public_key.toBytes(), .lower), c_rst });
             return;
         }
         if (args.len != 2) return error.InvalidPeerArguments;
@@ -147,7 +156,7 @@ pub fn executeWithHome(a: A, io: std.Io, workspace: []const u8, args: []const []
         defer @memset(&seed, 0);
         const key = try identity.KeyPair.generateDeterministic(seed);
         try writePrivate(a, io, args[1], &seed);
-        try out.print("User public key: {s}\n", .{std.fmt.bytesToHex(key.public_key.toBytes(), .lower)});
+        try out.print("{s}User public key:{s} {s}{s}{s}\n", .{ c_lbl, c_rst, c_val, std.fmt.bytesToHex(key.public_key.toBytes(), .lower), c_rst });
         return;
     }
     if (std.mem.eql(u8, cmd, "device")) {
@@ -156,7 +165,7 @@ pub fn executeWithHome(a: A, io: std.Io, workspace: []const u8, args: []const []
             const dev_file = try defaults.deviceFile(a, io);
             defer a.free(dev_file);
             const creds = try readDevice(a, io, dev_file);
-            try out.print("Device public key: {s}\n", .{std.fmt.bytesToHex(creds.certificate.device, .lower)});
+            try out.print("{s}Device public key:{s} {s}{s}{s}\n", .{ c_lbl, c_rst, c_val, std.fmt.bytesToHex(creds.certificate.device, .lower), c_rst });
             return;
         }
         var user: identity.KeyPair = undefined;

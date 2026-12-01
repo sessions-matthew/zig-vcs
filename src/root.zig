@@ -24,6 +24,7 @@ pub const cli_e2e_tests = @import("testing/cli_e2e_tests.zig");
 pub const git_interop = @import("interop/git_interop.zig");
 pub const cli = @import("cli.zig");
 pub const p2p = @import("p2p/root.zig");
+pub const progress = @import("ui/progress.zig");
 
 test {
     std.testing.refAllDecls(@This());

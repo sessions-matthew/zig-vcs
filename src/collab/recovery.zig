@@ -123,14 +123,59 @@ pub fn repositoryCommand(a: A, io: std.Io, db: *db_mod.RepoDb, path: []const u8,
         const message = try std.fmt.allocPrint(a, "ZVCROT01:{s}:{s}:{s}:{d}", .{ try p.hex(a, &try adapter.projectId(db)), try p.hex(a, &old.public_key.toBytes()), next_hex, try s.sequence() + 1 });
         const old_signature = (try old.sign(message, null)).toBytes();
         const new_signature = (try next.sign(message, null)).toBytes();
+        var old_linked: std.ArrayList(p.Hash) = .empty;
+        var revoked_users: std.ArrayList(p.Hash) = .empty;
+        var to_remove: std.ArrayList([]const u8) = .empty;
+        for (db.configs.items) |cfg| {
+            if (std.mem.startsWith(u8, cfg.name, "p2p.owner_key.")) {
+                try old_linked.append(a, try p.parseHash(cfg.name["p2p.owner_key.".len..]));
+                try to_remove.append(a, try a.dupe(u8, cfg.name));
+            } else if (std.mem.startsWith(u8, cfg.name, "p2p.server_grant.")) {
+                try to_remove.append(a, try a.dupe(u8, cfg.name));
+            } else if (std.mem.startsWith(u8, cfg.name, "p2p.revoke.user.")) {
+                try revoked_users.append(a, try p.parseHash(cfg.name["p2p.revoke.user.".len..]));
+            }
+        }
+        var grant_keys: std.ArrayList([]const u8) = .empty;
+        var grant_vals: std.ArrayList([]const u8) = .empty;
         for (db.configs.items) |cfg| if (std.mem.startsWith(u8, cfg.name, "p2p.grant.")) {
-            var g = try policy.Grant.decode(try p.unhex(a, cfg.path));
-            try g.verify(a, old.public_key.toBytes());
-            try g.sign(a, next);
-            try db.setConfig(cfg.name, try p.hex(a, try g.encode(a)));
+            try grant_keys.append(a, try a.dupe(u8, cfg.name));
+            try grant_vals.append(a, try a.dupe(u8, cfg.path));
         };
+        for (grant_keys.items, grant_vals.items) |gkey, gval| {
+            var g = try policy.Grant.decode(try p.unhex(a, gval));
+            var verified_ok = false;
+            if (g.verify(a, old.public_key.toBytes())) |_| {
+                verified_ok = true;
+            } else |_| {
+                for (old_linked.items) |ok| {
+                    if (g.verify(a, ok)) |_| {
+                        verified_ok = true;
+                        break;
+                    } else |_| {}
+                }
+            }
+            if (!verified_ok) {
+                var was_revoked = false;
+                for (revoked_users.items) |ru| {
+                    if (g.verify(a, ru)) |_| {
+                        was_revoked = true;
+                        break;
+                    } else |_| {}
+                }
+                if (!was_revoked) return error.SignatureVerificationFailed;
+                _ = db.unsetConfig(gkey);
+                continue;
+            }
+            try g.sign(a, next);
+            try db.setConfig(gkey, try p.hex(a, try g.encode(a)));
+        }
+        for (to_remove.items) |k| _ = db.unsetConfig(k);
         try db.setConfig("p2p.owner", next_hex);
         try db.setConfig(try std.fmt.allocPrint(a, "p2p.revoke.user.{s}", .{try p.hex(a, &old.public_key.toBytes())}), "1");
+        for (old_linked.items) |ok| {
+            try db.setConfig(try std.fmt.allocPrint(a, "p2p.revoke.user.{s}", .{try p.hex(a, &ok)}), "1");
+        }
         // Outstanding invites were signed by the old owner; explicitly invalidate them.
         for (try s.list(t.Invite, "invite")) |invite| {
             var v = invite;

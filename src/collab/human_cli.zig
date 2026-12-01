@@ -198,64 +198,108 @@ fn printJson(a: A, out: *std.Io.Writer, val: anytype) !void {
 }
 
 pub fn printHelp(out: *std.Io.Writer, topic: []const u8) !void {
+    return printHelpWithColor(out, topic, false);
+}
+
+pub fn printHelpWithColor(out: *std.Io.Writer, topic: []const u8, use_color: bool) !void {
+    const c_bold = if (use_color) "\x1b[1m" else "";
+    const c_cyan = if (use_color) "\x1b[1;36m" else "";
+    const c_dim = if (use_color) "\x1b[2m" else "";
+    const c_rst = if (use_color) "\x1b[0m" else "";
     if (std.mem.eql(u8, topic, "pr") or std.mem.eql(u8, topic, "proposal")) {
-        try out.writeAll(
-            \\Usage: zig_vcs pr <subcommand> [args...] [--peer <name>] [--local] [--json]
-            \\  (alias: proposal)
+        try out.print(
+            \\{s}Usage:{s} zig_vcs {s}pr{s} <subcommand> [args...] [--peer <name>] [--local] [--json]
+            \\  {s}(alias: proposal){s}
             \\
-            \\Subcommands:
-            \\  list                                   List proposals visible to your identity
-            \\  show <id>                              Inspect proposal status, branches & candidate
-            \\  create [id] [-t "<title>"] [-d "<text>"] [--source <br>] [--target <br>] [--no-push]
+            \\{s}Subcommands:{s}
+            \\  {s}list{s}                                   List proposals visible to your identity
+            \\  {s}show{s} <id>                              Inspect proposal status, branches & candidate
+            \\  {s}create{s} [id] [-t "<title>"] [-d "<text>"] [--source <br>] [--target <br>] [--no-push]
             \\                                         Push current branch (unless --no-push) & open proposal
-            \\  prepare <id> [--version N]             Build algebraic merge candidate on server
-            \\  approve <id> [--version N]             Approve current proposal revision
-            \\  request-changes <id> [--version N]     Request changes on current revision
-            \\  comment <id> "<text>"                  Post review comment
-            \\  check <id> <name> [--pass|--fail] [--cmd "<c>"] [--env "<e>"] [--text "<t>"]
+            \\  {s}prepare{s} <id> [--version N]             Build algebraic merge candidate on server
+            \\  {s}approve{s} <id> [--version N]             Approve current proposal revision
+            \\  {s}request-changes{s} <id> [--version N]     Request changes on current revision
+            \\  {s}comment{s} <id> "<text>"                  Post review comment
+            \\  {s}check{s} <id> <name> [--pass|--fail] [--cmd "<c>"] [--env "<e>"] [--text "<t>"]
             \\                                         Record CI / verification result (auto-prepares candidate)
-            \\  merge <id> [--version N]               Verify approvals/checks & merge to target branch
-            \\  review <id> <new-directory>            Materialize isolated review worktree
-            \\  close <id> [--version N]               Close an open proposal without merging
+            \\  {s}merge{s} <id> [--version N]               Verify approvals/checks & merge to target branch
+            \\  {s}review{s} <id> <new-directory>            Materialize isolated review worktree
+            \\  {s}close{s} <id> [--version N]               Close an open proposal without merging
             \\
-        );
+        , .{
+            c_bold, c_rst, c_cyan, c_rst,
+            c_dim,  c_rst,
+            c_bold, c_rst,
+            c_cyan, c_rst,
+            c_cyan, c_rst,
+            c_cyan, c_rst,
+            c_cyan, c_rst,
+            c_cyan, c_rst,
+            c_cyan, c_rst,
+            c_cyan, c_rst,
+            c_cyan, c_rst,
+            c_cyan, c_rst,
+            c_cyan, c_rst,
+            c_cyan, c_rst,
+        });
     } else if (std.mem.eql(u8, topic, "task")) {
-        try out.writeAll(
-            \\Usage: zig_vcs task <subcommand> [args...] [--peer <name>] [--local] [--json]
+        try out.print(
+            \\{s}Usage:{s} zig_vcs {s}task{s} <subcommand> [args...] [--peer <name>] [--local] [--json]
             \\
-            \\Subcommands:
-            \\  list                                   List project tasks
-            \\  show <id>                              Show task details
-            \\  create <id> "<title>" [-d "<text>"] [--branch <br>]
+            \\{s}Subcommands:{s}
+            \\  {s}list{s}                                   List project tasks
+            \\  {s}show{s} <id>                              Show task details
+            \\  {s}create{s} <id> "<title>" [-d "<text>"] [--branch <br>]
             \\                                         Create a new collaboration task
-            \\  comment <id> "<text>"                  Append a comment to a task
-            \\  handoff <id> <assignee-pub-hex> [--version N]
+            \\  {s}comment{s} <id> "<text>"                  Append a comment to a task
+            \\  {s}handoff{s} <id> <assignee-pub-hex> [--version N]
             \\                                         Reassign task to another collaborator
-            \\  close <id> [--version N]               Mark task closed
+            \\  {s}close{s} <id> [--version N]               Mark task closed
             \\
-        );
+        , .{
+            c_bold, c_rst, c_cyan, c_rst,
+            c_bold, c_rst,
+            c_cyan, c_rst,
+            c_cyan, c_rst,
+            c_cyan, c_rst,
+            c_cyan, c_rst,
+            c_cyan, c_rst,
+            c_cyan, c_rst,
+        });
     } else if (std.mem.eql(u8, topic, "join")) {
-        try out.writeAll(
-            \\Usage: zig_vcs join <subcommand> [args...] [--peer <name>] [--local] [--json]
+        try out.print(
+            \\{s}Usage:{s} zig_vcs {s}join{s} <subcommand> [args...] [--peer <name>] [--local] [--json]
             \\
-            \\Subcommands:
-            \\  list                                   List pending join requests (owner/admin)
-            \\  request <branch> ["<text>"] [--id ID]  Request access to collaborate on <branch>
-            \\  approve <id> [--role R] [--expires 90d] [--owner-key <path>]
+            \\{s}Subcommands:{s}
+            \\  {s}list{s}                                   List pending join requests (owner/admin)
+            \\  {s}request{s} <branch> ["<text>"] [--id ID]  Request access to collaborate on <branch>
+            \\  {s}approve{s} <id> [--role R] [--expires 90d] [--owner-key <path>]
             \\                                         Approve join request and mint signed grant
-            \\  reject <id>                            Reject a pending join request
+            \\  {s}reject{s} <id>                            Reject a pending join request
             \\
-        );
+        , .{
+            c_bold, c_rst, c_cyan, c_rst,
+            c_bold, c_rst,
+            c_cyan, c_rst,
+            c_cyan, c_rst,
+            c_cyan, c_rst,
+            c_cyan, c_rst,
+        });
     } else if (std.mem.eql(u8, topic, "invite")) {
-        try out.writeAll(
-            \\Usage: zig_vcs invite <subcommand> [args...] [--peer <name>] [--local] [--json]
+        try out.print(
+            \\{s}Usage:{s} zig_vcs {s}invite{s} <subcommand> [args...] [--peer <name>] [--local] [--json]
             \\
-            \\Subcommands:
-            \\  create <user-pub-hex> <role> <branch> [--expires 90d] [--id ID] [--owner-key <path>]
+            \\{s}Subcommands:{s}
+            \\  {s}create{s} <user-pub-hex> <role> <branch> [--expires 90d] [--id ID] [--owner-key <path>]
             \\                                         Create signed invite for a collaborator
-            \\  redeem <id>                            Redeem an invite targeted to your user key
+            \\  {s}redeem{s} <id>                            Redeem an invite targeted to your user key
             \\
-        );
+        , .{
+            c_bold, c_rst, c_cyan, c_rst,
+            c_bold, c_rst,
+            c_cyan, c_rst,
+            c_cyan, c_rst,
+        });
     }
 }
 
@@ -281,7 +325,7 @@ pub fn executeWithHomeAndColor(backing: A, io: std.Io, workspace: []const u8, ar
     const rest = parsed.rest;
 
     if (opts.help) {
-        try printHelp(out, args[0]);
+        try printHelpWithColor(out, args[0], opts.color);
         try out.flush();
         return;
     }
@@ -361,9 +405,21 @@ fn handleProposal(
         };
         const c_rst = if (opts.color) "\x1b[0m" else "";
         const c_bold = if (opts.color) "\x1b[1m" else "";
+        const c_dim = if (opts.color) "\x1b[2m" else "";
+        const c_cyan = if (opts.color) "\x1b[36m" else "";
+        const c_conf = if (!opts.color) "" else if (pr.conflicted) "\x1b[1;31m" else "\x1b[32m";
+        const head_short = if (pr.head.len > 12) pr.head[0..12] else if (pr.head.len != 0) pr.head else "(none)";
+        const cand_short = if (pr.candidate.len > 12) pr.candidate[0..12] else if (pr.candidate.len != 0) pr.candidate else "(not prepared)";
+        const cand_state = if (pr.candidate.len == 0) "" else if (pr.conflicted) " (conflicted)" else " (clean)";
         try out.print(
-            "{s}Proposal {s}{s} ({s}{s}{s}, v{d}, rev {d})\n  Title     : {s}\n  Branches  : {s} -> {s}\n  Head      : {s}\n  Candidate : {s} (conflicted={any})\n",
-            .{ c_bold, pr.id, c_rst, state_color, state_str, if (state_color.len != 0) c_rst else "", pr.version, pr.revision, pr.title, pr.source, pr.target, pr.head, if (pr.candidate.len != 0) pr.candidate else "(not prepared)", pr.conflicted },
+            "{s}Proposal {s}{s} ({s}{s}{s}, v{d}, rev {d})\n  {s}Title     :{s} {s}\n  {s}Branches  :{s} {s}{s}{s} -> {s}{s}{s}\n  {s}Head      :{s} {s}{s}{s}\n  {s}Candidate :{s} {s}{s}{s}{s}\n",
+            .{
+                c_bold, pr.id, c_rst, state_color, state_str, if (state_color.len != 0) c_rst else "", pr.version, pr.revision,
+                c_dim,  c_rst, pr.title,
+                c_dim,  c_rst, c_cyan, pr.source, c_rst, c_cyan, pr.target, c_rst,
+                c_dim,  c_rst, c_dim, head_short, c_rst,
+                c_dim,  c_rst, cand_short, c_conf, cand_state, c_rst,
+            },
         );
     } else if (std.mem.eql(u8, sub, "create")) {
         var id_opt: ?[]const u8 = null;
@@ -404,11 +460,30 @@ fn handleProposal(
             const peer_name = opts.peer orelse local.defaultPeerName(&db_r);
             db_r.deinit();
             if (peer_name) |pn| {
+                const local_src = source;
+                if (std.mem.eql(u8, source, target)) {
+                    source = try std.fmt.allocPrint(a, "proposals/{s}", .{id});
+                }
                 var push_args: std.ArrayList([]const u8) = .empty;
                 try push_args.appendSlice(a, &.{ "publish", pn, source });
+                if (!std.mem.eql(u8, source, local_src)) {
+                    try push_args.appendSlice(a, &.{ "--from-branch", local_src });
+                }
                 if (opts.local_network) try push_args.append(a, "--local");
                 var sink = std.Io.Writer.Allocating.init(a);
-                _ = try local.syncNamed(a, io, workspace, push_args.items, &sink.writer);
+                _ = local.syncNamed(a, io, workspace, push_args.items, &sink.writer) catch |push_err| blk_retry: {
+                    if ((push_err == error.PermissionDenied or push_err == error.ProtectedBranch) and
+                        std.mem.eql(u8, source, local_src) and
+                        !std.mem.startsWith(u8, source, "proposals/"))
+                    {
+                        source = try std.fmt.allocPrint(a, "proposals/{s}", .{id});
+                        var retry_args: std.ArrayList([]const u8) = .empty;
+                        try retry_args.appendSlice(a, &.{ "publish", pn, source, "--from-branch", local_src });
+                        if (opts.local_network) try retry_args.append(a, "--local");
+                        break :blk_retry try local.syncNamed(a, io, workspace, retry_args.items, &sink.writer);
+                    }
+                    return push_err;
+                };
             }
         }
 
@@ -622,9 +697,20 @@ fn handleTask(a: A, io: std.Io, caller: cli.Caller, opts: CommonOpts, rest: []co
         const tk = try caller.result(.{ .action = .task_show, .id = id }, null, t.Task);
         if (opts.json) return printJson(a, out, tk);
         const st_c = if (!opts.color) "" else if (std.mem.eql(u8, tk.state, "open")) "\x1b[33m" else if (std.mem.eql(u8, tk.state, "done") or std.mem.eql(u8, tk.state, "closed")) "\x1b[32m" else "\x1b[36m";
-        const c_rst = if (opts.color and st_c.len != 0) "\x1b[0m" else "";
+        const c_rst = if (opts.color) "\x1b[0m" else "";
         const c_bold = if (opts.color) "\x1b[1m" else "";
-        try out.print("{s}Task {s}{s} ({s}{s}{s}, v{d})\n  Title    : {s}\n  Branch   : {s}\n  Assignee : {s}\n", .{ c_bold, tk.id, if (opts.color) "\x1b[0m" else "", st_c, tk.state, c_rst, tk.version, tk.title, tk.branch, tk.assignee });
+        const c_dim = if (opts.color) "\x1b[2m" else "";
+        const c_cyan = if (opts.color) "\x1b[36m" else "";
+        const assignee_short = if (tk.assignee.len > 12) tk.assignee[0..12] else if (tk.assignee.len != 0) tk.assignee else "(unassigned)";
+        try out.print(
+            "{s}Task {s}{s} ({s}{s}{s}, v{d})\n  {s}Title    :{s} {s}\n  {s}Branch   :{s} {s}{s}{s}\n  {s}Assignee :{s} {s}{s}{s}\n",
+            .{
+                c_bold, tk.id, c_rst, st_c, tk.state, if (st_c.len != 0) c_rst else "", tk.version,
+                c_dim,  c_rst, tk.title,
+                c_dim,  c_rst, c_cyan, tk.branch, c_rst,
+                c_dim,  c_rst, c_dim, assignee_short, c_rst,
+            },
+        );
     } else if (std.mem.eql(u8, sub, "create")) {
         const id = try requireId(if (tail.len > 0) tail[0] else null);
         const title = if (tail.len > 1) tail[1] else return error.InvalidPeerArguments;
@@ -679,12 +765,21 @@ fn handleJoin(a: A, io: std.Io, ep: ResolvedEndpoint, caller: cli.Caller, opts: 
         const page = try caller.result(.{ .action = .join_list, .limit = 50 }, null, Page);
         if (opts.json) return printJson(a, out, page);
         if (page.items.len == 0) {
-            try out.writeAll("No join requests.\n");
+            try out.print("{s}No join requests.{s}\n", .{ if (opts.color) "\x1b[2m" else "", if (opts.color) "\x1b[0m" else "" });
             return;
         }
-        try out.writeAll("ID                APPROVED  BRANCH              USER\n");
+        const c_bold = if (opts.color) "\x1b[1m" else "";
+        const c_cyan = if (opts.color) "\x1b[36m" else "";
+        const c_dim = if (opts.color) "\x1b[2m" else "";
+        const c_rst = if (opts.color) "\x1b[0m" else "";
+        try out.print("{s}ID                STATUS    BRANCH              USER{s}\n", .{ c_bold, c_rst });
         for (page.items) |j| {
-            try out.print("{s: <16}  {any: <8}  {s: <18}  {s}\n", .{ j.id, j.approved, j.branch, j.user });
+            const st_txt = if (j.approved) "approved" else "pending";
+            const st_c = if (!opts.color) "" else if (j.approved) "\x1b[32m" else "\x1b[33m";
+            const user_short = if (j.user.len > 12) j.user[0..12] else j.user;
+            try out.print("{s: <16}  {s}{s}{s}", .{ j.id, st_c, st_txt, if (st_c.len != 0) c_rst else "" });
+            try out.splatByteAll(' ', 8 - @min(8, st_txt.len));
+            try out.print("  {s}{s: <18}{s}  {s}{s}{s}\n", .{ c_cyan, j.branch, c_rst, c_dim, user_short, c_rst });
         }
     } else if (std.mem.eql(u8, sub, "request")) {
         const branch = if (tail.len > 0) tail[0] else return error.InvalidPeerArguments;

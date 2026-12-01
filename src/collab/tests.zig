@@ -704,7 +704,9 @@ test "p2p. offline sync-publish, sync-fetch, seed, pending, transfer-gc, join_re
 
     // 3. Offline `pending`, `seed`, `sync-fetch`, `sync-publish`, and `transfer-gc` against `"local"`!
     const pend_empty = try cli.executeCommandAlloc(a, io, ws, &.{ "peer", "pending" });
-    try std.testing.expect(std.mem.indexOf(u8, pend_empty, "[]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, pend_empty, "No pending transfers.") != null);
+    const pend_json = try cli.executeCommandAlloc(a, io, ws, &.{ "peer", "pending", "--json" });
+    try std.testing.expectEqualStrings("[]\n", pend_json);
 
     const seed_dir = try std.fmt.allocPrint(a, "{s}/seed_replica", .{keys_dir});
     _ = try cli.executeCommandAlloc(a, io, ws, &.{ "peer", "seed", "local", owner_dev_path, seed_dir });

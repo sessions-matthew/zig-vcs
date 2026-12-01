@@ -61,8 +61,29 @@ pub const Policy = struct {
     owner: p.Hash,
     fresh_until: i64,
     grants: []const Grant,
+    owner_keys: []const p.Hash = &.{},
     revoked_users: []const p.Hash = &.{},
     revoked_devices: []const p.Hash = &.{},
+    public_read: bool = false,
+    pub fn isOwner(self: Policy, u: p.Hash) bool {
+        for (self.revoked_users) |ru| if (p.eql(ru, u)) return false;
+        if (p.eql(u, self.owner)) return true;
+        for (self.owner_keys) |ok| if (p.eql(ok, u)) return true;
+        return false;
+    }
+    pub fn verifyGrant(self: Policy, a: std.mem.Allocator, g: Grant) !void {
+        if (g.verify(a, self.owner)) |_| return else |_| {}
+        for (self.owner_keys) |ok| {
+            var revoked = false;
+            for (self.revoked_users) |ru| if (p.eql(ru, ok)) {
+                revoked = true;
+                break;
+            };
+            if (revoked) continue;
+            if (g.verify(a, ok)) |_| return else |_| {}
+        }
+        return error.SignatureVerificationFailed;
+    }
     pub fn live(self: Policy, cert: identity.Certificate, now: i64) bool {
         if (now > self.fresh_until or now > cert.expires) return false;
         for (self.revoked_users) |u| if (p.eql(u, cert.user)) return false;
@@ -71,26 +92,30 @@ pub const Policy = struct {
     }
     pub fn admin(self: Policy, cert: identity.Certificate, now: i64) bool {
         if (!self.live(cert, now)) return false;
-        if (p.eql(cert.user, self.owner)) return true;
+        if (self.isOwner(cert.user)) return true;
         for (self.grants) |g| if (p.eql(g.project, self.project) and p.eql(g.user, cert.user) and g.role == .admin and std.mem.eql(u8, g.branch, "project") and now <= g.expires) return true;
         return false;
     }
     pub fn member(self: Policy, cert: identity.Certificate, now: i64) bool {
         if (!self.live(cert, now)) return false;
+        if (self.public_read) return true;
         if (self.admin(cert, now)) return true;
         for (self.grants) |g| if (p.eql(g.project, self.project) and p.eql(g.user, cert.user) and now <= g.expires) return true;
         return false;
     }
     pub fn allowed(self: Policy, cert: identity.Certificate, request: p.Request, now: i64) bool {
         if (!p.eql(self.project, request.project) or !self.live(cert, now)) return false;
+        if (self.public_read and request.operation == .fetch) return true;
         if (self.admin(cert, now) and request.operation == .fetch) return true;
         for (self.grants) |g| {
             if (request.operation == .fetch and g.role == .seed and std.mem.eql(u8, g.branch, "project") and p.eql(g.user, cert.user) and p.eql(g.project, self.project) and now <= g.expires) return true;
-            if (!p.eql(g.project, self.project) or !p.eql(g.user, cert.user) or now > g.expires or !std.mem.eql(u8, g.branch, request.branch)) continue;
-            if (request.operation == .fetch or g.role == .maintainer or
-                (g.role == .contributor and std.mem.startsWith(u8, request.branch, "proposals/")))
-            {
-                return true;
+            if (!p.eql(g.project, self.project) or !p.eql(g.user, cert.user) or now > g.expires) continue;
+            const branch_matches = std.mem.eql(u8, g.branch, "project") or std.mem.eql(u8, g.branch, request.branch);
+            if (!branch_matches) continue;
+            if (request.operation == .fetch and g.role != .seed) return true;
+            if (request.operation == .publish) {
+                if (g.role == .maintainer) return true;
+                if (g.role == .contributor and std.mem.startsWith(u8, request.branch, "proposals/")) return true;
             }
         }
         return false;

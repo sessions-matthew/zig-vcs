@@ -40,8 +40,19 @@ pub fn projectId(db: *const db_mod.RepoDb) !p.Hash {
 pub fn ownerId(db: *const db_mod.RepoDb) !p.Hash {
     return parseHash(db.getConfig("p2p.owner") orelse return error.ProjectNotInitialized);
 }
+pub fn isOwnerKey(db: *const db_mod.RepoDb, user: p.Hash) !bool {
+    const u_hex = try hex(db.allocator, &user);
+    defer db.allocator.free(u_hex);
+    const rev_key = try std.fmt.allocPrint(db.allocator, "p2p.revoke.user.{s}", .{u_hex});
+    defer db.allocator.free(rev_key);
+    if (db.getConfig(rev_key) != null) return false;
+    if (p.eql(try ownerId(db), user)) return true;
+    const ok_key = try std.fmt.allocPrint(db.allocator, "p2p.owner_key.{s}", .{u_hex});
+    defer db.allocator.free(ok_key);
+    return db.getConfig(ok_key) != null;
+}
 pub fn grant(db: *db_mod.RepoDb, owner: identity.KeyPair, user: p.Hash, role: policy_mod.Role, branch: []const u8, expires: i64) !void {
-    if (!p.eql(try ownerId(db), owner.public_key.toBytes())) return error.NotProjectOwner;
+    if (!(try isOwnerKey(db, owner.public_key.toBytes()))) return error.NotProjectOwner;
     var g: policy_mod.Grant = .{ .project = try projectId(db), .user = user, .role = role, .branch = branch, .expires = expires };
     try g.sign(db.allocator, owner);
     const bytes = try g.encode(db.allocator);
@@ -55,45 +66,165 @@ pub fn grant(db: *db_mod.RepoDb, owner: identity.KeyPair, user: p.Hash, role: po
 /// Local owner administration; signed policy grants remain authoritative. Revocations
 /// are monotone local records, deliberately absent from oplog snapshots.
 pub fn revoke(db: *db_mod.RepoDb, owner: identity.KeyPair, subject: p.Hash, device: bool) !void {
-    if (!p.eql(try ownerId(db), owner.public_key.toBytes())) return error.NotProjectOwner;
+    if (!(try isOwnerKey(db, owner.public_key.toBytes()))) return error.NotProjectOwner;
+    if (!device and p.eql(try ownerId(db), subject)) return error.CannotRevokeOwner;
     const subject_hex = try hex(db.allocator, &subject);
     defer db.allocator.free(subject_hex);
     const key = try std.fmt.allocPrint(db.allocator, "p2p.revoke.{s}.{s}", .{ if (device) "device" else "user", subject_hex });
     defer db.allocator.free(key);
     try db.setConfig(key, "1");
+    if (!device) {
+        const ok_key = try std.fmt.allocPrint(db.allocator, "p2p.owner_key.{s}", .{subject_hex});
+        defer db.allocator.free(ok_key);
+        _ = db.unsetConfig(ok_key);
+    }
 }
+
+pub const StoredAccess = struct {
+    role: []const u8,
+    branch: []const u8 = "project",
+    label: []const u8 = "",
+    expires: i64 = 0,
+};
 
 pub const Adapter = struct {
     db: *db_mod.RepoDb,
     io: std.Io,
     path: ?[]const u8 = null,
     runtime: []const u8 = "{}",
+    force_public: bool = false,
+    server_role: ?policy_mod.Role = null,
+    server_role_user: p.Hash = @splat(0),
+    server_role_expires: i64 = std.math.maxInt(i64),
     pub fn repository(self: *Adapter) Repository {
         return .{ .context = self, .vtable = &.{ .policy = loadPolicy, .fetch = fetch, .publish = publish, .rpc = rpc } };
+    }
+    fn parseRoleName(name: []const u8) ?policy_mod.Role {
+        if (std.mem.eql(u8, name, "reader")) return .reader;
+        if (std.mem.eql(u8, name, "contributor")) return .contributor;
+        if (std.mem.eql(u8, name, "maintainer")) return .maintainer;
+        return null;
     }
     fn loadPolicy(ctx: *anyopaque, a: A) !policy_mod.Policy {
         const self: *Adapter = @ptrCast(@alignCast(ctx));
         var grants: std.ArrayList(policy_mod.Grant) = .empty;
+        var raw_owner_keys: std.ArrayList(p.Hash) = .empty;
+        var owner_keys: std.ArrayList(p.Hash) = .empty;
         var revoked_users: std.ArrayList(p.Hash) = .empty;
         var revoked_devices: std.ArrayList(p.Hash) = .empty;
         // `a` is a request-scoped arena: all decoded grant storage has that lifetime.
         const project = try projectId(self.db);
         const owner = try ownerId(self.db);
+        const public_read = self.force_public or std.mem.eql(u8, self.db.getConfig("p2p.visibility") orelse "private", "public");
+        for (self.db.configs.items) |cfg| {
+            if (std.mem.startsWith(u8, cfg.name, "p2p.revoke.user.")) {
+                try revoked_users.append(a, try parseHash(cfg.name[16..]));
+            } else if (std.mem.startsWith(u8, cfg.name, "p2p.revoke.device.")) {
+                try revoked_devices.append(a, try parseHash(cfg.name[18..]));
+            } else if (std.mem.startsWith(u8, cfg.name, "p2p.owner_key.")) {
+                try raw_owner_keys.append(a, try parseHash(cfg.name["p2p.owner_key.".len..]));
+            }
+        }
+        for (raw_owner_keys.items) |ok| {
+            var is_rev = false;
+            for (revoked_users.items) |ru| if (p.eql(ru, ok)) {
+                is_rev = true;
+                break;
+            };
+            if (!is_rev) try owner_keys.append(a, ok);
+        }
+        const fresh_until = if (self.db.getConfig("p2p.restored_pending") != null) @as(i64, 0) else if (self.db.getConfig("p2p.fresh_until")) |v| try std.fmt.parseInt(i64, v, 10) else std.math.maxInt(i64);
+        const prelim: policy_mod.Policy = .{
+            .project = project,
+            .owner = owner,
+            .fresh_until = fresh_until,
+            .grants = &.{},
+            .owner_keys = owner_keys.items,
+            .revoked_users = revoked_users.items,
+            .revoked_devices = revoked_devices.items,
+            .public_read = public_read,
+        };
         for (self.db.configs.items) |cfg| {
             if (std.mem.startsWith(u8, cfg.name, "p2p.grant.")) {
                 const bytes = try unhex(a, cfg.path);
                 const g = try policy_mod.Grant.decode(bytes);
-                try g.verify(a, owner);
                 if (!p.eql(g.project, project)) return error.InvalidGrant;
-                try grants.append(a, g);
-            } else if (std.mem.startsWith(u8, cfg.name, "p2p.revoke.user.")) {
-                try revoked_users.append(a, try parseHash(cfg.name[16..]));
-            } else if (std.mem.startsWith(u8, cfg.name, "p2p.revoke.device.")) {
-                try revoked_devices.append(a, try parseHash(cfg.name[18..]));
+                if (prelim.verifyGrant(a, g)) |_| {
+                    try grants.append(a, g);
+                } else |_| {
+                    var was_revoked_signer = false;
+                    for (revoked_users.items) |ru| {
+                        if (g.verify(a, ru)) |_| {
+                            was_revoked_signer = true;
+                            break;
+                        } else |_| {}
+                    }
+                    if (!was_revoked_signer) return error.SignatureVerificationFailed;
+                }
+            } else if (std.mem.startsWith(u8, cfg.name, "p2p.server_grant.")) {
+                const rest = cfg.name["p2p.server_grant.".len..];
+                if (rest.len > 65 and rest[64] == '.') {
+                    const u = try parseHash(rest[0..64]);
+                    const br = rest[65..];
+                    if (prelim.isOwner(u) and p.validBranch(br)) {
+                        try grants.append(a, .{
+                            .project = project,
+                            .user = u,
+                            .role = .maintainer,
+                            .branch = br,
+                            .expires = std.math.maxInt(i64),
+                        });
+                    }
+                }
+            } else if (std.mem.startsWith(u8, cfg.name, "p2p.access.")) {
+                const u = parseHash(cfg.name["p2p.access.".len..]) catch continue;
+                var is_rev = false;
+                for (revoked_users.items) |ru| if (p.eql(ru, u)) {
+                    is_rev = true;
+                    break;
+                };
+                if (is_rev) continue;
+                const parsed = std.json.parseFromSliceLeaky(StoredAccess, a, cfg.path, .{ .ignore_unknown_fields = true }) catch continue;
+                const role_enum = parseRoleName(parsed.role) orelse continue;
+                const br = if (parsed.branch.len != 0) parsed.branch else "project";
+                if (!p.validBranch(br)) continue;
+                const eff_exp: i64 = if (parsed.expires <= 0) std.math.maxInt(i64) else parsed.expires;
+                try grants.append(a, .{
+                    .project = project,
+                    .user = u,
+                    .role = role_enum,
+                    .branch = try a.dupe(u8, br),
+                    .expires = eff_exp,
+                });
             }
         }
-        const fresh_until = if (self.db.getConfig("p2p.restored_pending") != null) @as(i64, 0) else if (self.db.getConfig("p2p.fresh_until")) |v| try std.fmt.parseInt(i64, v, 10) else std.math.maxInt(i64);
-        return .{ .project = project, .owner = owner, .fresh_until = fresh_until, .grants = try grants.toOwnedSlice(a), .revoked_users = try revoked_users.toOwnedSlice(a), .revoked_devices = try revoked_devices.toOwnedSlice(a) };
+        if (self.server_role) |srole| {
+            var is_rev = false;
+            for (revoked_users.items) |ru| if (p.eql(ru, self.server_role_user)) {
+                is_rev = true;
+                break;
+            };
+            if (!is_rev) {
+                const eff_exp: i64 = if (self.server_role_expires <= 0) std.math.maxInt(i64) else self.server_role_expires;
+                try grants.append(a, .{
+                    .project = project,
+                    .user = self.server_role_user,
+                    .role = srole,
+                    .branch = "project",
+                    .expires = eff_exp,
+                });
+            }
+        }
+        return .{
+            .project = project,
+            .owner = owner,
+            .fresh_until = fresh_until,
+            .grants = try grants.toOwnedSlice(a),
+            .owner_keys = try owner_keys.toOwnedSlice(a),
+            .revoked_users = try revoked_users.toOwnedSlice(a),
+            .revoked_devices = try revoked_devices.toOwnedSlice(a),
+            .public_read = public_read,
+        };
     }
     fn fetch(ctx: *anyopaque, a: A, branch: []const u8) ![]u8 {
         const self: *Adapter = @ptrCast(@alignCast(ctx));

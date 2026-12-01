@@ -5187,6 +5187,17 @@ pub const RepoDb = struct {
         spec: []const u8,
         path_filter_opt: ?[]const u8,
     ) ![]u8 {
+        return self.showRevisionWithOptions(allocator, wt_id, spec, false, path_filter_opt);
+    }
+
+    pub fn showRevisionWithOptions(
+        self: *const RepoDb,
+        allocator: Allocator,
+        wt_id: WorktreeId,
+        spec: []const u8,
+        include_stat: bool,
+        path_filter_opt: ?[]const u8,
+    ) ![]u8 {
         if (std.mem.indexOfScalar(u8, spec, ':')) |colon_idx| {
             const rev_part = if (colon_idx == 0) "HEAD" else spec[0..colon_idx];
             const path_part = spec[colon_idx + 1 ..];
@@ -5209,20 +5220,24 @@ pub const RepoDb = struct {
         const c = self.commits.items[cid];
         const parent_cid = c.parent1 orelse 0;
         const parent_tid = self.commits.items[parent_cid].root_tree_id;
-        const diff_txt = if (cid == 0)
+        const body_txt = if (cid == 0)
             try allocator.dupe(u8, "")
+        else if (include_stat)
+            try self.formatDiffStat(allocator, parent_tid, c.root_tree_id)
         else
             try self.diffTreesUnifiedFiltered(allocator, parent_tid, c.root_tree_id, path_filter_opt);
-        defer allocator.free(diff_txt);
+        defer allocator.free(body_txt);
 
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(allocator);
         var date_buf: [25]u8 = undefined;
         const date_str = formatTimestampWithOffsetBuf(c.timestamp_sec, c.tz_offset_min, &date_buf);
+        try out.print(allocator, "commit c{d}", .{c.id});
+        try self.appendFormattedCommitDecorations(allocator, &out, c.id);
         try out.print(
             allocator,
-            "commit c{d}\nAuthor: {s}\nDate:   {s} ({d})\n\n    {s}\n\n{s}",
-            .{ c.id, c.author, date_str, c.timestamp_sec, c.message, diff_txt },
+            "\nAuthor: {s}\nDate:   {s}\n\n    {s}\n\n{s}",
+            .{ c.author, date_str, c.message, body_txt },
         );
         return out.toOwnedSlice(allocator);
     }

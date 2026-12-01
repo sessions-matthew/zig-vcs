@@ -6,7 +6,7 @@ fn command(name: []const u8, params: []const u8, summary: []const u8, notes: []c
     return .{ .name = name, .params = params, .summary = summary, .notes = notes, .example = example };
 }
 const entries = [_]Entry{
-    command("add", "<name|server> [<link>|<repo>|<server>/<repo>] [device-key-file] [branch] [--local] [--json]", "Save a named peer connection", "Pins a peer link or auto-configures a repository on a paired server (<server> or <server>/<repo>). Defaults to your workstation device key and the current branch.", "add air"),
+    command("add", "<name|server> [<link>|<repo>|<server>/<repo>] [device-key-file] [branch] [--local] [--json]", "Save a named peer connection", "Pins a peer link or auto-configures a repository on a paired server (<server> or <server>/<repo>). Defaults to your workstation device key and the current branch.", "add calm-harbor"),
     command("remove", "<name> [--json]", "Remove a local peer connection", "Keeps remote permissions and history. Cancel unfinished transfers before removing their connection.", "remove origin"),
     command("list", "[--json]", "List named peer connections", "Prints saved links and branches. JSON includes the pinned public identities and credential paths.", "list"),
     command("status", "[--json]", "Inspect the current peer context", "Read-only: reports repository, host state, identity expiry, local permissions and pending transfers. Outside a checkout, discovers an initialized server. Does not query remote permissions or create keys.", "status"),
@@ -27,7 +27,7 @@ const entries = [_]Entry{
     command("sync-publish", "<link> <branch> <expected-head|-> <device-key-file> <request-id-hex> [--local]", "Publish with resumable transfers", "Expected head is a 64-digit hex hash; '-' creates a missing branch. A request ID is 32 hex digits. Keep the same ID when retrying the same publication.", "sync-publish '<link>' main <expected-head> <device-key-file> <request-id-hex>"),
     command("fetch", "<name> [branch] [device-key-file] [--local] [--json]", "Fetch from a saved peer", "Resumes interrupted downloads and updates a tracking branch without changing the checkout. Uses the saved branch and pinned device by default.", "fetch origin"),
     command("publish", "<name> [branch] [device-key-file] [--local] [--json]", "Publish safely to a saved peer", "Requires the remote head to be an ancestor of your local branch. Fetch and integrate unseen history first. Interrupted transfers reuse their saved request ID.", "publish origin"),
-    command("pending", "[cancel <transfer-id> <device-key-file> [--local-only] [--local]]", "List or cancel interrupted transfers", "Lists pending transfers as JSON. Cancellation normally contacts the remote peer; --local-only discards only the local transfer journal.", "pending"),
+    command("pending", "[cancel <transfer-id> <device-key-file> [--local-only] [--local]] [--json]", "List or cancel interrupted transfers", "Lists pending transfers as a readable table (or JSON with --json). Cancellation normally contacts the remote peer; --local-only discards only the local transfer journal.", "pending"),
     command("review", "<proposal-id|commit-hash> <new-directory>", "Open an isolated review worktree", "Creates a review worktree in a new directory without overwriting the active checkout.", "review <proposal-id> ./review"),
     command("call", "<link|local> <device-key-file> <request-id-hex|-> '<JSON>' [--local]", "Run a collaboration action", "Returns JSON. Use '-' for query request IDs; mutations require an explicit 32-digit hex ID retained for retries. Actions include status, events, members, grant, revoke, policy_set, invite_create, invite_redeem, join_request, join_approve, proposal_*, queue_* and task_*. The address 'local' works without networking.", "call local <device-key-file> - '{\"action\":\"status\"}'"),
     command("poll", "<link|local> <device-key-file> <cursor-name> [--local]", "Read signed events from a saved cursor", "Prints events as JSON, then saves the cursor after successful output. Consumers should deduplicate event sequence IDs.", "poll local <device-key-file> agent"),
@@ -44,7 +44,13 @@ const entries = [_]Entry{
     command("server up", "[state-directory] [--local] [--once] [--no-token] [--json]", "Bootstrap unclaimed server and start serving", "Initializes an unclaimed server if needed (keeping user.key off-host), prints a 1-step token link plus a secret-free request/approve pairing link, and serves over Iroh.", "server up ./server"),
     command("server init", "[--unclaimed] [state-directory] [repository-root] [owner-hex] [--json]", "Initialize a multi-repository server", "Defaults to the current directory, repositories underneath it, and your persistent user identity as owner (or unclaimed mode with --unclaimed).", "server init ./server"),
     command("server pair", "<server-link> [--name <alias>] [--label <L>] [--wait] [--local] [--json]", "Pair your workstation as server owner", "Claims an unclaimed server or submits a SAS-verified pairing request. Defaults to a deterministic two-word name (or --name <alias>).", "server pair '<server-link>'"),
+    command("server connect", "<server-link> [--name <alias>] [--local] [--json]", "Connect to a server as an unprivileged collaborator or guest", "Saves a server profile without owner control, optionally redeeming a scoped invite token to access private repos or open pull requests.", "server connect '<server-link>'"),
+    command("server link", "[state-directory] [--server alias] [--json]", "Print the public server connection link", "Prints the secret-free zigvcs-server:// link collaborators can pass to 'zig_vcs server connect'.", "server link"),
+    command("server access", "[list|grant <pubkey> <role>|invite <role>|revoke <sel>] [--repo R] [--server alias] [--local] [--json]", "Manage collaborator access per repository or server-wide", "Grants, invites, lists, or revokes reader/contributor/maintainer roles for a single repository (--repo) or across all repositories on the server.", "server access invite contributor --repo app"),
     command("server pairs", "[state-directory] [--json]", "List pending and completed pairing requests", "Shows pairing request IDs, status, SAS verification codes, labels, and user keys.", "server pairs ./server"),
+    command("server invite", "[state-directory] [--label L] [--server alias] [--local] [--json]", "Mint a 15m enrollment link for another machine", "Creates a one-time enrollment token on the local or paired remote server so another workstation can run 'zig_vcs auth login'.", "server invite --label macbook-air"),
+    command("server upgrade", "[binary] [--server alias] [--force] [--no-restart] [--local] [--progress] [--json]", "Upload a newer zig_vcs binary to the server", "Streams a BLAKE3-verified executable over Iroh, smoke-tests 'zig_vcs version' on the host, atomically swaps the binary, and restarts the server in-place.", "server upgrade"),
+    command("server keys", "[list|add <pubkey> [label]|revoke <sel>] [--server alias] [--local] [--json]", "List, add, or revoke authorized server owner keys", "Manages the multi-key owner list on a local or paired remote server and propagates revocations across hosted repositories.", "server keys list"),
     command("server approve", "[state-directory] [request-id] [--json]", "Approve a pairing request and latch server owner", "Verifies and latches server ownership to the approved user key (auto-selects sole pending request when request-id is omitted).", "server approve ./server"),
     command("server reject", "[state-directory] <request-id> [--json]", "Reject a pending pairing request", "Marks a pending pairing request rejected without granting server ownership.", "server reject ./server pair-1234"),
     command("server paired", "[--json]", "List paired remote servers saved on workstation", "Shows saved server aliases, owner user key, endpoint ID, and address hints.", "server paired"),
@@ -53,7 +59,9 @@ const entries = [_]Entry{
     command("server serve", "[state-directory] [endpoint-key-file] [--local] [--once] [--json]", "Serve registered repositories", "Uses an explicit initialized directory or discovers it from the current directory and its parents. Never falls back to a global server. Reuses the saved endpoint key. Ctrl-C or SIGTERM drains active requests.", "server serve ./server"),
     command("server events", "[state-directory] [after-sequence] [--json]", "Read server administration events", "Prints up to 100 registry events after the optional sequence. Uses the explicit or discovered server directory.", "server events 0"),
     command("server recover", "[state-directory] [--json]", "Clear abandoned request admissions", "Uses the explicit or discovered server directory. Requires an offline server; history and grants are preserved.", "server recover"),
-    command("server repo create", "[state-directory] <name> [owner-public-key-hex] [--json]", "Create and register a repository", "Requires an initialized server, explicit or discovered. Uses its saved repository root and owner.", "server repo create ./server project"),
+    command("server repo create", "[state-directory] <name> [--public|--private] [owner-public-key-hex] [--json]", "Create and register a repository", "Requires an initialized server, explicit or discovered. Uses its saved repository root and owner.", "server repo create project --public"),
+    command("server repo visibility", "[state-directory] <name> [public|private] [--server alias] [--json]", "Inspect or change repository visibility", "Sets a repository to 'public' (anyone can clone/fetch; authorized peers can open PRs) or 'private' (hidden from unauthorized callers).", "server repo visibility app public"),
+    command("server repo mirror", "[state-directory] [list <repo> | add <repo> <url|server[/repo]> [--weight 1..100] | remove <repo> <sel>] [--server alias] [--local] [--json]", "Manage read-balancing mirror URLs for a repository", "Registers secondary zigvcs:// endpoints (or paired servers) that serve load-balanced clone, fetch, and pull traffic for the same cryptographic project ID.", "server repo mirror add app edge-eu"),
     command("server repo register", "[state-directory] <name> <repository-directory> [--json]", "Register an existing repository", "Uses the explicit or discovered server directory. Registers an existing collaboration project at a directory containing .vcs/db.vcs.", "server repo register project ./existing-project"),
     command("server repo list", "[state-directory] [--json]", "List registered repositories", "Uses the explicit or discovered server directory. Prints a readable table by default or one JSON array for automation.", "server repo list"),
     command("server repo inspect", "[state-directory] <name|project-hex> [--json]", "Inspect repository health and admission", "Accepts a repository name or project ID. Checks integrity and reports the owner, enabled state, active requests and admission limit as JSON.", "server repo inspect project"),
@@ -104,53 +112,66 @@ fn wrapText(out: *Writer, text: []const u8, initial_column: usize, indent: usize
     }
     try out.writeByte('\n');
 }
-fn row(out: *Writer, name: []const u8, description: []const u8) !void {
-    try out.print("    {s}", .{name});
+fn row(out: *Writer, name: []const u8, description: []const u8, use_color: bool) !void {
+    const c_name = if (use_color) "\x1b[1;36m" else "";
+    const c_rst = if (use_color) "\x1b[0m" else "";
+    try out.print("    {s}{s}{s}", .{ c_name, name, c_rst });
     try out.splatByteAll(' ', 27 - @min(name.len, 26));
     try wrap(out, description, 31, 31);
 }
-fn group(out: *Writer, title: []const u8, names: []const []const u8) !void {
-    try out.print("  {s}:\n", .{title});
+fn group(out: *Writer, title: []const u8, names: []const []const u8, use_color: bool) !void {
+    const c_cat = if (use_color) "\x1b[36m" else "";
+    const c_rst = if (use_color) "\x1b[0m" else "";
+    try out.print("  {s}{s}:{s}\n", .{ c_cat, title, c_rst });
     for (names) |name| for (entries) |entry| {
-        if (eq(entry.name, name)) try row(out, name, entry.summary);
+        if (eq(entry.name, name)) try row(out, name, entry.summary, use_color);
     };
     try out.writeByte('\n');
 }
 pub fn print(out: *Writer, words: []const []const u8) !void {
-    if (words.len > 0 and flag(words[words.len - 1])) return print(out, words[0 .. words.len - 1]);
+    return printWithColor(out, words, false);
+}
+pub fn printWithColor(out: *Writer, words: []const []const u8, use_color: bool) !void {
+    if (words.len > 0 and flag(words[words.len - 1])) return printWithColor(out, words[0 .. words.len - 1], use_color);
+    const c_bold = if (use_color) "\x1b[1m" else "";
+    const c_cyan = if (use_color) "\x1b[1;36m" else "";
+    const c_dim = if (use_color) "\x1b[2m" else "";
+    const c_rst = if (use_color) "\x1b[0m" else "";
     if (namespace(words)) {
         if (words.len == 0) {
-            try out.writeAll("Usage: zig_vcs peer <command> [args...]\n\nPeer Collaboration Commands:\n");
-            try group(out, "Identity & Access", &.{ "identity", "device", "init", "grant", "revoke", "grant-token", "link" });
-            try group(out, "Connections & Context", &.{ "add", "remove", "list", "status", "config" });
-            try group(out, "Sync & Hosting", &.{ "serve", "fetch", "publish", "seed", "sync-fetch", "sync-publish", "pending" });
-            try group(out, "Review & Automation", &.{ "review", "call", "poll" });
-            try group(out, "Backup & Recovery", &.{ "backup", "restore", "recover", "activate-handover", "fork", "identity-backup", "identity-restore", "device-renew", "owner-rotate", "transfer-gc" });
-            try out.writeAll("  Server Administration:\n");
-            try row(out, "server <command>", "Host and manage multiple repositories");
-            try out.writeAll("\nQuick Start:\n  zig_vcs peer serve\n  zig_vcs peer server init ./server\n  zig_vcs peer server repo create ./server project\n  zig_vcs peer server serve ./server\n\nFurther Help:\n  zig_vcs peer <command> --help\n  zig_vcs peer server --help\n  zig_vcs help peer <command>\n");
+            try out.print("{s}Usage:{s} zig_vcs peer <command> [args...]\n\n{s}Peer Collaboration Commands:{s}\n", .{ c_bold, c_rst, c_bold, c_rst });
+            try group(out, "Identity & Access", &.{ "identity", "device", "init", "grant", "revoke", "grant-token", "link" }, use_color);
+            try group(out, "Connections & Context", &.{ "add", "remove", "list", "status", "config" }, use_color);
+            try group(out, "Sync & Hosting", &.{ "serve", "fetch", "publish", "seed", "sync-fetch", "sync-publish", "pending" }, use_color);
+            try group(out, "Review & Automation", &.{ "review", "call", "poll" }, use_color);
+            try group(out, "Backup & Recovery", &.{ "backup", "restore", "recover", "activate-handover", "fork", "identity-backup", "identity-restore", "device-renew", "owner-rotate", "transfer-gc" }, use_color);
+            try out.print("  {s}Server Administration:{s}\n", .{ if (use_color) "\x1b[36m" else "", c_rst });
+            try row(out, "server <command>", "Host and manage multiple repositories", use_color);
+            try out.print("\n{s}Quick Start:{s}\n  zig_vcs peer serve\n  zig_vcs peer server init ./server\n  zig_vcs peer server repo create ./server project\n  zig_vcs peer server serve ./server\n\n{s}Further Help:{s}\n  zig_vcs peer <command> --help\n  zig_vcs peer server --help\n  zig_vcs help peer <command>\n", .{ c_bold, c_rst, c_bold, c_rst });
         } else if (words.len == 1) {
-            try out.writeAll("Usage: zig_vcs server <command> [args...]\n  (alias: zig_vcs peer server <command>)\n\nMulti-Repository Server Commands:\n");
-            try row(out, "up", "Bootstrap unclaimed server and start serving");
-            try row(out, "pair", "Pair workstation with server (token or request)");
-            try row(out, "pairs / approve / reject", "Review and approve workstation pairing requests");
-            try row(out, "paired / rename / unpair", "Manage saved paired server profiles locally");
-            try row(out, "repo <command>", "Create and manage repos (local or remote)");
-            try row(out, "init / serve", "Explicitly initialize or serve an instance");
-            try row(out, "status / config", "Inspect server status (local or paired remote)");
-            try row(out, "service", "Generate or install systemd/launchd service");
-            try row(out, "events / recover", "Read audit events or clear offline locks");
-            try out.writeAll("\nWorkstation user.key never leaves your machine. Pair once, then push or\nmanage repos remotely without SSH.\n\nExamples:\n  zig_vcs server up ./server\n  zig_vcs server pair '<zigvcs-server://...>'\n  zig_vcs server repo create myproj\n  zig_vcs server repo --help\n\nFurther Help:\n  zig_vcs server <command> --help\n");
+            try out.print("{s}Usage:{s} zig_vcs server <command> [args...]\n  {s}(alias: zig_vcs peer server <command>){s}\n\n{s}Multi-Repository Server Commands:{s}\n", .{ c_bold, c_rst, c_dim, c_rst, c_bold, c_rst });
+            try row(out, "up", "Bootstrap unclaimed server and start serving", use_color);
+            try row(out, "pair / invite", "Pair this machine or invite another workstation", use_color);
+            try row(out, "keys", "List, add, or revoke authorized owner keys", use_color);
+            try row(out, "pairs / approve / reject", "Review and approve workstation pairing requests", use_color);
+            try row(out, "paired / rename / unpair", "Manage saved paired server profiles locally", use_color);
+            try row(out, "repo <command>", "Create and manage repos (local or remote)", use_color);
+            try row(out, "upgrade", "Upload a newer binary and restart server", use_color);
+            try row(out, "init / serve", "Explicitly initialize or serve an instance", use_color);
+            try row(out, "status / config", "Inspect server status (local or paired remote)", use_color);
+            try row(out, "service", "Generate or install systemd/launchd service", use_color);
+            try row(out, "events / recover", "Read audit events or clear offline locks", use_color);
+            try out.print("\nWorkstation user.key never leaves your machine. Pair once, then push or\nmanage repos remotely without SSH.\n\n{s}Examples:{s}\n  zig_vcs server up ./server\n  zig_vcs server pair '<zigvcs-server://...>'\n  zig_vcs server repo create myproj\n  zig_vcs server repo --help\n\n{s}Further Help:{s}\n  zig_vcs server <command> --help\n", .{ c_bold, c_rst, c_bold, c_rst });
         } else {
-            try out.writeAll("Usage: zig_vcs peer server repo <command> [args...]\n\nRepository Management Commands:\n");
-            for (entries) |entry| if (std.mem.startsWith(u8, entry.name, "server repo ")) try row(out, entry.name[12..], entry.summary);
-            try out.writeAll("\nUses an explicit or discovered initialized server directory.\nRepositories can be selected by name or project ID. No global fallback.\n\nExamples:\n  zig_vcs peer server repo create project\n  zig_vcs peer server repo list\n\nFurther Help:\n  zig_vcs peer server repo <command> --help\n");
+            try out.print("{s}Usage:{s} zig_vcs peer server repo <command> [args...]\n\n{s}Repository Management Commands:{s}\n", .{ c_bold, c_rst, c_bold, c_rst });
+            for (entries) |entry| if (std.mem.startsWith(u8, entry.name, "server repo ")) try row(out, entry.name[12..], entry.summary, use_color);
+            try out.print("\nUses an explicit or discovered initialized server directory.\nRepositories can be selected by name or project ID. No global fallback.\n\n{s}Examples:{s}\n  zig_vcs peer server repo create project\n  zig_vcs peer server repo list\n\n{s}Further Help:{s}\n  zig_vcs peer server repo <command> --help\n", .{ c_bold, c_rst, c_bold, c_rst });
         }
         try out.writeByte('\n');
         return;
     }
     const entry = find(words) orelse return error.UnknownPeerCommand;
-    try out.print("Usage: zig_vcs peer {s}", .{entry.name});
+    try out.print("{s}Usage:{s} zig_vcs peer {s}{s}{s}", .{ c_bold, c_rst, c_cyan, entry.name, c_rst });
     if (entry.params.len != 0) {
         try out.writeByte(' ');
         try wrap(out, entry.params, 21 + entry.name.len, 2);
@@ -170,17 +191,20 @@ pub fn print(out: *Writer, words: []const []const u8) !void {
     var flag_heading = false;
     for (flags) |item| if (std.mem.indexOf(u8, entry.params, item.name) != null) {
         if (!flag_heading) {
-            try out.writeAll("\nFlags:\n");
+            try out.print("\n{s}Flags:{s}\n", .{ c_bold, c_rst });
             flag_heading = true;
         }
-        try row(out, item.label, item.description);
+        try row(out, item.label, item.description, use_color);
     };
-    try out.writeAll("\nExamples:\n  zig_vcs peer ");
+    try out.print("\n{s}Examples:{s}\n  zig_vcs peer ", .{ c_bold, c_rst });
     try wrapText(out, entry.example, 15, 4, true);
     try out.writeByte('\n');
 }
 /// Help is dispatched before any credential, database or networking work.
 pub fn handle(out: *Writer, args: []const []const u8, prefix: []const []const u8) !bool {
+    return handleWithColor(out, args, prefix, false);
+}
+pub fn handleWithColor(out: *Writer, args: []const []const u8, prefix: []const []const u8, use_color: bool) !bool {
     var words: [3][]const u8 = undefined;
     @memcpy(words[0..prefix.len], prefix);
     var count = prefix.len;
@@ -200,7 +224,7 @@ pub fn handle(out: *Writer, args: []const []const u8, prefix: []const []const u8
         if (!namespace(words[0..count])) break;
     }
     if (!requested and !(args.len + prefix.len == count and namespace(words[0..count]))) return false;
-    try print(out, words[0..count]);
+    try printWithColor(out, words[0..count], use_color);
     return true;
 }
 pub fn errorHint(out: *Writer, args: []const []const u8) !void {

@@ -9,6 +9,7 @@ pub const memory = @import("transport/memory.zig");
 pub const objects = @import("objects.zig");
 pub const repo_adapter = @import("repo_adapter.zig");
 pub const session = @import("session.zig");
+pub const lifecycle = @import("lifecycle.zig");
 pub const host = @import("host.zig");
 pub const client = @import("client.zig");
 pub const cli = @import("cli.zig");

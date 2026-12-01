@@ -16,6 +16,7 @@ const git_interop = @import("interop/git_interop.zig");
 const peer_cli = @import("p2p/cli.zig");
 const peer_local = @import("p2p/local.zig");
 const peer_defaults = @import("p2p/defaults.zig");
+const auth_cli = @import("p2p/auth_cli.zig");
 const collab_cli = @import("collab/cli.zig");
 const collab_link = @import("collab/link.zig");
 const collab_types = @import("collab/types.zig");
@@ -24,6 +25,7 @@ const server_cli = @import("server/cli.zig");
 const server_control = @import("server/control.zig");
 const server_registry = @import("server/registry.zig");
 const repo_lock = @import("storage/repo_lock.zig");
+const progress = @import("ui/progress.zig");
 
 const SliceArgIter = struct {
     args: []const []const u8,
@@ -72,7 +74,21 @@ pub fn executeCommandAllocWithHome(
 ) ![]u8 {
     var aw: Io.Writer.Allocating = .init(gpa);
     errdefer aw.deinit();
-    try executeCommandInDirImpl(gpa, io, workspace_dir, args, &aw.writer, false, home);
+    try executeCommandInDirImpl(gpa, io, workspace_dir, args, &aw.writer, false, home, false, null);
+    return aw.toOwnedSlice();
+}
+
+pub fn executeCommandAllocWithProgress(
+    gpa: Allocator,
+    io: Io,
+    workspace_dir: []const u8,
+    args: []const []const u8,
+    home_opt: ?[]const u8,
+    progress_out: *Io.Writer,
+) ![]u8 {
+    var aw: Io.Writer.Allocating = .init(gpa);
+    errdefer aw.deinit();
+    try executeCommandInDirImpl(gpa, io, workspace_dir, args, &aw.writer, false, home_opt, false, progress_out);
     return aw.toOwnedSlice();
 }
 
@@ -95,7 +111,19 @@ pub fn executeCommandInDirWithTty(
     stdout: *Io.Writer,
     is_tty: bool,
 ) !void {
-    return executeCommandInDirImpl(gpa, io, workspace_dir, args, stdout, is_tty, null);
+    return executeCommandInDirImpl(gpa, io, workspace_dir, args, stdout, is_tty, null, false, null);
+}
+
+pub fn executeCommandInDirInteractive(
+    gpa: Allocator,
+    io: Io,
+    workspace_dir: []const u8,
+    args: []const []const u8,
+    stdout: *Io.Writer,
+    is_tty: bool,
+    stderr_is_tty: bool,
+) !void {
+    return executeCommandInDirImpl(gpa, io, workspace_dir, args, stdout, is_tty, null, stderr_is_tty, null);
 }
 
 fn isValueTakingFlag(arg: []const u8) bool {
@@ -125,10 +153,14 @@ fn executeCommandInDirImpl(
     stdout: *Io.Writer,
     is_tty: bool,
     home_opt: ?[]const u8,
+    stderr_is_tty: bool,
+    progress_writer_opt: ?*Io.Writer,
 ) !void {
     var filtered_args: std.ArrayList([]const u8) = .empty;
     defer filtered_args.deinit(gpa);
     var global_color_opt: ?bool = null;
+    var global_progress_choice: progress.Choice = .auto;
+    var has_json_flag = false;
     {
         var after_dd = false;
         var skip_next_val = false;
@@ -151,11 +183,37 @@ fn executeCommandInDirImpl(
                 };
                 continue;
             }
+            if (progress.parseChoiceFlag(arg)) |pchoice| {
+                global_progress_choice = pchoice;
+                continue;
+            }
+            if (std.mem.eql(u8, arg, "--json")) {
+                has_json_flag = true;
+            }
             try filtered_args.append(gpa, arg);
             skip_next_val = isValueTakingFlag(arg);
         }
     }
     const args = filtered_args.items;
+
+    const progress_enabled: bool = switch (global_progress_choice) {
+        .never => false,
+        .always => true,
+        .auto => !has_json_flag and stderr_is_tty and !progress.isDumbTerm(),
+    };
+    var stderr_prog_buf: [2048]u8 = undefined;
+    var stderr_prog_fw: Io.File.Writer = .init(.stderr(), io, &stderr_prog_buf);
+    const prog_color = resolveUseColorRaw(global_color_opt, null, if (progress_writer_opt != null) false else stderr_is_tty);
+    var prog: progress.Progress = .{
+        .writer = if (!progress_enabled) null else (progress_writer_opt orelse &stderr_prog_fw.interface),
+        .io = io,
+        .use_color = prog_color,
+        .forced = (global_progress_choice == .always),
+        .throttle_ns = if (progress_writer_opt != null) 0 else 35_000_000,
+        .phase_start_ns = progress.nowNs(io),
+    };
+    const prog_scope = progress.pushScope(&prog);
+    defer prog_scope.end();
 
     var args_iter = SliceArgIter{ .args = args };
     const subcmd_opt = args_iter.next();
@@ -167,10 +225,13 @@ fn executeCommandInDirImpl(
     const raw_subcmd = subcmd_opt.?;
     const subcmd = resolveCommandAlias(raw_subcmd);
     if (std.mem.eql(u8, subcmd, "peer")) {
+        const repo_color_ui = readWorkspaceColorUiAlloc(gpa, io, workspace_dir);
+        defer if (repo_color_ui) |v| gpa.free(v);
+        const peer_color = resolveUseColorRaw(global_color_opt, repo_color_ui, is_tty);
         if (home_opt) |h| {
-            try peer_cli.executeWithHome(gpa, io, workspace_dir, args[1..], stdout, h);
+            try peer_cli.executeWithHomeAndColor(gpa, io, workspace_dir, args[1..], stdout, h, peer_color);
         } else {
-            try peer_cli.execute(gpa, io, workspace_dir, args[1..], stdout);
+            try peer_cli.executeWithColor(gpa, io, workspace_dir, args[1..], stdout, peer_color);
         }
         try stdout.flush();
         return;
@@ -180,6 +241,14 @@ fn executeCommandInDirImpl(
         defer if (home_opt == null) gpa.free(home);
         const srv_color = resolveUseColorRaw(global_color_opt, null, is_tty);
         try server_cli.executeInDirectoryWithColor(gpa, io, workspace_dir, args[1..], stdout, home, srv_color);
+        try stdout.flush();
+        return;
+    }
+    if (std.mem.eql(u8, subcmd, "auth")) {
+        const home = if (home_opt) |h| h else try peer_defaults.rootPath(gpa);
+        defer if (home_opt == null) gpa.free(home);
+        const auth_color = resolveUseColorRaw(global_color_opt, null, is_tty);
+        try auth_cli.executeWithHomeAndColor(gpa, io, workspace_dir, args[1..], stdout, home, auth_color);
         try stdout.flush();
         return;
     }
@@ -194,11 +263,17 @@ fn executeCommandInDirImpl(
         return;
     }
 
-    if ((std.mem.eql(u8, subcmd, "help") or std.mem.eql(u8, subcmd, "--help") or std.mem.eql(u8, subcmd, "-h")) and args.len >= 2 and (std.mem.eql(u8, args[1], "peer") or std.mem.eql(u8, args[1], "server"))) {
+    if ((std.mem.eql(u8, subcmd, "help") or std.mem.eql(u8, subcmd, "--help") or std.mem.eql(u8, subcmd, "-h")) and args.len >= 2 and (std.mem.eql(u8, args[1], "peer") or std.mem.eql(u8, args[1], "server") or std.mem.eql(u8, args[1], "auth"))) {
+        const repo_color_ui = readWorkspaceColorUiAlloc(gpa, io, workspace_dir);
+        defer if (repo_color_ui) |v| gpa.free(v);
+        const help_color = resolveUseColorRaw(global_color_opt, repo_color_ui, is_tty);
         if (std.mem.eql(u8, args[1], "server")) {
-            try peer_cli.help.print(stdout, args[1..]);
+            try peer_cli.help.printWithColor(stdout, args[1..], help_color);
+        } else if (std.mem.eql(u8, args[1], "auth")) {
+            const topic: ?[]const u8 = if (args.len >= 3) args[2] else null;
+            try auth_cli.printHelpWithColor(stdout, topic, help_color);
         } else {
-            try peer_cli.help.print(stdout, args[2..]);
+            try peer_cli.help.printWithColor(stdout, args[2..], help_color);
         }
         try stdout.flush();
         return;
@@ -236,14 +311,17 @@ fn executeCommandInDirImpl(
     }
 
     if (std.mem.eql(u8, subcmd, "help") or std.mem.eql(u8, subcmd, "--help") or std.mem.eql(u8, subcmd, "-h")) {
+        const repo_color_ui = readWorkspaceColorUiAlloc(gpa, io, workspace_dir);
+        defer if (repo_color_ui) |v| gpa.free(v);
+        const help_color = resolveUseColorRaw(global_color_opt, repo_color_ui, is_tty);
         if (args_iter.next()) |raw_topic| {
             const topic = resolveCommandAlias(raw_topic);
             if (std.mem.eql(u8, topic, "advanced") or std.mem.eql(u8, topic, "plumbing")) {
-                try printAdvancedOverview(stdout, false);
+                try printAdvancedOverview(stdout, false, help_color);
             } else if (std.mem.eql(u8, topic, "--all") or std.mem.eql(u8, topic, "-a") or std.mem.eql(u8, topic, "all")) {
                 try printRootOverview(gpa, io, workspace_dir, null, global_color_opt, is_tty, stdout);
                 try stdout.writeByte('\n');
-                try printAdvancedOverview(stdout, true);
+                try printAdvancedOverview(stdout, true, help_color);
             } else {
                 try printCommandHelp(gpa, io, workspace_dir, topic, global_color_opt, is_tty, stdout);
             }
@@ -253,9 +331,12 @@ fn executeCommandInDirImpl(
         try stdout.flush();
         return;
     } else if (std.mem.eql(u8, subcmd, "--help-all") or std.mem.eql(u8, subcmd, "help-all")) {
+        const repo_color_ui = readWorkspaceColorUiAlloc(gpa, io, workspace_dir);
+        defer if (repo_color_ui) |v| gpa.free(v);
+        const help_color = resolveUseColorRaw(global_color_opt, repo_color_ui, is_tty);
         try printRootOverview(gpa, io, workspace_dir, null, global_color_opt, is_tty, stdout);
         try stdout.writeByte('\n');
-        try printAdvancedOverview(stdout, true);
+        try printAdvancedOverview(stdout, true, help_color);
         try stdout.flush();
         return;
     } else if (std.mem.eql(u8, subcmd, "version") or std.mem.eql(u8, subcmd, "--version") or std.mem.eql(u8, subcmd, "-v")) {
@@ -758,7 +839,16 @@ fn executeCommandInDirImpl(
         } else {
             const pal = Palette.init(resolveUseColor(&db, global_color_opt, is_tty));
             for (db.tags.items) |t| {
-                try stdout.print("{s}{s}{s}\t{s}c{d}{s}\n", .{ pal.bold_yellow, t.name, pal.reset, pal.yellow, t.target_commit, pal.reset });
+                var sum_buf: [60]u8 = undefined;
+                const summary = if (t.target_commit < db.commits.items.len)
+                    formatCommitSummaryBuf(db.commits.items[t.target_commit].message, &sum_buf)
+                else
+                    "";
+                if (summary.len > 0) {
+                    try stdout.print("{s}{s}{s}\t{s}c{d}{s}  {s}{s}{s}\n", .{ pal.bold_yellow, t.name, pal.reset, pal.yellow, t.target_commit, pal.reset, pal.dim, summary, pal.reset });
+                } else {
+                    try stdout.print("{s}{s}{s}\t{s}c{d}{s}\n", .{ pal.bold_yellow, t.name, pal.reset, pal.yellow, t.target_commit, pal.reset });
+                }
             }
         }
     } else if (std.mem.eql(u8, subcmd, "bisect")) {
@@ -1001,28 +1091,26 @@ fn executeCommandInDirImpl(
                 try stdout.writeAll(json_txt);
             } else {
                 const pal = Palette.init(resolveUseColor(&db, global_color_opt, is_tty));
+                try stdout.print("{s}  ID    NAME              BRANCH              STATE    STATUS   PATH{s}\n", .{ pal.bold, pal.reset });
                 for (db.worktrees.items) |wt| {
                     const br = db.branches.items[wt.branch_id];
-                    const open_c = if (wt.is_open) pal.green else pal.dim;
-                    const dirty_c = if (wt.is_dirty) pal.yellow else pal.green;
-                    try stdout.print("{s}wt{d}{s}\t{s}{s}{s}\tpath={s}\tbranch={s}{s}{s}\topen={s}{any}{s}\tdirty={s}{any}{s}\n", .{
-                        pal.cyan,
-                        wt.id,
-                        pal.reset,
-                        pal.bold,
-                        wt.name,
-                        pal.reset,
-                        wt.fs_path,
-                        pal.bold_cyan,
-                        br.name,
-                        pal.reset,
-                        open_c,
-                        wt.is_open,
-                        pal.reset,
-                        dirty_c,
-                        wt.is_dirty,
-                        pal.reset,
-                    });
+                    const is_cur_wt = (wt.id == ctx.wt_id);
+                    const mark_c = if (is_cur_wt) pal.bold_green else "";
+                    const mark = if (is_cur_wt) "* " else "  ";
+                    var id_buf: [16]u8 = undefined;
+                    const id_txt = std.fmt.bufPrint(&id_buf, "wt{d}", .{wt.id}) catch "wt?";
+                    const state_txt = if (wt.is_dirty) "dirty" else "clean";
+                    const state_c = if (wt.is_dirty) pal.bold_yellow else pal.green;
+                    const status_txt = if (wt.is_open) "open" else "closed";
+                    const status_c = if (wt.is_open) pal.green else pal.dim;
+
+                    try stdout.print("{s}{s}{s}", .{ mark_c, mark, if (is_cur_wt) pal.reset else "" });
+                    try writeAlignedCol(stdout, pal.cyan, id_txt, pal.reset, 4);
+                    try writeAlignedCol(stdout, pal.bold, wt.name, pal.reset, 16);
+                    try writeAlignedCol(stdout, pal.bold_cyan, br.name, pal.reset, 18);
+                    try writeAlignedCol(stdout, state_c, state_txt, pal.reset, 7);
+                    try writeAlignedCol(stdout, status_c, status_txt, pal.reset, 7);
+                    try stdout.print("{s}{s}{s}\n", .{ pal.dim, wt.fs_path, pal.reset });
                 }
             }
         } else if (std.mem.eql(u8, wt_action, "add")) {
@@ -1219,6 +1307,7 @@ fn executeCommandInDirImpl(
         }
         if (loaded_existing) try db.recordImportOplog();
         try sqlite_repo.beginImportSpool(&db, io, vcs_dir);
+        progress.reportStage("Importing fast-export stream...");
         git_interop.importFastExportReader(gpa, &db, &file_reader.interface) catch |err| {
             if (err == error.ReadFailed) {
                 if (file_reader.err) |io_err| return io_err;
@@ -1226,7 +1315,9 @@ fn executeCommandInDirImpl(
             return err;
         };
         try materializer.materializeWorktreeToDir(gpa, io, &db, 0, workspace_dir);
+        progress.reportStage("Saving repository database...");
         try db.saveToFile(io, db_path);
+        progress.clearCurrent();
         try stdout.print("Imported git fast-export stream from {s} (commits={d}, branches={d})\n", .{
             in_path,
             db.commits.items.len,
@@ -1260,23 +1351,78 @@ fn executeCommandInDirImpl(
         const clone_home = if (home_opt) |h| h else try peer_defaults.rootPath(gpa);
         defer if (home_opt == null) gpa.free(clone_home);
 
-        var paired_clone_link: ?[]u8 = null;
-        defer if (paired_clone_link) |l| gpa.free(l);
+        var paired_inspect_opt: ?server_control.RemoteRepoInspect = null;
+        defer if (paired_inspect_opt) |pi| pi.deinit(gpa);
+        var paired_clone_link: ?[]const u8 = null;
         var paired_clone_dev: ?[]u8 = null;
         defer if (paired_clone_dev) |d| gpa.free(d);
         var paired_clone_repo: ?[]const u8 = null;
+        var owned_clone_repo: ?[]u8 = null;
+        defer if (owned_clone_repo) |r| gpa.free(r);
 
-        if (!std.mem.startsWith(u8, src_arg, "zigvcs://") and
+        if (std.mem.startsWith(u8, src_arg, "zigvcs-server://")) {
+            var conn_arena = std.heap.ArenaAllocator.init(gpa);
+            defer conn_arena.deinit();
+            const ca = conn_arena.allocator();
+            const p2p_proto = @import("p2p/protocol.zig");
+            const slink = try server_control.ServerLink.parse(src_arg);
+            if (slink.token.len != 0) return error.InvalidServerLink;
+            if (slink.repo.len == 0) return error.MissingRemoteRepositoryName;
+            progress.reportStage("Connecting & redeeming repository access...");
+            const dev_path = if (explicit_device) |ep|
+                try ca.dupe(u8, ep)
+            else
+                try (peer_defaults.Defaults{ .root = clone_home }).deviceFile(ca, io);
+            const creds = try peer_cli.readDevice(ca, io, dev_path);
+            const ep_hex = std.fmt.bytesToHex(slink.endpoint, .lower);
+            const target_addr = if (slink.address.len != 0) slink.address else &ep_hex;
+            const ConnRes = struct { connected: bool = true, server: []const u8, endpoint: []const u8, address: []const u8 = "", role: []const u8 = "guest", scope: []const u8 = "*" };
+            const conn_res = try server_control.callServerResult(ca, io, target_addr, slink.endpoint, creds, .{
+                .action = "server_connect",
+                .token = slink.invite,
+            }, local_network, ConnRes);
+            const existing_srvs = try server_control.listServers(ca, io, clone_home);
+            var alias_buf: ?[]const u8 = null;
+            var existing_owner = false;
+            for (existing_srvs) |s| {
+                if (std.mem.eql(u8, s.endpoint, &ep_hex)) {
+                    alias_buf = s.name;
+                    existing_owner = s.isOwnerProfile();
+                    break;
+                }
+            }
+            if (alias_buf == null) {
+                alias_buf = try server_control.serverPetnameAlloc(ca, slink.endpoint);
+            }
+            if (!existing_owner) {
+                const user_hex = try p2p_proto.hex(ca, &creds.certificate.user);
+                try server_control.saveServer(ca, io, clone_home, .{
+                    .name = alias_buf.?,
+                    .server = conn_res.server,
+                    .endpoint = conn_res.endpoint,
+                    .address = if (slink.address.len != 0) slink.address else conn_res.address,
+                    .device_file = dev_path,
+                    .user = user_hex,
+                    .role = conn_res.role,
+                });
+            }
+            progress.reportStage("Resolving remote repository...");
+            paired_inspect_opt = try server_control.inspectRemoteRepoForClone(gpa, io, clone_home, alias_buf.?, slink.repo, local_network);
+            paired_clone_link = paired_inspect_opt.?.link;
+            paired_clone_dev = try gpa.dupe(u8, dev_path);
+            owned_clone_repo = try gpa.dupe(u8, slink.repo);
+            paired_clone_repo = owned_clone_repo;
+        } else if (!std.mem.startsWith(u8, src_arg, "zigvcs://") and
             !git_interop.isGitRemote(gpa, io, src_arg) and
             !remotePathExists(gpa, io, src_arg))
         {
             if (server_control.parseServerRepoSpec(src_arg)) |spec| {
                 if (server_control.loadServer(gpa, io, clone_home, spec.server)) |srv_chk| {
                     srv_chk.deinit(gpa);
-                    const insp = try server_control.inspectRemoteRepoForClone(gpa, io, clone_home, spec.server, spec.repo, local_network);
-                    defer insp.server.deinit(gpa);
-                    paired_clone_link = insp.link;
-                    paired_clone_dev = try gpa.dupe(u8, insp.server.device_file);
+                    progress.reportStage("Resolving remote repository...");
+                    paired_inspect_opt = try server_control.inspectRemoteRepoForClone(gpa, io, clone_home, spec.server, spec.repo, local_network);
+                    paired_clone_link = paired_inspect_opt.?.link;
+                    paired_clone_dev = try gpa.dupe(u8, paired_inspect_opt.?.server.device_file);
                     paired_clone_repo = spec.repo;
                 } else |_| {}
             }
@@ -1326,8 +1472,14 @@ fn executeCommandInDirImpl(
             var discard_buf: [256]u8 = undefined;
             var discard = Io.Writer.fixed(&discard_buf);
             try peer_cli.executeWithHome(gpa, io, dst_dir, &.{ "add", "origin", eff_link, dev_path, "main" }, &discard, clone_home);
+            if (paired_inspect_opt) |pi| {
+                if (pi.mirrors.len > 0) {
+                    try peer_local.upsertPeerWithMirrorsAndRefreshPending(gpa, io, dst_dir, "origin", eff_link, dev_path, "main", pi.mirrors);
+                }
+            }
 
             if (link.invite.len > 0) {
+                progress.reportStage("Redeeming repository invite...");
                 var redeem_arena = std.heap.ArenaAllocator.init(gpa);
                 defer redeem_arena.deinit();
                 const ra = redeem_arena.allocator();
@@ -1349,13 +1501,19 @@ fn executeCommandInDirImpl(
                 if (!env.ok) return collab_cli.mapRemoteError(env.err);
             }
 
-            const sync_args: []const []const u8 = if (local_network)
-                &.{ "fetch", "origin", "main", "--local" }
-            else
-                &.{ "fetch", "origin", "main" };
+            var sync_args: std.ArrayList([]const u8) = .empty;
+            defer sync_args.deinit(gpa);
+            try sync_args.appendSlice(gpa, &.{ "fetch", "origin", "main" });
+            if (local_network) try sync_args.append(gpa, "--local");
+            if (paired_inspect_opt) |pi| {
+                if (pi.read_endpoints.len > 0) {
+                    try sync_args.appendSlice(gpa, &.{ "--prefer-endpoint", pi.read_endpoints[0] });
+                }
+            }
             var fetch_aw: Io.Writer.Allocating = .init(gpa);
             defer fetch_aw.deinit();
-            _ = try peer_local.syncNamed(gpa, io, dst_dir, sync_args, &fetch_aw.writer);
+            progress.reportStage("Connecting to peer...");
+            _ = try peer_local.syncNamed(gpa, io, dst_dir, sync_args.items, &fetch_aw.writer);
 
             const fin_lock = try repo_lock.acquire(gpa, io, dst_db_path);
             defer fin_lock.close(io);
@@ -1373,8 +1531,10 @@ fn executeCommandInDirImpl(
                 cloned_db.worktrees.items[0].is_dirty = false;
                 try cloned_db.setRemoteTrackingHead("origin", "main", fetched_cid);
                 try materializer.materializeWorktreeToDir(gpa, io, &cloned_db, 0, dst_dir);
+                progress.reportStage("Saving repository database...");
                 try cloned_db.saveToFile(io, dst_db_path);
             }
+            progress.clearCurrent();
             try stdout.print("Cloned zigvcs:// project {s} into {s} (origin, branch: main, commits={d})\n", .{
                 proj_hex[0..12],
                 dst_dir,
@@ -1410,6 +1570,7 @@ fn executeCommandInDirImpl(
                 else => return err,
             };
             defer src_lock.close(io);
+            progress.reportStage("Copying repository database...");
             try sqlite_repo.copyRepository(gpa, io, src_db_path, dst_db_path);
             break :blk try sqlite_repo.loadForClone(gpa, dst_db_path);
         };
@@ -1417,7 +1578,9 @@ fn executeCommandInDirImpl(
 
         try cloned_db.prepareAsFreshClone(dst_dir, src_arg);
         try materializer.materializeWorktreeToDir(gpa, io, &cloned_db, 0, dst_dir);
+        progress.reportStage("Saving repository database...");
         try cloned_db.saveToFile(io, dst_db_path);
+        progress.clearCurrent();
         try stdout.print("Cloned {s} into {s} (origin='{s}', commits={d}, branches={d})\n", .{
             src_arg,
             dst_dir,
@@ -1432,8 +1595,19 @@ fn executeCommandInDirImpl(
         if (std.mem.eql(u8, action, "list") or std.mem.eql(u8, action, "-v")) {
             var db = try repo_db.RepoDb.loadFromFileLazy(gpa, io, ctx.db_path);
             defer db.deinit();
+            const use_color = resolveUseColor(&db, global_color_opt, is_tty);
+            const pal = Palette.init(use_color);
+            const active_br = db.branches.items[db.worktrees.items[ctx.wt_id].branch_id].name;
             for (db.remotes.items) |r| {
-                try stdout.print("{s}\t{s}\n", .{ r.name, r.path });
+                const r_spec = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ r.name, active_br });
+                defer gpa.free(r_spec);
+                const r_cid_opt = db.resolveRemoteTrackingCommit(r_spec);
+                try writeAlignedCol(stdout, pal.bold_cyan, r.name, pal.reset, 16);
+                if (r_cid_opt) |rcid| {
+                    try stdout.print("{s}{s}{s} {s}[{s}: c{d}]{s}\n", .{ pal.dim, r.path, pal.reset, pal.yellow, active_br, rcid, pal.reset });
+                } else {
+                    try stdout.print("{s}{s}{s}\n", .{ pal.dim, r.path, pal.reset });
+                }
             }
             var peer_arena = std.heap.ArenaAllocator.init(gpa);
             defer peer_arena.deinit();
@@ -1441,7 +1615,20 @@ fn executeCommandInDirImpl(
                 if (!std.mem.startsWith(u8, cfg.name, "local.peer.")) continue;
                 const pname = cfg.name["local.peer.".len..];
                 if (peer_local.resolve(peer_arena.allocator(), &db, pname)) |peer_val| {
-                    try stdout.print("{s}\t{s} (peer, branch: {s})\n", .{ pname, peer_val.link, peer_val.branch });
+                    var lbuf: [96]u8 = undefined;
+                    const compact_link = server_control.formatCompactLink(peer_val.link, &lbuf);
+                    const p_spec = try std.fmt.allocPrint(peer_arena.allocator(), "{s}/{s}", .{ pname, peer_val.branch });
+                    const p_cid_opt: ?repo_db.CommitId = db.resolveRemoteTrackingCommit(p_spec) orelse if (db.resolveBranchOrPeerRef(p_spec)) |bid| db.branches.items[bid].head_commit else null;
+                    try writeAlignedCol(stdout, pal.bold_cyan, pname, pal.reset, 16);
+                    if (p_cid_opt) |pcid| {
+                        try stdout.print("{s}{s}{s} {s}(peer, branch: {s}){s} {s}[c{d}]{s}", .{ pal.dim, compact_link, pal.reset, pal.cyan, peer_val.branch, pal.reset, pal.yellow, pcid, pal.reset });
+                    } else {
+                        try stdout.print("{s}{s}{s} {s}(peer, branch: {s}){s}", .{ pal.dim, compact_link, pal.reset, pal.cyan, peer_val.branch, pal.reset });
+                    }
+                    if (peer_val.mirrors.len > 0) {
+                        try stdout.print(" {s}(+{d} mirror{s}){s}", .{ pal.dim, peer_val.mirrors.len, if (peer_val.mirrors.len == 1) "" else "s", pal.reset });
+                    }
+                    try stdout.writeByte('\n');
                 } else |_| {}
             }
         } else if (std.mem.eql(u8, action, "add") or std.mem.eql(u8, action, "set-url")) {
@@ -1573,6 +1760,7 @@ fn executeCommandInDirImpl(
                 try db.recordRemoteTrackingFromSnap(target.remote_arg, &remote_db);
             }
             try db.saveToFile(io, ctx.db_path);
+            progress.clearCurrent();
             try stdout.print("Fetched '{s}' from {s} -> local commit c{d}\n", .{ target.branch_name, target.remote_arg, fetched_cid });
         }
     } else if (std.mem.eql(u8, subcmd, "pull")) {
@@ -1629,6 +1817,7 @@ fn executeCommandInDirImpl(
                     const pulled_m = try db_m.mergeBranch(ctx.wt_id, tracking, author_m, "Pull zigvcs:// peer");
                     try materializer.materializeWorktreeToDir(gpa, io, &db_m, ctx.wt_id, ctx.worktree_dir);
                     try db_m.saveToFile(io, ctx.db_path);
+                    progress.clearCurrent();
                     try stdout.print("Pulled '{s}' -> commit c{d}\n", .{ p2p_args.items[2], pulled_m });
                 } else {
                     _ = try peer_local.syncNamed(gpa, io, workspace_dir, p2p_args.items, stdout);
@@ -1655,6 +1844,7 @@ fn executeCommandInDirImpl(
             }
             try materializer.materializeWorktreeToDir(gpa, io, &db, ctx.wt_id, ctx.worktree_dir);
             try db.saveToFile(io, ctx.db_path);
+            progress.clearCurrent();
             try stdout.print("Pulled '{s}' from {s} -> commit c{d}\n", .{ target.branch_name, target.remote_arg, pulled_cid });
         }
     } else if (std.mem.eql(u8, subcmd, "push")) {
@@ -1662,6 +1852,8 @@ fn executeCommandInDirImpl(
         var local_network = false;
         var json_mode = false;
         var create_repo = false;
+        var push_mirrors = false;
+        var push_visibility: ?[]const u8 = null;
         var server_opt: ?[]const u8 = null;
         var repo_name_opt: ?[]const u8 = null;
         var pos_args: std.ArrayList([]const u8) = .empty;
@@ -1678,6 +1870,12 @@ fn executeCommandInDirImpl(
                 json_mode = true;
             } else if (!after_dashdash and std.mem.eql(u8, arg, "--create")) {
                 create_repo = true;
+            } else if (!after_dashdash and std.mem.eql(u8, arg, "--mirrors")) {
+                push_mirrors = true;
+            } else if (!after_dashdash and std.mem.eql(u8, arg, "--public")) {
+                push_visibility = "public";
+            } else if (!after_dashdash and std.mem.eql(u8, arg, "--private")) {
+                push_visibility = "private";
             } else if (!after_dashdash and (std.mem.eql(u8, arg, "--server") or std.mem.eql(u8, arg, "-S"))) {
                 server_opt = args_iter.next() orelse return error.InvalidPeerArguments;
             } else if (!after_dashdash and std.mem.startsWith(u8, arg, "--server=")) {
@@ -1748,6 +1946,9 @@ fn executeCommandInDirImpl(
                         return sync_err;
                     };
                     break;
+                }
+                if (push_mirrors) {
+                    try syncBranchToPeerMirrors(gpa, io, workspace_dir, ctx.db_path, effective_home, p2p_args.items[1], target_branch_buf orelse "main", local_network, json_mode, stdout);
                 }
                 try stdout.flush();
                 return;
@@ -1846,8 +2047,9 @@ fn executeCommandInDirImpl(
                 var sc_arena = std.heap.ArenaAllocator.init(gpa);
                 defer sc_arena.deinit();
                 const sa = sc_arena.allocator();
-                const ensured = try server_control.ensureRemoteRepoForPush(sa, io, effective_home, server_opt, repo_name, push_branch, local_network);
-                try peer_local.upsertPeerAndRefreshPending(gpa, io, workspace_dir, peer_name, ensured.link, ensured.server.device_file, push_branch);
+                progress.reportStage("Preparing remote repository...");
+                const ensured = try server_control.ensureRemoteRepoForPush(sa, io, effective_home, server_opt, repo_name, push_branch, local_network, push_visibility);
+                try peer_local.upsertPeerWithMirrorsAndRefreshPending(gpa, io, workspace_dir, peer_name, ensured.link, ensured.server.device_file, push_branch, ensured.mirrors);
 
                 var pub_args: std.ArrayList([]const u8) = .empty;
                 defer pub_args.deinit(gpa);
@@ -1859,6 +2061,9 @@ fn executeCommandInDirImpl(
                     try stdout.print("Created repository '{s}' on paired server '{s}' and configured '{s}'.\n", .{ repo_name, ensured.server.name, peer_name });
                 } else if (!had_peer and !json_mode) {
                     try stdout.print("Configured peer '{s}' -> {s}/{s}.\n", .{ peer_name, ensured.server.name, repo_name });
+                }
+                if (push_mirrors) {
+                    try syncBranchToPeerMirrors(gpa, io, workspace_dir, ctx.db_path, effective_home, peer_name, push_branch, local_network, json_mode, stdout);
                 }
                 try stdout.flush();
                 return;
@@ -1897,6 +2102,7 @@ fn executeCommandInDirImpl(
                 try db.recordRemoteTrackingFromSnap(target.remote_arg, &remote_db);
                 try db.saveToFile(io, ctx.db_path);
             }
+            progress.clearCurrent();
             try stdout.print("Pushed '{s}' to {s} -> remote commit c{d}\n", .{ target.branch_name, target.remote_arg, pushed_cid });
         }
     } else if (std.mem.eql(u8, subcmd, "branch")) {
@@ -1967,6 +2173,7 @@ fn executeCommandInDirImpl(
     } else if (std.mem.eql(u8, subcmd, "show")) {
         var spec: []const u8 = "HEAD";
         var has_spec = false;
+        var include_stat = false;
         var path_filter: ?[]const u8 = null;
         var after_dashdash = false;
         var color_opt: ?bool = global_color_opt;
@@ -1975,6 +2182,8 @@ fn executeCommandInDirImpl(
                 path_filter = arg;
             } else if (std.mem.eql(u8, arg, "--")) {
                 after_dashdash = true;
+            } else if (std.mem.eql(u8, arg, "--stat")) {
+                include_stat = true;
             } else if (parseColorFlag(arg)) |cval| {
                 color_opt = cval;
             } else if (std.mem.startsWith(u8, arg, "-")) {
@@ -1990,10 +2199,11 @@ fn executeCommandInDirImpl(
         defer ctx.deinit(gpa);
         var db = try repo_db.RepoDb.loadFromFileLazy(gpa, io, ctx.db_path);
         defer db.deinit();
-        const out = try db.showRevisionFiltered(gpa, ctx.wt_id, spec, path_filter);
+        const active_branch = db.branches.items[db.worktrees.items[ctx.wt_id].branch_id].name;
+        const out = try db.showRevisionWithOptions(gpa, ctx.wt_id, spec, include_stat, path_filter);
         defer gpa.free(out);
         if (std.mem.indexOfScalar(u8, spec, ':') == null and resolveUseColor(&db, color_opt, is_tty)) {
-            try writeColorizedUnifiedDiff(out, stdout);
+            try writeColorizedShowOutput(&db, active_branch, out, stdout);
         } else {
             try stdout.writeAll(out);
         }
@@ -2033,9 +2243,10 @@ fn executeCommandInDirImpl(
         const extra_start: usize = if (!unset_mode and !list_mode and pos_args.items.len > 0) 1 else 0;
 
         if (first_opt == null or std.mem.eql(u8, first_opt.?, "list") or std.mem.eql(u8, first_opt.?, "-l") or std.mem.eql(u8, first_opt.?, "--list")) {
+            const pal = Palette.init(resolveUseColor(&db, global_color_opt, is_tty));
             for (db.configs.items) |cfg| {
                 if (!show_all and (std.mem.startsWith(u8, cfg.name, "p2p.") or std.mem.startsWith(u8, cfg.name, "collab.") or std.mem.startsWith(u8, cfg.name, "local."))) continue;
-                try stdout.print("{s}={s}\n", .{ cfg.name, cfg.path });
+                try stdout.print("{s}{s}{s}{s}={s}{s}\n", .{ pal.cyan, cfg.name, pal.reset, pal.dim, pal.reset, cfg.path });
             }
         } else if (std.mem.eql(u8, first_opt.?, "get")) {
             const key = if (pos_args.items.len > extra_start) pos_args.items[extra_start] else return error.MissingConfigKey;
@@ -2229,6 +2440,7 @@ fn healPairedPeerForPush(
         }
     }
     const srv = matched_srv orelse return false;
+    if (ensure_grant and !srv.isOwnerProfile()) return false;
     const p2p_proto = @import("p2p/protocol.zig");
     const creds = peer_cli.readDevice(a, io, srv.device_file) catch return false;
     const endpoint = p2p_proto.parseHash(srv.endpoint) catch return false;
@@ -2244,12 +2456,145 @@ fn healPairedPeerForPush(
         }
     }
     const repo_name = matched_repo orelse return false;
-    const ensured = server_control.ensureRemoteRepoForPush(a, io, effective_home, srv.name, repo_name, target_branch, local_network) catch return false;
+    const ensured = server_control.ensureRemoteRepoForPush(a, io, effective_home, srv.name, repo_name, target_branch, local_network, null) catch return false;
     const link_changed = !std.mem.eql(u8, ensured.link, peer_link_text);
     if (link_changed or !ensure_grant) {
-        peer_local.upsertPeerAndRefreshPending(a, io, workspace_dir, peer_name, ensured.link, ensured.server.device_file, peer_default_branch) catch return false;
+        peer_local.upsertPeerWithMirrorsAndRefreshPending(a, io, workspace_dir, peer_name, ensured.link, ensured.server.device_file, peer_default_branch, ensured.mirrors) catch return false;
     }
     return ensure_grant or link_changed;
+}
+
+fn syncBranchToPeerMirrors(
+    gpa: Allocator,
+    io: Io,
+    workspace_dir: []const u8,
+    db_path: []const u8,
+    effective_home: []const u8,
+    peer_name: []const u8,
+    branch_name: []const u8,
+    local_network: bool,
+    json_mode: bool,
+    stdout: *Io.Writer,
+) !void {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const p2p_proto = @import("p2p/protocol.zig");
+    const sync_mod = @import("collab/sync.zig");
+
+    var peer_val = blk_p: {
+        var db = try repo_db.RepoDb.loadFromFileLazy(a, io, db_path);
+        defer db.deinit();
+        break :blk_p try peer_local.resolve(a, &db, peer_name);
+    };
+    const primary_link = try collab_link.Link.parse(peer_val.link);
+    const primary_ep_hex = std.fmt.bytesToHex(primary_link.endpoint, .lower);
+    const proj_hex = std.fmt.bytesToHex(primary_link.project, .lower);
+
+    // Refresh authoritative mirror URLs from the paired primary server if known locally.
+    const servers = server_control.listServers(a, io, effective_home) catch &.{};
+    for (servers) |srv| {
+        if (!std.mem.eql(u8, srv.endpoint, &primary_ep_hex)) continue;
+        const creds = peer_cli.readDevice(a, io, srv.device_file) catch break;
+        const endpoint = p2p_proto.parseHash(srv.endpoint) catch break;
+        const ListRes = struct {
+            items: []struct { project: []const u8, name: []const u8 },
+        };
+        const listed = server_control.callServerResult(a, io, srv.targetAddress(), endpoint, creds, .{ .action = "repo_list" }, local_network, ListRes) catch break;
+        var matched_repo: ?[]const u8 = null;
+        for (listed.items) |it| {
+            if (std.mem.eql(u8, it.project, &proj_hex)) {
+                matched_repo = it.name;
+                break;
+            }
+        }
+        if (matched_repo) |rname| {
+            if (server_control.ensureRemoteRepoForPush(a, io, effective_home, srv.name, rname, branch_name, local_network, null)) |ensured| {
+                peer_local.upsertPeerWithMirrorsAndRefreshPending(a, io, workspace_dir, peer_name, ensured.link, ensured.server.device_file, peer_val.branch, ensured.mirrors) catch {};
+                peer_val.link = ensured.link;
+                peer_val.mirrors = ensured.mirrors;
+            } else |_| {}
+        }
+        break;
+    }
+
+    if (peer_val.mirrors.len == 0) return;
+
+    const local_head_hex: []const u8 = blk_lh: {
+        var db = try repo_db.RepoDb.loadFromFileLazy(a, io, db_path);
+        defer db.deinit();
+        const bid = db.findBranchByName(branch_name) orelse return error.BranchNotFound;
+        const hashes = try db.computeAllCommitStructuralHashes(a);
+        break :blk_lh try p2p_proto.hex(a, &hashes[db.branches.items[bid].head_commit]);
+    };
+
+    var synced: usize = 0;
+    for (peer_val.mirrors) |mirror_url| {
+        const m_link = collab_link.Link.parse(mirror_url) catch continue;
+        if (!p2p_proto.eql(m_link.project, primary_link.project) or m_link.invite.len != 0) continue;
+        const m_ep_hex = std.fmt.bytesToHex(m_link.endpoint, .lower);
+
+        var eff_url: []const u8 = mirror_url;
+        var eff_dev: []const u8 = peer_val.device_file;
+        for (servers) |msrv| {
+            if (!std.mem.eql(u8, msrv.endpoint, &m_ep_hex)) continue;
+            eff_dev = msrv.device_file;
+            if (!msrv.isOwnerProfile()) break;
+            const mcreds = peer_cli.readDevice(a, io, msrv.device_file) catch break;
+            const mend = p2p_proto.parseHash(msrv.endpoint) catch break;
+            const ListRes = struct {
+                items: []struct { project: []const u8, name: []const u8 },
+            };
+            const ml = server_control.callServerResult(a, io, msrv.targetAddress(), mend, mcreds, .{ .action = "repo_list" }, local_network, ListRes) catch break;
+            for (ml.items) |it| {
+                if (std.mem.eql(u8, it.project, &proj_hex)) {
+                    if (server_control.ensureRemoteRepoForPush(a, io, effective_home, msrv.name, it.name, branch_name, local_network, null)) |ens_m| {
+                        eff_url = ens_m.link;
+                        eff_dev = ens_m.server.device_file;
+                    } else |_| {}
+                    break;
+                }
+            }
+            break;
+        }
+
+        const m_creds = try peer_cli.readDevice(a, io, eff_dev);
+        const m_caller: collab_cli.Caller = .{
+            .a = a,
+            .io = io,
+            .path = db_path,
+            .address = eff_url,
+            .credentials = m_creds,
+            .local_network = local_network,
+            .json = true,
+        };
+        var expected_hex: []const u8 = "-";
+        const refs = try m_caller.result(.{ .action = .branches }, null, []struct { name: []const u8, head: []const u8 });
+        for (refs) |ref| {
+            if (std.mem.eql(u8, ref.name, branch_name)) {
+                expected_hex = ref.head;
+                break;
+            }
+        }
+        if (std.mem.eql(u8, expected_hex, local_head_hex)) {
+            synced += 1;
+            continue;
+        }
+
+        var req_id: [16]u8 = undefined;
+        try io.randomSecure(&req_id);
+        const req_hex = try p2p_proto.hex(a, &req_id);
+        var sync_args: std.ArrayList([]const u8) = .empty;
+        try sync_args.appendSlice(a, &.{ "sync-publish", eff_url, branch_name, expected_hex, eff_dev, req_hex });
+        if (local_network) try sync_args.append(a, "--local");
+        var discard_aw: Io.Writer.Allocating = .init(a);
+        try sync_mod.executeCertified(a, io, db_path, sync_args.items, &discard_aw.writer, m_creds);
+        synced += 1;
+    }
+
+    if (!json_mode and synced > 0) {
+        try stdout.print("Synced '{s}' to {d} mirror(s).\n", .{ branch_name, synced });
+    }
 }
 
 fn resolveP2pSyncInvocation(
@@ -2442,6 +2787,27 @@ fn formatModeSuffix(mode: repo_db.FileMode) []const u8 {
     };
 }
 
+fn writeRemoteSyncSummary(
+    db: *const repo_db.RepoDb,
+    local_cid: repo_db.CommitId,
+    remote_name: []const u8,
+    branch_name: []const u8,
+    remote_cid_opt: ?repo_db.CommitId,
+    pal: Palette,
+    writer: *Io.Writer,
+) !void {
+    const rcid = remote_cid_opt orelse return;
+    if (rcid == local_cid) {
+        try writer.print(" {s}(up to date @ c{d}){s}", .{ pal.green, rcid, pal.reset });
+    } else if (db.isCommitAncestor(rcid, local_cid)) {
+        try writer.print(" {s}(ahead of {s}/{s} @ c{d}){s}", .{ pal.yellow, remote_name, branch_name, rcid, pal.reset });
+    } else if (db.isCommitAncestor(local_cid, rcid)) {
+        try writer.print(" {s}(behind {s}/{s} @ c{d}){s}", .{ pal.yellow, remote_name, branch_name, rcid, pal.reset });
+    } else {
+        try writer.print(" {s}(diverged from {s}/{s} @ c{d}){s}", .{ pal.yellow, remote_name, branch_name, rcid, pal.reset });
+    }
+}
+
 fn printStatus(
     db: *const repo_db.RepoDb,
     active_wt_id: repo_db.WorktreeId,
@@ -2494,12 +2860,42 @@ fn printStatus(
 
     if (db.remotes.items.len > 0) {
         const r0 = db.remotes.items[0];
+        var spec_buf: [256]u8 = undefined;
+        const rcid_opt = if (std.fmt.bufPrint(&spec_buf, "{s}/{s}", .{ r0.name, br.name })) |r_spec|
+            db.resolveRemoteTrackingCommit(r_spec)
+        else |_|
+            null;
         if (verbose_mode) {
-            try writer.print("Remote: {s}{s}{s} -> {s}{s}{s}\n", .{ pal.cyan, r0.name, pal.reset, pal.dim, r0.path, pal.reset });
+            try writer.print("Remote: {s}{s}{s} -> {s}{s}{s}", .{ pal.cyan, r0.name, pal.reset, pal.dim, r0.path, pal.reset });
         } else {
-            try writer.print("Remote: {s}{s}{s}\n", .{ pal.cyan, r0.name, pal.reset });
+            try writer.print("Remote: {s}{s}{s}", .{ pal.cyan, r0.name, pal.reset });
         }
+        try writeRemoteSyncSummary(db, head_commit.id, r0.name, br.name, rcid_opt, pal, writer);
+        try writer.writeByte('\n');
     }
+    var peer_idx: usize = 0;
+    for (db.configs.items) |cfg| {
+        if (!std.mem.startsWith(u8, cfg.name, "local.peer.")) continue;
+        const pname = cfg.name["local.peer.".len..];
+        const PeerMeta = struct { branch: []const u8 = "" };
+        const parsed = std.json.parseFromSlice(PeerMeta, db.allocator, cfg.path, .{ .ignore_unknown_fields = true }) catch continue;
+        defer parsed.deinit();
+        const pbranch = if (parsed.value.branch.len != 0) parsed.value.branch else br.name;
+        var pspec_buf: [256]u8 = undefined;
+        const pcid_opt: ?repo_db.CommitId = if (std.fmt.bufPrint(&pspec_buf, "{s}/{s}", .{ pname, pbranch })) |pspec|
+            (db.resolveRemoteTrackingCommit(pspec) orelse if (db.resolveBranchOrPeerRef(pspec)) |bid| db.branches.items[bid].head_commit else null)
+        else |_|
+            null;
+        if (peer_idx == 0) {
+            try writer.writeAll("Peer:   ");
+        } else {
+            try writer.writeAll(", ");
+        }
+        peer_idx += 1;
+        try writer.print("{s}{s}{s} {s}[{s}]{s}", .{ pal.cyan, pname, pal.reset, pal.dim, pbranch, pal.reset });
+        try writeRemoteSyncSummary(db, head_commit.id, pname, pbranch, pcid_opt, pal, writer);
+    }
+    if (peer_idx > 0) try writer.writeByte('\n');
 
     const counts = computeTreeDiffCounts(head_tree, work_tree);
 
@@ -2837,7 +3233,8 @@ fn printRootOverview(
         \\    pull [remote|peer] [branch]      Fetch & merge from local, Git, or zigvcs:// peer
         \\    push [remote|peer] [branch] [-f] Publish branch commits to remote or zigvcs:// peer
         \\    pr / task / join / invite        Review proposals, tasks & onboarding via saved peer
-        \\    server <up|pair|repo|...>        Bootstrap a VPS server, pair owner & host repos
+        \\    auth <status|invite|login|...>   Manage machine keys, delegation & encrypted export
+        \\    server <up|pair|repo|keys|...>   Bootstrap a VPS server, pair owner & host repos
         \\    peer <command>                   Manage keys, grants, hosting & single-repo peers
         \\
     );
@@ -2872,20 +3269,19 @@ fn printRootOverview(
     );
 }
 
-fn printAdvancedOverview(writer: *Io.Writer, appended_to_root: bool) !void {
+fn printAdvancedOverview(writer: *Io.Writer, appended_to_root: bool, use_color: bool) !void {
+    const pal = Palette.init(use_color);
     if (!appended_to_root) {
-        try writer.writeAll(
-            \\zig_vcs — Advanced, Multi-Worktree, History Rewriting & Maintenance Commands
-            \\
-            \\Usage: zig_vcs <command> [args...]
-            \\
+        try writer.print(
+            "{s}zig_vcs{s} — Advanced, Multi-Worktree, History Rewriting & Maintenance Commands\n\n{s}Usage:{s} zig_vcs <command> [args...]\n\n",
+            .{ pal.bold_cyan, pal.reset, pal.bold, pal.reset },
         );
     } else {
-        try writer.writeAll("Advanced & Plumbing Commands:\n");
+        try writer.print("{s}Advanced & Plumbing Commands:{s}\n", .{ pal.bold, pal.reset });
     }
 
+    try writer.print("  {s}1. Algebraic Conflict Resolution & History Rewriting (Pillar 2 — B + C - A):{s}\n", .{ pal.cyan, pal.reset });
     try writer.writeAll(
-        \\  1. Algebraic Conflict Resolution & History Rewriting (Pillar 2 — B + C - A):
         \\    resolve <path> <--ours|--theirs|--base|content> Collapse conflicted PathSum to clean basis term
         \\    rebase <branch> <onto>             Rebase branch or multi-commit chain onto target branch
         \\    amend [rev] ["<msg>"]              Amend commit & automatically cascade-rebase all descendants
@@ -2893,14 +3289,18 @@ fn printAdvancedOverview(writer: *Io.Writer, appended_to_root: bool) !void {
         \\    cherry-pick <rev|A..B> ["<msg>"]   Algebraically forward-port a single commit or range (A..B)
         \\    backout <rev|A..B> ["<msg>"]       Algebraically revert a single commit or range (A..B)
         \\
-        \\  2. Multi-Worktree Isolation, Shelved Drafts & File Operations (Pillar 1):
+    );
+    try writer.print("\n  {s}2. Multi-Worktree Isolation, Shelved Drafts & File Operations (Pillar 1):{s}\n", .{ pal.cyan, pal.reset });
+    try writer.writeAll(
         \\    worktree <list|add|close|reopen>   Manage isolated worktrees sharing the single .vcs/db.vcs
         \\    draft [list|show|apply|drop] [br]  Inspect, algebraically apply (B+C-A), or drop shelved drafts
         \\    mv <src> <dst>                     Move/rename tracked file on disk and in working tree
         \\    rm <path>                          Remove tracked file from working tree and disk
         \\
-        \\  3. Code Provenance, Search, Tags & Remotes:
-        \\    show [rev[:path]]                  Show commit summary + unified diff, or exact file at <rev>:<path>
+    );
+    try writer.print("\n  {s}3. Code Provenance, Search, Tags & Remotes:{s}\n", .{ pal.cyan, pal.reset });
+    try writer.writeAll(
+        \\    show [rev[:path]] [--stat]         Show commit summary + diff/--stat, or exact file at <rev>:<path>
         \\    blame <path> [rev]                 Line-by-line commit provenance & conflict-aware blame
         \\    search <needle>                    Pickaxe search across all historical commits & blobs
         \\    bisect <good> <bad> <path> <str>   Zero-checkout O(log N) binary search for commit introducing <str>
@@ -2908,7 +3308,9 @@ fn printAdvancedOverview(writer: *Io.Writer, appended_to_root: bool) !void {
         \\    remote [list|-v|add|set-url|rm]    Manage named remote repositories (default: origin)
         \\    fetch [remote] [branch]            Fetch missing commits, trees & blobs from remote without merging
         \\
-        \\  4. Transactional Oplog, Database Maintenance & Interoperability (Pillar 3):
+    );
+    try writer.print("\n  {s}4. Transactional Oplog, Database Maintenance & Interoperability (Pillar 3):{s}\n", .{ pal.cyan, pal.reset });
+    try writer.writeAll(
         \\    redo                               Re-apply last undone operation from persistent redo stack
         \\    oplog [-n N] [--json] | restore N  Inspect operation log or jump directly to oplog[N]
         \\    fsck [--json]                      Verify BLAKE3 hashes, DAG acyclicity & Z[A_bot] sum=1 invariants
@@ -2916,9 +3318,8 @@ fn printAdvancedOverview(writer: *Io.Writer, appended_to_root: bool) !void {
         \\    archive <out.tar> [rev] [--prefix] Export revision to deterministic POSIX ustar .tar archive
         \\    git-export [file] / git-import <f> Bi-directional git fast-export / fast-import stream bridge
         \\
-        \\Tip: Run 'zig_vcs help <command>' or 'zig_vcs <command> --help' for detailed usage and examples.
-        \\
     );
+    try writer.print("\n{s}Tip: Run 'zig_vcs help <command>' or 'zig_vcs <command> --help' for detailed usage and examples.{s}\n", .{ pal.dim, pal.reset });
 }
 
 fn printCommandHelp(
@@ -2930,12 +3331,17 @@ fn printCommandHelp(
     is_tty: bool,
     writer: *Io.Writer,
 ) !void {
+    const repo_color_ui = readWorkspaceColorUiAlloc(gpa, io, workspace_dir);
+    defer if (repo_color_ui) |v| gpa.free(v);
+    const use_color = resolveUseColorRaw(color_opt, repo_color_ui, is_tty);
     if (std.mem.eql(u8, topic, "peer")) {
-        try peer_cli.help.print(writer, &.{});
+        try peer_cli.help.printWithColor(writer, &.{}, use_color);
     } else if (std.mem.eql(u8, topic, "server")) {
-        try peer_cli.help.print(writer, &.{"server"});
+        try peer_cli.help.printWithColor(writer, &.{"server"}, use_color);
+    } else if (std.mem.eql(u8, topic, "auth")) {
+        try auth_cli.printHelpWithColor(writer, null, use_color);
     } else if (human_cli.handlesCommand(topic)) {
-        try human_cli.printHelp(writer, topic);
+        try human_cli.printHelpWithColor(writer, topic, use_color);
     } else if (std.mem.eql(u8, topic, "status")) {
         try writer.writeAll(
             \\Usage: zig_vcs status [-s|--short] [--json] [-v|--verbose]
@@ -3164,10 +3570,10 @@ fn printCommandHelp(
         );
     } else if (std.mem.eql(u8, topic, "clone")) {
         try writer.writeAll(
-            \\Usage: zig_vcs clone <src_repo|server/repo|zigvcs://> [dst_dir]
+            \\Usage: zig_vcs clone <src_repo|server/repo|zigvcs-server://|zigvcs://> [dst_dir] [--progress|--no-progress]
             \\
-            \\Clones a paired-server repository (<server>/<repo>), zigvcs:// peer link, local .vcs repository,
-            \\or native .git repository into <dst_dir> and configures 'origin'.
+            \\Clones a paired/connected server repository (<server>/<repo>), invite link (zigvcs-server://),
+            \\zigvcs:// peer link, local .vcs repository, or native .git repository into <dst_dir>.
             \\
         );
     } else if (std.mem.eql(u8, topic, "remote")) {
@@ -3180,9 +3586,9 @@ fn printCommandHelp(
     } else if (std.mem.eql(u8, topic, "fetch") or std.mem.eql(u8, topic, "pull") or std.mem.eql(u8, topic, "push")) {
         try writer.writeAll(
             \\Usage:
-            \\  zig_vcs fetch [remote|peer] [branch]
-            \\  zig_vcs pull  [remote|peer] [branch]
-            \\  zig_vcs push  [remote|server|server/repo] [branch] [--repo <name>] [--force|-f]
+            \\  zig_vcs fetch [remote|peer] [branch] [--progress|--no-progress]
+            \\  zig_vcs pull  [remote|peer] [branch] [--progress|--no-progress]
+            \\  zig_vcs push  [remote|server|server/repo] [branch] [--repo <name>] [--public|--private] [--mirrors] [--force|-f] [--progress|--no-progress]
             \\
             \\Synchronizes commits, trees, and blobs with a paired server (<server> or <server>/<repo>),
             \\saved P2P peer, local .vcs repository, or native .git remote.
@@ -3480,6 +3886,57 @@ fn writeColorizedDraftList(text: []const u8, writer: *Io.Writer) !void {
     }
 }
 
+fn writeAlignedCol(writer: *Io.Writer, color: []const u8, text: []const u8, reset: []const u8, width: usize) !void {
+    try writer.print("{s}{s}{s}", .{ color, text, if (color.len != 0) reset else "" });
+    const pad = if (width > text.len) width - text.len else 0;
+    try writer.splatByteAll(' ', pad + 2);
+}
+
+fn formatCommitSummaryBuf(msg: []const u8, buf: *[60]u8) []const u8 {
+    const first_line = std.mem.sliceTo(msg, '\n');
+    const trimmed = std.mem.trim(u8, first_line, " \t\r");
+    if (trimmed.len == 0) return "";
+    if (trimmed.len <= buf.len) {
+        @memcpy(buf[0..trimmed.len], trimmed);
+        return buf[0..trimmed.len];
+    }
+    const n = buf.len - 3;
+    @memcpy(buf[0..n], trimmed[0..n]);
+    @memcpy(buf[n..][0..3], "...");
+    return buf[0 .. n + 3];
+}
+
+fn writeColorizedShowOutput(db: *const repo_db.RepoDb, active_branch: []const u8, show_text: []const u8, writer: *Io.Writer) !void {
+    var line_iter = std.mem.splitScalar(u8, show_text, '\n');
+    var first = true;
+    while (line_iter.next()) |line| {
+        if (!first) try writer.writeByte('\n');
+        first = false;
+        if (line.len == 0) continue;
+        if (std.mem.startsWith(u8, line, "commit ")) {
+            var end: usize = "commit ".len;
+            while (end < line.len and line[end] != ' ') : (end += 1) {}
+            try writeColorizedCommitHeaderDecorations(db, active_branch, line, 0, end, writer);
+        } else if (std.mem.startsWith(u8, line, "Author:") or std.mem.startsWith(u8, line, "Date:")) {
+            try writer.print("\x1b[2m{s}\x1b[0m", .{line});
+        } else if (try writeColorizedDiffStatLine(line, writer)) {
+            continue;
+        } else if (try writeColorizedDiffStatSummaryLine(line, writer)) {
+            continue;
+        } else if (std.mem.startsWith(u8, line, "--- ") or std.mem.startsWith(u8, line, "+++ ") or std.mem.startsWith(u8, line, "diff ")) {
+            try writer.print("\x1b[1m{s}\x1b[0m", .{line});
+        } else if (std.mem.startsWith(u8, line, "@@")) {
+            try writer.print("\x1b[36m{s}\x1b[0m", .{line});
+        } else if (line[0] == '+') {
+            try writer.print("\x1b[32m{s}\x1b[0m", .{line});
+        } else if (line[0] == '-') {
+            try writer.print("\x1b[31m{s}\x1b[0m", .{line});
+        } else {
+            try writer.writeAll(line);
+        }
+    }
+}
+
 fn writeColorizedUnifiedDiff(diff_text: []const u8, writer: *Io.Writer) !void {
     var line_iter = std.mem.splitScalar(u8, diff_text, '\n');
     var first = true;
@@ -3671,6 +4128,34 @@ fn containsStringSlice(haystack: []const []const u8, needle: []const u8) bool {
     return false;
 }
 
+fn writeBranchListRow(
+    db: *const repo_db.RepoDb,
+    is_cur: bool,
+    name_c: []const u8,
+    label: []const u8,
+    cid: repo_db.CommitId,
+    pal: Palette,
+    writer: *Io.Writer,
+) !void {
+    const mark_c = if (is_cur) pal.bold_green else "";
+    const mark = if (is_cur) "* " else "  ";
+    try writer.print("{s}{s}{s}", .{ mark_c, mark, if (is_cur) pal.reset else "" });
+    try writeAlignedCol(writer, name_c, label, pal.reset, 22);
+    var cbuf: [16]u8 = undefined;
+    const cid_s = std.fmt.bufPrint(&cbuf, "c{d}", .{cid}) catch "c?";
+    try writeAlignedCol(writer, pal.yellow, cid_s, pal.reset, 5);
+    var sbuf: [60]u8 = undefined;
+    const summary = if (cid < db.commits.items.len)
+        formatCommitSummaryBuf(db.commits.items[cid].message, &sbuf)
+    else
+        "";
+    if (summary.len > 0) {
+        try writer.print("{s}{s}{s}\n", .{ pal.dim, summary, pal.reset });
+    } else {
+        try writer.writeByte('\n');
+    }
+}
+
 fn printBranchList(
     gpa: Allocator,
     db: *const repo_db.RepoDb,
@@ -3695,10 +4180,8 @@ fn printBranchList(
         const is_internal = repo_db.RepoDb.isInternalTrackingBranchName(br.name);
         if (is_internal and (br.id != cur_br or (show_all and !show_internal)) and !show_internal) continue;
         const is_cur = (br.id == cur_br);
-        const mark = if (is_cur) "* " else "  ";
-        const name_c = if (is_cur) pal.bold_green else "";
-        const name_r = if (is_cur) pal.reset else "";
-        try writer.print("{s}{s}{s}{s}\t{s}c{d}{s}\n", .{ name_c, mark, br.name, name_r, pal.yellow, br.head_commit, pal.reset });
+        const name_c = if (is_cur) pal.bold_green else pal.cyan;
+        try writeBranchListRow(db, is_cur, name_c, br.name, br.head_commit, pal, writer);
     }
 
     if (!show_all or show_internal) return;
@@ -3716,7 +4199,7 @@ fn printBranchList(
         if (cid >= db.commits.items.len) continue;
         if (!containsStringSlice(emitted_remote_refs.items, ref_spec)) {
             try emitted_remote_refs.append(gpa, try gpa.dupe(u8, ref_spec));
-            try writer.print("{s}  {s}{s}\t{s}c{d}{s}\n", .{ pal.red, ref_spec, pal.reset, pal.yellow, cid, pal.reset });
+            try writeBranchListRow(db, false, pal.red, ref_spec, cid, pal, writer);
         }
     }
 
@@ -3725,7 +4208,6 @@ fn printBranchList(
         const is_internal = repo_db.RepoDb.isInternalTrackingBranchName(br.name);
         if (!is_internal) continue;
         const is_cur = (br.id == cur_br);
-        const mark = if (is_cur) "* " else "  ";
         if (std.mem.startsWith(u8, br.name, "peers/")) {
             const rest = br.name["peers/".len..];
             if (std.mem.indexOfScalar(u8, rest, '/')) |slash| {
@@ -3750,14 +4232,16 @@ fn printBranchList(
                     if (!containsStringSlice(emitted_remote_refs.items, label)) {
                         try emitted_remote_refs.append(gpa, try gpa.dupe(u8, label));
                         const name_c = if (is_cur) pal.bold_green else pal.red;
-                        try writer.print("{s}{s}{s}{s}\t{s}c{d}{s}\n", .{ name_c, mark, label, pal.reset, pal.yellow, br.head_commit, pal.reset });
+                        try writeBranchListRow(db, is_cur, name_c, label, br.head_commit, pal, writer);
                     }
                 } else {
                     const name_c = if (is_cur) pal.bold_green else pal.red;
                     if (proj_hex.len >= 12) {
-                        try writer.print("{s}{s}peers/{s}../{s}{s}\t{s}c{d}{s}\n", .{ name_c, mark, proj_hex[0..12], rem_br, pal.reset, pal.yellow, br.head_commit, pal.reset });
+                        const label = try std.fmt.allocPrint(gpa, "peers/{s}../{s}", .{ proj_hex[0..12], rem_br });
+                        defer gpa.free(label);
+                        try writeBranchListRow(db, is_cur, name_c, label, br.head_commit, pal, writer);
                     } else {
-                        try writer.print("{s}{s}{s}{s}\t{s}c{d}{s}\n", .{ name_c, mark, br.name, pal.reset, pal.yellow, br.head_commit, pal.reset });
+                        try writeBranchListRow(db, is_cur, name_c, br.name, br.head_commit, pal, writer);
                     }
                 }
                 continue;
@@ -3766,9 +4250,11 @@ fn printBranchList(
             const rest = br.name["reviews/".len..];
             const name_c = if (is_cur) pal.bold_green else pal.magenta;
             if (rest.len > 12) {
-                try writer.print("{s}{s}reviews/{s}..{s}\t{s}c{d}{s}\n", .{ name_c, mark, rest[0..12], pal.reset, pal.yellow, br.head_commit, pal.reset });
+                const label = try std.fmt.allocPrint(gpa, "reviews/{s}..", .{rest[0..12]});
+                defer gpa.free(label);
+                try writeBranchListRow(db, is_cur, name_c, label, br.head_commit, pal, writer);
             } else {
-                try writer.print("{s}{s}{s}{s}\t{s}c{d}{s}\n", .{ name_c, mark, br.name, pal.reset, pal.yellow, br.head_commit, pal.reset });
+                try writeBranchListRow(db, is_cur, name_c, br.name, br.head_commit, pal, writer);
             }
         }
     }
@@ -3846,6 +4332,7 @@ pub fn suggestClosestCommand(unknown: []const u8) ?[]const u8 {
         "config",
         "git-export",
         "git-import",
+        "auth",
         "server",
         "peer",
         "pr",
@@ -3898,6 +4385,44 @@ fn formatCliErrorHuman(gpa: Allocator, err: anyerror, args: []const []const u8) 
         error.AmbiguousPairRequest => try w.writeAll("error: Multiple pending pairing requests exist.\n  hint: Run 'zig_vcs server pairs' and pass the exact ID: 'zig_vcs server approve <id>'.\n"),
         error.NoPairedServer => try w.writeAll("error: No paired server profile found.\n  hint: Pair your workstation with 'zig_vcs server pair <zigvcs-server://...>'.\n"),
         error.AmbiguousPairedServer => try w.writeAll("error: Multiple paired servers exist and none is named 'default'.\n  hint: Pass '--server <alias>' (see 'zig_vcs server paired').\n"),
+        error.AmbiguousServerKey => try w.writeAll("error: Multiple authorized server keys match that selector.\n  hint: Run 'zig_vcs server keys' and pass a longer key prefix or exact label.\n"),
+        error.ServerKeyNotFound => try w.writeAll("error: Matching authorized server key was not found.\n  hint: Run 'zig_vcs server keys' to list authorized server keys.\n"),
+        error.CannotRevokeLastServerKey => try w.writeAll("error: Cannot revoke the last remaining authorized owner key on the server.\n  hint: Add another key with 'zig_vcs server keys add <pubkey>' first.\n"),
+        error.InvalidPublicKey => try w.writeAll("error: Invalid Ed25519 public key (expected 64-character lowercase hex).\n"),
+        error.NewOwnerRevoked => try w.writeAll("error: Target user key has been revoked on a hosted repository and cannot be re-added.\n"),
+        error.InvalidRole => try w.writeAll("error: Invalid collaborator role (expected 'reader', 'contributor', or 'maintainer').\n"),
+        error.InvalidVisibility => try w.writeAll("error: Invalid repository visibility (expected 'public' or 'private').\n"),
+        error.AccessEntryNotFound => try w.writeAll("error: Matching collaborator access entry was not found.\n  hint: Run 'zig_vcs server access' to list collaborator entries.\n"),
+        error.AmbiguousAccessSelector => try w.writeAll("error: Multiple collaborator entries match that selector.\n  hint: Run 'zig_vcs server access' and pass a longer key prefix or exact label.\n"),
+        error.CannotRevokeOwner => try w.writeAll("error: Cannot revoke a server or repository owner key via collaborator access.\n  hint: Use 'zig_vcs server keys revoke <sel>' to remove a co-owner key.\n"),
+        error.MissingRemoteRepositoryName => try w.writeAll("error: Server link does not identify a specific repository to clone.\n  hint: Run 'zig_vcs server connect <link>' first, then 'zig_vcs clone <server>/<repo>'.\n"),
+        error.InvalidMirrorUrl => try w.writeAll("error: Invalid mirror URL (expected a 'zigvcs://' link for the same project or paired '<server>[/<repo>]').\n"),
+        error.InvalidMirrorWeight => try w.writeAll("error: Mirror weight must be an integer between 1 and 100.\n"),
+        error.MirrorNotFound => try w.writeAll("error: Matching mirror URL or endpoint prefix was not found on this repository.\n  hint: Run 'zig_vcs server repo mirror list <repo>' to inspect configured mirrors.\n"),
+        error.AmbiguousMirrorSelector => try w.writeAll("error: Multiple mirrors match that endpoint prefix.\n  hint: Pass the full mirror URL or a longer endpoint prefix.\n"),
+        error.SelfMirrorUnsupported => try w.writeAll("error: A server cannot register itself as a mirror of its own repository.\n"),
+        error.MirrorCapacityExceeded => try w.writeAll("error: Repository has reached the maximum of 32 configured mirrors.\n"),
+        error.StaleMirror => try w.writeAll("error: Mirror is behind the required commit head and no fresher healthy endpoint succeeded.\n  hint: Sync mirrors via 'zig_vcs push --mirrors' or retry when the primary server is reachable.\n"),
+        error.PermissionDenied => {
+            if (std.mem.eql(u8, cmd, "push") or std.mem.eql(u8, cmd, "pr")) {
+                try w.writeAll("error: Permission denied by repository/server access policy.\n  hint: Direct pushes require maintainer/owner access; authorized contributors can open a PR with 'zig_vcs pr create', or ask the server owner to run 'zig_vcs server access grant'.\n");
+            } else {
+                try w.writeAll("error: Permission denied.\n  hint: Check 'zig_vcs auth status' and your role on the target server or repository.\n");
+            }
+        },
+        error.InvalidAuthToken => try w.writeAll("error: Invalid or malformed authentication bundle/certificate token.\n"),
+        error.InvalidBundlePassphrase => try w.writeAll("error: Failed to decrypt identity bundle (incorrect passphrase or corrupted token).\n"),
+        error.IdentityNotInitialized => try w.writeAll("error: No local user.key found to export.\n  hint: Run 'zig_vcs auth status' to check your identity mode.\n"),
+        error.IdentityAlreadyExists => try w.writeAll("error: A different local user.key already exists on this machine.\n  hint: Pass '--force' to overwrite your existing local identity.\n"),
+        error.DeviceAlreadyInitialized => try w.writeAll("error: A local device.key already exists on this machine.\n  hint: Pass '--force' to replace your existing device credential.\n"),
+        error.NoPendingDeviceKey => try w.writeAll("error: No pending device key found.\n  hint: Run 'zig_vcs auth device-init' on this machine first.\n"),
+        error.DeviceKeyMismatch => try w.writeAll("error: Certificate device public key does not match this machine's pending device key.\n"),
+        error.InvalidUpgradeBinary => try w.writeAll("error: Target file is not a supported 64-bit zig_vcs executable (Mach-O, ELF, or PE).\n"),
+        error.IncompatibleServerBinary => try w.writeAll("error: Binary OS/architecture does not match the remote server host.\n  hint: Cross-compile for the server's platform and pass its path: 'zig_vcs server upgrade <path>'.\n"),
+        error.InvalidUpgradeOffset => try w.writeAll("error: Invalid or out-of-order server upgrade chunk offset.\n"),
+        error.UpgradeHashMismatch => try w.writeAll("error: Staged server binary failed BLAKE3 integrity verification.\n"),
+        error.MissingRuntimeLibrary => try w.writeAll("error: Remote server is missing libiroh_c_ffi next to the executable (retry with '--with-libs').\n"),
+        error.UpgradeSmokeTestFailed => try w.writeAll("error: Staged binary failed 'zig_vcs version' pre-flight check on server; live binary left untouched.\n"),
         error.UnknownNamedPeer => try w.writeAll("error: Unknown named peer. Run 'peer list' or 'peer add <name> <link>'.\n"),
         error.PeerCredentialChanged => try w.writeAll("error: The saved peer's device identity changed. Review the connection before replacing it.\n"),
         error.PeerFetchRequired => try w.writeAll("error: Publication would replace unseen or divergent remote history. Fetch and reconcile before publishing.\n"),

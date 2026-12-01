@@ -36,10 +36,29 @@ pub fn serveManagerWithPairing(a: std.mem.Allocator, io: std.Io, registry_path: 
     try registry.recover();
     return serveConfigured(a, io, .{ .registry_path = registry_path, .json = json, .pair_token = pair_token }, seed, local_only, once, stdout);
 }
-const Config = struct { db_path: ?[]const u8 = null, registry_path: ?[]const u8 = null, json: bool = false, pair_token: ?[]const u8 = null };
+pub fn serveManagerUntil(
+    a: std.mem.Allocator,
+    io: std.Io,
+    registry_path: []const u8,
+    seed: [32]u8,
+    local_only: bool,
+    stdout: *std.Io.Writer,
+    json: bool,
+    pair_token: ?[]const u8,
+    stop_flag: *std.atomic.Value(bool),
+) !void {
+    if (comptime !options.iroh) return error.IrohDisabled;
+    const lock = try lockRepository(a, io, registry_path);
+    defer lock.close(io);
+    const registry = try Registry.open(a, registry_path);
+    defer registry.close();
+    try registry.recover();
+    return serveConfigured(a, io, .{ .registry_path = registry_path, .json = json, .pair_token = pair_token, .stop_flag = stop_flag }, seed, local_only, false, stdout);
+}
+const Config = struct { db_path: ?[]const u8 = null, registry_path: ?[]const u8 = null, json: bool = false, pair_token: ?[]const u8 = null, stop_flag: ?*std.atomic.Value(bool) = null };
 fn serveConfigured(a: std.mem.Allocator, io: std.Io, config: Config, seed: [32]u8, local_only: bool, once: bool, stdout: *std.Io.Writer) !void {
     if (comptime !options.iroh) return error.IrohDisabled else {
-        var guard: ?lifecycle.Guard = if (!once) try lifecycle.Guard.install() else null;
+        var guard: ?lifecycle.Guard = if (!once and config.stop_flag == null) try lifecycle.Guard.install() else null;
         defer if (guard) |*value| value.deinit();
         var endpoint = try transport.Endpoint.bind(io, seed, local_only);
         defer endpoint.deinit();
@@ -56,6 +75,7 @@ fn serveConfigured(a: std.mem.Allocator, io: std.Io, config: Config, seed: [32]u
             break :blk try adapter_mod.projectId(&db);
         } else @as(p.Hash, @splat(0));
         if (guard != null and lifecycle.stopping.load(.acquire)) return;
+        if (config.stop_flag) |sf| if (sf.load(.acquire)) return;
         const server_name = if (config.registry_path != null)
             try (@import("../server/control.zig")).serverPetnameAlloc(a, addr.id())
         else
@@ -119,7 +139,7 @@ fn serveConfigured(a: std.mem.Allocator, io: std.Io, config: Config, seed: [32]u
             } else try stdout.print("Project: {s}\nProject link: {s}\n", .{ std.fmt.bytesToHex(project, .lower), project_link });
         }
         try stdout.flush();
-        var context: Context = .{ .endpoint = &endpoint, .endpoint_id = addr.id(), .project = project, .db_path = config.db_path orelse "", .registry_path = config.registry_path, .address_text = address, .io = io, .started = db_mod.currentUnixTimestampSec() };
+        var context: Context = .{ .endpoint = &endpoint, .endpoint_id = addr.id(), .project = project, .db_path = config.db_path orelse "", .registry_path = config.registry_path, .address_text = address, .io = io, .started = db_mod.currentUnixTimestampSec(), .stop_flag = config.stop_flag };
         if (once) {
             var connection = try endpoint.accept();
             defer connection.deinit();
@@ -135,7 +155,12 @@ fn serveConfigured(a: std.mem.Allocator, io: std.Io, config: Config, seed: [32]u
             }
             if (count == 0) return error.ThreadStartFailed;
             for (workers[0..count]) |worker| worker.join();
-            if (config.json) try stdout.writeAll("{\"event\":\"stopped\"}\n") else try stdout.writeAll("Stopped serving; active requests drained.\n");
+            const is_restarting = lifecycle.restarting.load(.acquire);
+            if (is_restarting) {
+                if (config.json) try stdout.writeAll("{\"event\":\"restarting\"}\n") else try stdout.writeAll("Restarting into upgraded binary...\n");
+            } else {
+                if (config.json) try stdout.writeAll("{\"event\":\"stopped\"}\n") else try stdout.writeAll("Stopped serving; active requests drained.\n");
+            }
             try stdout.flush();
         }
     }
@@ -154,8 +179,9 @@ const Context = if (options.iroh) struct {
     failures: std.atomic.Value(u64) = .init(0),
     started: i64 = 0,
     io_timeout_ms: u64 = 15000,
+    stop_flag: ?*std.atomic.Value(bool) = null,
     fn run(self: *@This()) void {
-        while (!lifecycle.stopping.load(.acquire)) {
+        while (!(if (self.stop_flag) |sf| sf.load(.acquire) else lifecycle.stopping.load(.acquire))) {
             var connection = self.endpoint.acceptTimeout(250) catch continue;
             defer connection.deinit();
             self.handle(&connection) catch |err| std.log.warn("peer request: {s}", .{@errorName(err)});
@@ -203,6 +229,7 @@ const Context = if (options.iroh) struct {
                 }
                 entry.deinit(a);
             };
+            var server_role_opt: ?@import("../server/registry.zig").ServerRole = null;
             const db_path = if (self.registry_path) |path| routed: {
                 if (p.eql(verified.request.project, @splat(0))) {
                     if (verified.request.operation != .rpc) break :blk try a.dupe(u8, &.{@backingInt(p.Status.invalid_request)});
@@ -213,6 +240,7 @@ const Context = if (options.iroh) struct {
                 }
                 const reg = try Registry.open(a, path);
                 defer reg.close();
+                server_role_opt = try reg.lookupServerRole(verified.proof.certificate.user, now);
                 route = reg.admit(a, verified.request.project) catch |err| switch (err) {
                     error.RepositoryUnavailable => break :blk try a.dupe(u8, &.{@backingInt(p.Status.denied)}),
                     error.RepositoryBusy => break :blk try a.dupe(u8, &.{@backingInt(p.Status.repository_busy)}),
@@ -242,7 +270,16 @@ const Context = if (options.iroh) struct {
             defer db.deinit();
             if (!p.eql(try adapter_mod.projectId(&db), verified.request.project) or db.getConfig("p2p.restored_pending") != null) break :blk try a.dupe(u8, &.{@backingInt(p.Status.denied)});
             const runtime = if (route) |entry| try @import("../collab/store.zig").json(a, .{ .active = entry.active, .limit = entry.max_active }) else try @import("../collab/store.zig").json(a, .{ .active = self.active.load(.monotonic), .requests = self.requests.load(.monotonic), .failures = self.failures.load(.monotonic), .workers = 4, .started = self.started });
-            var adapter: adapter_mod.Adapter = .{ .db = &db, .io = self.io, .path = db_path, .runtime = runtime };
+            var adapter: adapter_mod.Adapter = .{
+                .db = &db,
+                .io = self.io,
+                .path = db_path,
+                .runtime = runtime,
+                .force_public = if (route) |entry| entry.is_public else false,
+                .server_role = if (server_role_opt) |sr| sr.role else null,
+                .server_role_user = verified.proof.certificate.user,
+                .server_role_expires = if (server_role_opt) |sr| sr.expires else std.math.maxInt(i64),
+            };
             break :blk session.dispatch(a, adapter.repository(), verified, now) catch |err| {
                 std.log.warn("peer transaction: {s}", .{@errorName(err)});
                 break :blk try a.dupe(u8, &.{@backingInt(p.Status.invalid_request)});
